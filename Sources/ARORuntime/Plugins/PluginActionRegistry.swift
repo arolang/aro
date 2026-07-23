@@ -17,7 +17,11 @@
 // only had to be fixed once per host. Consolidating the storage here means
 // every host populates and reads the SAME structure.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Shared, in-host storage for the actions, verb mappings, metadata, and
 /// qualifier registrations declared by a single plugin.

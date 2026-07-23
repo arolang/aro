@@ -8,7 +8,11 @@
 // that conforms to this protocol. The runtime never talks to a frontend
 // directly — only through this surface.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// What the runtime should do after a pause completes.
 public enum StepMode: Sendable, Equatable {

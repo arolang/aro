@@ -3,7 +3,11 @@
 // ARO Runtime - WebSocket Server (SwiftNIO)
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - WebSocket Types (Available on all platforms)
 
@@ -105,7 +109,7 @@ public final class AROWebSocketServer: WebSocketServerService, @unchecked Sendab
 
     private let eventBus: EventBus
     private var connections: [String: WebSocketConnection] = [:]
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var enabled: Bool = false
 
     /// WebSocket path (default: /ws)

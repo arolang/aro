@@ -9,7 +9,11 @@
 
 #if os(Windows)
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import FlyingSocks
 import WinSDK.WinSock2
 
@@ -24,7 +28,7 @@ public final class WindowsSocketServer: SocketServerService, @unchecked Sendable
     private var socket: Socket?
     private var serverTask: Task<Void, Error>?
     private var connections: [String: Socket] = [:]
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     /// Current port the server is listening on
     public private(set) var port: Int = 0

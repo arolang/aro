@@ -3,7 +3,11 @@
 // ARO Runtime - In-Memory Repository Storage Service
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - Repository Store Result
 

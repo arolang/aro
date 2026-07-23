@@ -3,7 +3,11 @@
 // ARO Runtime - Test Environment Cleanup Utilities
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Global cleanup utility for test environments
 /// Call this at the end of test suites to ensure all resources are released
@@ -11,7 +15,7 @@ public final class TestCleanup: @unchecked Sendable {
     /// Singleton instance
     public static let shared = TestCleanup()
 
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var hasPerformedCleanup = false
 
     private init() {

@@ -4,7 +4,11 @@
 // A hash map that spills to disk when memory is constrained.
 // Used for GroupBy, Distinct, and Join operations on large datasets.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// A hash map that can spill partitions to disk when memory is full.
 ///

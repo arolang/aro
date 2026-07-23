@@ -9,7 +9,11 @@
 
 #if os(Windows)
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import FlyingFox
 
 /// HTTP Server implementation for Windows using FlyingFox
@@ -22,7 +26,7 @@ public final class WindowsHTTPServer: HTTPServerService, @unchecked Sendable {
     private let eventBus: EventBus
     private var server: HTTPServer?
     private var serverTask: Task<Void, Error>?
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     /// Request handler for processing requests through feature sets
     private var requestHandler: HTTPRequestHandler?

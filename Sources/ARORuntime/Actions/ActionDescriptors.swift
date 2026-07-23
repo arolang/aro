@@ -3,7 +3,11 @@
 // ARO Runtime - Action Descriptors
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 // MARK: - Result Descriptor

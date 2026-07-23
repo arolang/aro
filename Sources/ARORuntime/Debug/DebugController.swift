@@ -13,7 +13,11 @@
 // even across concurrent feature sets. That matches every real debugger
 // I've used and keeps the symbol-table snapshots coherent.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 public actor DebugController {

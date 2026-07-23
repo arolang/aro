@@ -20,7 +20,7 @@ public final class WindowsFileMonitor: FileMonitorService, @unchecked Sendable {
     private let eventBus: EventBus
     private var watchedPaths: [String: WatchState] = [:]
     private var pollingTask: Task<Void, Never>?
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     /// Polling interval in seconds
     private let pollingInterval: TimeInterval = 1.0

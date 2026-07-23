@@ -6,7 +6,11 @@
 // Example: <my-list: pick-random> where pick-random is from a plugin.
 //
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - Qualifier Input Types
 
@@ -131,7 +135,7 @@ public final class QualifierRegistry: @unchecked Sendable {
     private var qualifiers: [String: QualifierRegistration] = [:]
 
     /// Thread safety lock
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     private init() {
         registerBuiltIns()

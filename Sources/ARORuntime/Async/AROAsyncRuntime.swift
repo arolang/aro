@@ -13,7 +13,11 @@
 // - Feature sets are spawned as async tasks
 // - Signal handling enables graceful shutdown
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 #if !os(Windows)
 import NIO
@@ -38,7 +42,7 @@ public final class AROAsyncRuntime: @unchecked Sendable {
     /// NIO event loop group for async I/O - lazily initialized
     /// This prevents crashes when event loops are created before Swift async runtime is ready
     private var _eventLoopGroup: MultiThreadedEventLoopGroup?
-    private let eventLoopLock = NSLock()
+    private let eventLoopLock = AROLock()
 
     private var eventLoopGroup: MultiThreadedEventLoopGroup {
         eventLoopLock.lock()
@@ -53,18 +57,18 @@ public final class AROAsyncRuntime: @unchecked Sendable {
 
     /// Active task group for feature set executions
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
-    private let taskLock = NSLock()
+    private let taskLock = AROLock()
 
     /// Shutdown flag
     private var isShuttingDown = false
-    private let shutdownLock = NSLock()
+    private let shutdownLock = AROLock()
 
     /// Runtime context for the main execution
     public var mainContext: RuntimeContext?
 
     /// Feature set handlers registered for HTTP routes
     public var httpHandlers: [String: (RuntimeContext) async throws -> Response] = [:]
-    private let handlerLock = NSLock()
+    private let handlerLock = AROLock()
 
     private init() {
         // Event loop creation deferred to lazy initialization
@@ -265,7 +269,7 @@ public func aro_async_shutdown() {
 
 /// Thread-safe response holder for C bridge
 private final class ResponseHolder: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var _response: Response?
 
     var response: Response? {

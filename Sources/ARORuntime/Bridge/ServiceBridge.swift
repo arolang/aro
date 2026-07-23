@@ -41,12 +41,12 @@ public typealias NativeHTTPRequestHandler = (String, String, [String: String], D
 public final class NativeHTTPServer: @unchecked Sendable {
     private var serverFd: Int32 = -1
     private var isRunning = false
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var requestHandler: NativeHTTPRequestHandler?
 
     /// WebSocket connection storage
     private var wsConnections: [String: Int32] = [:]
-    private let wsLock = NSLock()
+    private let wsLock = AROLock()
 
     /// WebSocket path to listen on
     private var wsPath: String = "/ws"
@@ -648,7 +648,7 @@ public final class NativeHTTPServer: @unchecked Sendable {
 
 /// Global native HTTP server instance
 nonisolated(unsafe) public var nativeHTTPServer: NativeHTTPServer?
-private let httpServerLock = NSLock()
+private let httpServerLock = AROLock()
 
 // MARK: - JSON Conversion Helpers
 

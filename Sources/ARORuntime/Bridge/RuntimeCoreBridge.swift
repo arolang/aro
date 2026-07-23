@@ -52,10 +52,10 @@ public enum RuntimeError: Error {
 
 /// Global registry for feature set metadata (name -> business activity mapping)
 /// Used in compiled binaries to determine business activity for HTTP handlers
-/// NSLock provides thread safety, so we can mark as nonisolated(unsafe)
+/// AROLock provides thread safety, so we can mark as nonisolated(unsafe)
 // #313: widened from `private` to internal — the feature-set metadata
 // register/lookup functions now live in RuntimeExecutionBridge.swift.
-nonisolated(unsafe) var featureSetMetadataLock = NSLock()
+nonisolated(unsafe) var featureSetMetadataLock = AROLock()
 nonisolated(unsafe) var featureSetBusinessActivities: [String: String] = [:]
 
 // MARK: - Runtime Handle
@@ -284,7 +284,7 @@ nonisolated(unsafe) private var runtimeHandles: [UnsafeMutableRawPointer: AROCRu
 // #313: widened from `private` to internal — the context-management functions
 // (create/child/destroy) now live in RuntimeExecutionBridge.swift and guard
 // `runtimeHandle.contexts` with this same lock.
-let handleLock = NSLock()
+let handleLock = AROLock()
 
 /// Global runtime pointer for use by services (HTTP server, etc.)
 /// Set during aro_runtime_init(), cleared during aro_runtime_shutdown()
@@ -452,7 +452,7 @@ public func aro_runtime_await_pending_events(_ runtimePtr: UnsafeMutableRawPoint
     // Use a thread-safe box to pass the result between async and sync contexts
     final class ResultBox: @unchecked Sendable {
         var completed: Bool = false
-        let lock = NSLock()
+        let lock = AROLock()
 
         func set(_ value: Bool) {
             lock.lock()
@@ -516,7 +516,7 @@ public func aro_log_warning(_ messagePtr: UnsafePointer<CChar>?) {
 
 /// Boxed value for C interop
 final class AROCValue: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var _value: any Sendable
     var value: any Sendable { lock.withLock { _value } }
     /// Atomically replace the value (used to lazily upgrade LazyDirectoryList → PipelinedDirectoryIterator).

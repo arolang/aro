@@ -3,7 +3,11 @@
 // ARO Runtime - Dependency Injection Container
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - RuntimeContainer
 

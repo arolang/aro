@@ -54,7 +54,7 @@ public final class PluginLoader: @unchecked Sendable {
     private var loadedPlugins: [String: UnsafeMutableRawPointer] = [:]
 
     /// Lock for thread safety
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     /// ARO-0043: Plugin system object read function type
     typealias PluginReadFunction = @convention(c) (
@@ -2984,7 +2984,7 @@ private let embeddedPythonFreeShim: PluginLoader.CPluginFreeFunction = { ptr in
 final class EmbeddedPythonPluginPaths: @unchecked Sendable {
     static let shared = EmbeddedPythonPluginPaths()
     private var paths: [String: (path: String, module: String)] = [:]
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     func register(name: String, path: String, module: String) {
         lock.lock()

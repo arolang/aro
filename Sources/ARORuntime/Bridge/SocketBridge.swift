@@ -10,7 +10,11 @@
 // ServiceBridge.swift can share them.
 // Extracted from ServiceBridge.swift (issue #313) — pure move, no behaviour change.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 #if !os(Windows)
@@ -63,7 +67,7 @@ let aroSockStreamType: Int32 = Int32(SOCK_STREAM.rawValue)
 public final class NativeSocketServer: @unchecked Sendable {
     private var serverFd: Int32 = -1
     private var isRunning = false
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var connections: [String: Int32] = [:]
     private var dataHandler: ((String, Data) -> Void)?
     private var connectHandler: ((String, String) -> Void)?
@@ -286,7 +290,7 @@ public final class NativeSocketServer: @unchecked Sendable {
 
 /// Global native socket server instance
 nonisolated(unsafe) public var nativeSocketServer: NativeSocketServer?
-private let socketServerLock = NSLock()
+private let socketServerLock = AROLock()
 
 /// Start native socket server
 @_cdecl("aro_native_socket_server_start")

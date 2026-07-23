@@ -3,7 +3,11 @@
 // ARO Runtime - Parse Actions for Structured Data Extraction
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import SwiftSoup
 import AROParser
 

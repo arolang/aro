@@ -80,7 +80,7 @@ public final class AROTemplateService: TemplateService, @unchecked Sendable {
     private var _executor: TemplateExecutor?
 
     /// Lock for executor access (only used in synchronous contexts)
-    private let executorLock = NSLock()
+    private let executorLock = AROLock()
 
     /// Initialize with a templates directory
     /// - Parameter templatesDirectory: The absolute path to the templates directory

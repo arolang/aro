@@ -3,7 +3,11 @@
 // ARO Runtime - State Guard Filtering for Event Handlers
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - State Guard
 

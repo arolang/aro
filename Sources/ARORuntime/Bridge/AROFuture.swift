@@ -171,7 +171,7 @@ public final class AROFuture: @unchecked Sendable {
 /// once the count reaches zero — the right primitive for any-number-of-
 /// consumers fan-out.
 private final class ResultStorage: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = AROLock()
     private let group = DispatchGroup()
     private var _result: Result<any Sendable, Error>?
     private var _isComplete = false

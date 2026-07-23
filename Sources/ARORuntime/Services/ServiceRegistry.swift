@@ -107,7 +107,7 @@ public final class ExternalServiceRegistry: @unchecked Sendable {
     public static let shared = ExternalServiceRegistry()
 
     /// Lock for thread-safe access
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     /// Registered services by name
     private var services: [String: any AROService] = [:]

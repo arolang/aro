@@ -9,7 +9,7 @@ import AROParser
 /// Concrete implementation of ExecutionContext
 ///
 /// RuntimeContext is an actor, so its internal serial executor replaces the
-/// old NSLock. All protocol methods are `nonisolated` so they can be called
+/// old AROLock. All protocol methods are `nonisolated` so they can be called
 /// synchronously from outside the actor context; they access storage marked
 /// `nonisolated(unsafe)` — safe because a single FeatureSetExecutor drives
 /// one RuntimeContext serially, never concurrently.
@@ -892,7 +892,7 @@ extension RuntimeContext {
 /// section, so cross-thread overlap can only mean a genuine concurrent
 /// driver — never a legitimate cooperative-pool thread hop.
 final class ExclusivityChecker: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var owner: pthread_t?
     private var depth: Int = 0
 

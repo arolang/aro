@@ -3,7 +3,11 @@
 // ARO Runtime - Socket Server (SwiftNIO)
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - Socket Types (Available on all platforms)
 
@@ -130,7 +134,7 @@ public final class AROSocketServer: SocketServerService, @unchecked Sendable {
     private var channel: Channel?
     private let group: MultiThreadedEventLoopGroup
     private var connections: [String: Channel] = [:]
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     /// Current port the server is listening on
     public private(set) var port: Int = 0
@@ -372,7 +376,7 @@ public final class AROSocketClient: @unchecked Sendable {
 
     private let eventBus: EventBus
     private var socketFd: Int32 = -1
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var _isConnected = false
     private var receiveTask: Task<Void, Never>?
 

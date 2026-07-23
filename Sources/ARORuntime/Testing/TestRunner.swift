@@ -3,7 +3,11 @@
 // ARO Runtime - Test Execution Engine
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 // MARK: - Test Runner
@@ -162,7 +166,7 @@ public struct TestRunner: Sendable {
 public final class TestContext: ExecutionContext, TestExecutionContext, @unchecked Sendable {
     // MARK: - Properties
 
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var variables: [String: any Sendable] = [:]
     private var services: [ObjectIdentifier: any Sendable] = [:]
     private var repositories: [String: Any] = [:]

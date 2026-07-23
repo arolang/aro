@@ -12,7 +12,11 @@
 // genuinely tunable, not just a local internal limit. Constants
 // stay public-let so they're cheap to read in hot paths.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Runtime-wide default values. Where a user-facing configuration
 /// system needs to override one of these, the Configure action /

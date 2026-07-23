@@ -3,7 +3,11 @@
 // ARO Runtime - Execution Context
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 // MARK: - Response

@@ -3,7 +3,11 @@
 // ARO Runtime - Join Action Implementation (ARO-0072)
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 /// Joins a collection of values into a single string with a separator.

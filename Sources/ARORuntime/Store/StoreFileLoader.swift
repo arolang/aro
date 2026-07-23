@@ -8,7 +8,11 @@
 // determine writability: if the POSIX "other write" bit (o+w)
 // is set, the store is writable and changes persist to disk.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Describes a discovered .store file and its parsed content
 public struct StoreFileDescriptor: Sendable {

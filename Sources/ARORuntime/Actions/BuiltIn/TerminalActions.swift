@@ -3,7 +3,11 @@
 // ARO Runtime - Terminal Action Implementations (ARO-0052)
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 // MARK: - Prompt Action

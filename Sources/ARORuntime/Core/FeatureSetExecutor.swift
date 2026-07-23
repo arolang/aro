@@ -1217,7 +1217,7 @@ public final class Runtime: @unchecked Sendable {
     private var _currentProgram: AnalyzedProgram?
     private var _shutdownError: Error?
     private var _enteredWaitState: Bool = false
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     /// Registry for compiled event handlers: eventType -> [(handlerName, callback)]
     private var _compiledHandlers: [String: [(String, @Sendable (DomainEvent) async -> Void)]] = [:]
@@ -1520,7 +1520,7 @@ public final class Runtime: @unchecked Sendable {
 public final class RuntimeSignalHandler: @unchecked Sendable {
     public static let shared = RuntimeSignalHandler()
 
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var runtime: Runtime?
     private var isSetup = false
 

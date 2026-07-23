@@ -16,10 +16,10 @@ public let AROEventHandlerDefaultTimeout: TimeInterval = RuntimeDefaults.eventHa
 /// the actor's `inFlightHandlers`. Without this, `publish()` can return,
 /// the calling handler can finish, and `awaitPendingEvents()` can see
 /// `inFlightHandlers == 0` and let the runtime exit — all before the
-/// fire-and-forget Task even gets scheduled. NSLock + Int is fine: the
+/// fire-and-forget Task even gets scheduled. AROLock + Int is fine: the
 /// critical section is one arithmetic op and contention is low.
 fileprivate final class EventBusPendingPublishCounter: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var count: Int = 0
 
     func increment() {
@@ -59,11 +59,11 @@ private final class EventBusResultBox<T>: @unchecked Sendable {
 /// emit could miss the just-registered subscription — flaky in tests
 /// where Application-Start emits an event right after registration.
 ///
-/// NSLock is sufficient: critical sections are tiny (dictionary mutation),
+/// AROLock is sufficient: critical sections are tiny (dictionary mutation),
 /// there's no async work inside the lock, and contention is low compared
 /// to a per-call Task hop.
 private final class SubscriptionStore: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var subscriptionsByType: [String: [EventBus.Subscription]] = [:]
     private var wildcardSubscriptions: [EventBus.Subscription] = []
     /// Side-map from subscription ID to its event type (or "*" for wildcard).
@@ -137,7 +137,7 @@ public actor EventBus {
         let handler: EventHandler
     }
 
-    /// Actor-isolated subscription storage — replaces nonisolated(unsafe) + NSLock
+    /// Actor-isolated subscription storage — replaces nonisolated(unsafe) + AROLock
     private let store = SubscriptionStore()
 
     /// Async stream continuations for stream-based subscriptions

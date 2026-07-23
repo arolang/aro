@@ -6,7 +6,11 @@
 
 #if !os(Windows)
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import NIOCore
 import NIOPosix
 
@@ -15,7 +19,7 @@ import NIOPosix
 public final class EventLoopGroupManager: @unchecked Sendable {
     public static let shared = EventLoopGroupManager()
 
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var groups: [ObjectIdentifier: MultiThreadedEventLoopGroup] = [:]
     private var hasShutdown = false
 

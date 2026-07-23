@@ -7,7 +7,11 @@
 // RepositoryChangedEvent and flushes dirty repositories to disk
 // using atomic writes (write to .tmp, then rename).
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Service that flushes writable repository changes back to .store files
 public actor StoreFlushService {

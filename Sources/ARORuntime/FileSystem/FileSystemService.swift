@@ -89,7 +89,7 @@ public struct FileInfo: Sendable, Equatable {
 /// result set in an async buffer.
 final class URLCursor: @unchecked Sendable {
     private let urls: [URL]
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var index: Int = 0
 
     init(urls: [URL]) {
@@ -271,7 +271,7 @@ public final class AROFileSystemService: FileSystemService, FileMonitorService, 
 
     private let eventBus: EventBus
     private var monitors: [String: FileMonitor] = [:]
-    private let lock = NSLock()
+    private let lock = AROLock()
     private let fileManager = FileManager.default
 
     // MARK: - Initialization

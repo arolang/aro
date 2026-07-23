@@ -5,7 +5,11 @@
 // Protocol that plugin hosts must implement to support qualifier execution.
 //
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Protocol for plugin hosts that support qualifier execution
 ///

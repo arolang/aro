@@ -3,7 +3,11 @@
 // ARO Runtime - Action Error Types
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 // MARK: - ARO Error (ARO-0008)

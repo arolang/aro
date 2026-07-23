@@ -3,7 +3,11 @@
 //
 // Thread-safe storage for command-line parameters parsed from argc/argv.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Thread-safe singleton storage for command-line parameters.
 ///
@@ -22,7 +26,7 @@ public final class ParameterStorage: @unchecked Sendable {
     private var parameters: [String: any Sendable] = [:]
 
     /// Lock for thread-safe access
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     /// Initialize a new ParameterStorage instance.
     /// Use `shared` for the singleton instance. Direct initialization is primarily for testing.

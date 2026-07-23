@@ -188,7 +188,7 @@ public final class PipelinedDirectoryIterator: @unchecked Sendable {
     /// Maximum pre-fetched entries kept in the in-flight buffer.
     private static let maxBuffer = 8
 
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var buffer: [[String: any Sendable]] = []
     private var done = false
     /// Set when the consumer is waiting for an entry and the buffer is empty.

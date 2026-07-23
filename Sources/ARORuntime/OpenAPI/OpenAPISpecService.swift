@@ -3,7 +3,11 @@
 // ARO Runtime - OpenAPI Specification Service
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Service providing access to the OpenAPI specification
 ///

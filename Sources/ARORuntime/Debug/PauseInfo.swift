@@ -3,7 +3,11 @@
 // ARO Runtime - Debug Pause Snapshot
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 /// Snapshot of execution state at a pause point, handed to the frontend.

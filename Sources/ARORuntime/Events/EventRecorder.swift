@@ -3,7 +3,11 @@
 // ARO Runtime - Event Recording and Replay for Debugging
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// A recorded event with timestamp for replay
 public struct RecordedEvent: Codable, Sendable {

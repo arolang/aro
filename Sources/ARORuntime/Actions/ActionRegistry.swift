@@ -3,7 +3,11 @@
 // ARO Runtime - Action Registry
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Global registry that binds action verbs to their implementations
 ///
@@ -37,7 +41,7 @@ public final class ActionRegistry: @unchecked Sendable {
     public static let shared = ActionRegistry()
 
     /// Lock guarding all mutable state below.
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     /// Mapping from verb (lowercase) to action type
     private var actions: [String: any ActionImplementation.Type]

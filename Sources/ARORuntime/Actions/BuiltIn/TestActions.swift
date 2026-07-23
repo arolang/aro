@@ -3,7 +3,11 @@
 // ARO Runtime - Test Framework Action Implementations
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 // MARK: - Given Action

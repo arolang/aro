@@ -106,7 +106,7 @@ public final class MetricsSocketServer: @unchecked Sendable {
     /// live without burning CPU re-serialising JSON.
     public var pushInterval: TimeInterval = 0.5
 
-    private let lock = NSLock()
+    private let lock = AROLock()
     /// Shared JSON encoder — JSONEncoder is thread-safe in modern
     /// Foundation; allocating one per push tick was wasteful at the
     /// 0.5s cadence above (#315). Configured once in init() with

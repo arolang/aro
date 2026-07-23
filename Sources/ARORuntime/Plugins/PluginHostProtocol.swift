@@ -10,7 +10,11 @@
 // invocation; shared JSON parsing, registry operations, and qualifier
 // result decoding live here.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - Shared Qualifier Descriptor
 

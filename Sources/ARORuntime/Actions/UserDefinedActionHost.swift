@@ -15,7 +15,11 @@
 //      pull fields from with `Extract the <field> from the <result: field>.`,
 //      mirroring plugin-action semantics.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 /// Discovers and registers every user-defined action under `Application.<Name>`.

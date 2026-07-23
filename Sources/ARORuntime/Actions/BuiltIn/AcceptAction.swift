@@ -3,7 +3,11 @@
 // ARO Runtime - State Transition Action Implementation
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 /// Accepts a state transition on a field

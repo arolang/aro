@@ -3,7 +3,11 @@
 // ARO Runtime - Feature Set Metrics Collection
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 #if canImport(Darwin)
 import Darwin
@@ -157,7 +161,7 @@ public struct ProcessMetrics: Sendable {
     /// faster than one second on the hot paths (rusage, /proc), so
     /// staleness inside this window is acceptable.
     private static let collectInterval: TimeInterval = 1.0
-    private static let collectCacheLock = NSLock()
+    private static let collectCacheLock = AROLock()
     nonisolated(unsafe) private static var collectCacheValue: ProcessMetrics?
     nonisolated(unsafe) private static var collectCacheAt: Date?
 
@@ -385,7 +389,7 @@ public final class MetricsCollector: @unchecked Sendable {
     public static let shared = MetricsCollector()
 
     /// Lock for thread-safe access
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     /// Per-feature-set metrics storage
     private var metrics: [String: FeatureSetMetrics] = [:]

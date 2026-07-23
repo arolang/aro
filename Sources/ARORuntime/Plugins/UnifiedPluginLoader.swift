@@ -68,7 +68,7 @@ public final class UnifiedPluginLoader: @unchecked Sendable {
     private let loadCondition = NSCondition()
 
     /// Lock for thread safety (for non-load-condition paths)
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     private init() {}
 
@@ -1219,7 +1219,7 @@ public final class PluginTemplateStore: @unchecked Sendable {
     /// Shared instance
     public static let shared = PluginTemplateStore()
 
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     /// Registered templates: template name → (content, plugin name)
     private var templates: [String: (content: String, pluginName: String)] = [:]

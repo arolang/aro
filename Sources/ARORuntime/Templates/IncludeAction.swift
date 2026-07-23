@@ -3,7 +3,11 @@
 // ARO Runtime - Include Action for Templates (ARO-0050)
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 /// Includes another template within a template (ARO-0050)

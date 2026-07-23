@@ -1814,7 +1814,7 @@ public func aro_parallel_for_each_execute(
     // Thread-safe error tracking
     final class ErrorBox: @unchecked Sendable {
         var error: Error?
-        let lock = NSLock()
+        let lock = AROLock()
 
         func setError(_ err: Error) {
             lock.lock()
