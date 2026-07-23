@@ -12,7 +12,11 @@
 // The optimized mode maintains sequential semantics from the programmer's
 // perspective while overlapping I/O operations under the hood.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 /// Executes a single feature set
@@ -849,19 +853,12 @@ public final class FeatureSetExecutor: Sendable {
 
     /// Check if a string matches a regex pattern with flags
     private func regexMatches(_ string: String, pattern: String, flags: String) -> Bool {
-        var options: NSRegularExpression.Options = []
+        var options: ARORegexOptions = []
         if flags.contains("i") { options.insert(.caseInsensitive) }
         if flags.contains("s") { options.insert(.dotMatchesLineSeparators) }
         if flags.contains("m") { options.insert(.anchorsMatchLines) }
 
-        do {
-            let regex = try RegexCache.shared.regex(pattern, options: options)
-            let range = NSRange(string.startIndex..., in: string)
-            return regex.firstMatch(in: string, range: range) != nil
-        } catch {
-            // Invalid regex pattern - return false
-            return false
-        }
+        return RegexCache.shared.matches(pattern, in: string, options: options)
     }
 
     /// Convert a LiteralValue to a runtime value

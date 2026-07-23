@@ -525,18 +525,12 @@ public struct ExpressionEvaluator: Sendable {
             return false
         }
 
-        var options: NSRegularExpression.Options = []
+        var options: ARORegexOptions = []
         if flags.contains("i") { options.insert(.caseInsensitive) }
         if flags.contains("s") { options.insert(.dotMatchesLineSeparators) }
         if flags.contains("m") { options.insert(.anchorsMatchLines) }
 
-        do {
-            let regex = try RegexCache.shared.regex(patternStr, options: options)
-            let range = NSRange(str.startIndex..., in: str)
-            return regex.firstMatch(in: str, range: range) != nil
-        } catch {
-            return false
-        }
+        return RegexCache.shared.matches(patternStr, in: str, options: options)
     }
 
     private func checkType(_ value: any Sendable, typeName: String) -> Bool {

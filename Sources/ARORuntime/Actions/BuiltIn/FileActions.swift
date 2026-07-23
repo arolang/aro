@@ -164,12 +164,11 @@ public final class LazyDirectoryList: @unchecked Sendable {
             case "*": regex += ".*"
             case "?": regex += "."
             case ".": regex += "\\."
-            default:  regex += NSRegularExpression.escapedPattern(for: String(ch))
+            default:  regex += RegexCache.escapedPattern(for: String(ch))
             }
         }
         regex += "$"
-        return (try? RegexCache.shared.regex(regex, options: .caseInsensitive))?
-            .firstMatch(in: name, options: [], range: NSRange(name.startIndex..., in: name)) != nil
+        return RegexCache.shared.matches(regex, in: name, options: .caseInsensitive)
     }
 }
 

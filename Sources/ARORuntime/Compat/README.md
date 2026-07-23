@@ -42,10 +42,23 @@ non-Essentials APIs they use:
   #endif
   ```
 
+## Done in this branch (Phase 2)
+
+- **`RegexCache` rewritten** to compile and cache the standard library's `Regex`
+  instead of `NSRegularExpression` — no Foundation, no ICU. New Foundation-free
+  helpers cover every call-site shape: `matches(_:in:)` (boolean),
+  `firstRange(of:in:)` / `String.regexFirstRange`, `replacingAll(in:pattern:with:)`,
+  `replacingMatches(in:pattern:template:)` (`$n` expansion), and
+  `escapedPattern(for:)`.
+- **All ICU regex removed** — every `NSRegularExpression` (17 sites across 13
+  files) *and* every `String.range(of:options:.regularExpression)` /
+  `replacingOccurrences(...options:.regularExpression)` (9 sites) now route
+  through `RegexCache`. 4 more files became Essentials-clean and were flipped
+  (→ 93 flipped total).
+- ✅ **`swift build --target ARORuntime` succeeds** on macOS with phases 1+2.
+
 ## Remaining phases
 
-2. **Regex** — `NSRegularExpression` → Swift `Regex` (`_StringProcessing`, already
-   linked). Mechanical but semantic; ~17 sites.
 3. **Dates** — ISO8601 via `Date.ISO8601FormatStyle` (Essentials). `Calendar`
    arithmetic (`ARORecurrence`, `DateOffset`) genuinely needs ICU; either accept
    `FoundationInternationalization` there or reimplement the proleptic-Gregorian

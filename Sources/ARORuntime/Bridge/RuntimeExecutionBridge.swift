@@ -1018,13 +1018,7 @@ private func evaluateBinaryOp(op: String, left: any Sendable, right: any Sendabl
     case "matches":
         let str = asString(left)
         let pattern = asString(right)
-        do {
-            let regex = try RegexCache.shared.regex(pattern)
-            let range = NSRange(str.startIndex..., in: str)
-            return regex.firstMatch(in: str, range: range) != nil
-        } catch {
-            return false
-        }
+        return RegexCache.shared.matches(pattern, in: str)
 
     default:
         return ""
@@ -1393,17 +1387,11 @@ public func aro_match_pattern(
             return 0
         }
         let flags = patternInfo["flags"] as? String ?? ""
-        var options: NSRegularExpression.Options = []
+        var options: ARORegexOptions = []
         if flags.contains("i") { options.insert(.caseInsensitive) }
         if flags.contains("m") { options.insert(.anchorsMatchLines) }
 
-        do {
-            let regex = try RegexCache.shared.regex(pattern, options: options)
-            let range = NSRange(stringValue.startIndex..., in: stringValue)
-            return regex.firstMatch(in: stringValue, options: [], range: range) != nil ? 1 : 0
-        } catch {
-            return 0
-        }
+        return RegexCache.shared.matches(pattern, in: stringValue, options: options) ? 1 : 0
 
     default:
         return 0

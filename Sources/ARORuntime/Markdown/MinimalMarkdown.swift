@@ -15,7 +15,11 @@
 // Everything else is HTML-escaped and rendered as a paragraph. Plug in
 // a richer renderer via a Swift or Rust plugin if you outgrow this.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 public enum MinimalMarkdown {
 
@@ -63,7 +67,7 @@ public enum MinimalMarkdown {
         }
 
         // ATX heading
-        if trimmed.range(of: #"^(#{1,6})\s+(.*)$"#, options: .regularExpression) != nil {
+        if RegexCache.shared.matches(#"^(#{1,6})\s+(.*)$"#, in: trimmed) {
             let level = trimmed.prefix(while: { $0 == "#" }).count
             let body = trimmed.drop(while: { $0 == "#" })
                 .trimmingCharacters(in: .whitespaces)
@@ -95,9 +99,7 @@ public enum MinimalMarkdown {
     // MARK: - Helpers
 
     private static func regexReplace(_ s: String, pattern: String, template: String) -> String {
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return s }
-        let range = NSRange(s.startIndex..<s.endIndex, in: s)
-        return re.stringByReplacingMatches(in: s, range: range, withTemplate: template)
+        RegexCache.shared.replacingMatches(in: s, pattern: pattern, template: template)
     }
 
     private static func escape(_ s: String) -> String {

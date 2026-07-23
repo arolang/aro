@@ -1090,12 +1090,10 @@ public func aro_native_http_server_start(_ port: Int32, _ contextPtr: UnsafeMuta
                                 // literal that always compiles; a nil here only
                                 // skips the CSS content-type sniff and the body
                                 // falls through to JSON handling below.
-                                let cssPattern = try? NSRegularExpression(
-                                    pattern: "^(@|\\*|[a-zA-Z][a-zA-Z0-9-]*|\\.[a-zA-Z]|#[a-zA-Z])[^{]*\\{",
-                                    options: []
-                                )
-                                if let match = cssPattern?.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
-                                   match.range.location != NSNotFound {
+                                if RegexCache.shared.matches(
+                                    "^(@|\\*|[a-zA-Z][a-zA-Z0-9-]*|\\.[a-zA-Z]|#[a-zA-Z])[^{]*\\{",
+                                    in: trimmed
+                                ) {
                                     return (statusCode, ["Content-Type": "text/css; charset=utf-8"], str.data(using: .utf8))
                                 }
                             }

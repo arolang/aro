@@ -970,7 +970,7 @@ extension SchemaBinding {
 
     private static func extractDispositionParam(_ param: String, from disposition: String) -> String? {
         let pattern = "\(param)=\"([^\"]*)\""
-        guard let range = disposition.range(of: pattern, options: .regularExpression) else { return nil }
+        guard let range = RegexCache.shared.firstRange(of: pattern, in: disposition) else { return nil }
         let match = String(disposition[range])
         // match looks like: name="value" — extract the quoted part
         guard let openQ = match.firstIndex(of: "\""),

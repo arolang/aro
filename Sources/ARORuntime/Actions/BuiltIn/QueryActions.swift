@@ -3,7 +3,11 @@
 // ARO Runtime - Data Pipeline Action Implementations (ARO-0018)
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 // MARK: - Map Action
@@ -454,13 +458,7 @@ public struct FilterAction: ActionImplementation {
 
         case "matches":
             // Regex matching
-            do {
-                let regex = try RegexCache.shared.regex(expectedStr)
-                let range = NSRange(actualStr.startIndex..., in: actualStr)
-                return regex.firstMatch(in: actualStr, range: range) != nil
-            } catch {
-                return false
-            }
+            return RegexCache.shared.matches(expectedStr, in: actualStr)
 
         case "in":
             // Support array values (ARO-0042)

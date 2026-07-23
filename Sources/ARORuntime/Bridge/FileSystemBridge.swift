@@ -427,11 +427,7 @@ private func matchesGlobPattern(_ name: String, pattern: String?) -> Bool {
     // Log the broken pattern instead of hiding it.
     do {
         let compiled = try RegexCache.shared.regex(regex, options: .caseInsensitive)
-        return compiled.firstMatch(
-            in: name,
-            options: [],
-            range: NSRange(name.startIndex..., in: name)
-        ) != nil
+        return name.contains(compiled)
     } catch {
         FileHandle.standardError.write(Data("[ServiceBridge] Warning: glob pattern '\(pattern)' produced invalid regex '\(regex)', treating as no-match: \(error)\n".utf8))
         return false
