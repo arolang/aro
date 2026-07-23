@@ -268,7 +268,7 @@ public final class GitService: @unchecked Sendable {
                     message: msg.trimmingCharacters(in: .whitespacesAndNewlines),
                     author: authorName,
                     email: authorEmail,
-                    timestamp: ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(time)))
+                    timestamp: AROISO8601.string(from: Date(timeIntervalSince1970: TimeInterval(time)))
                 ))
             }
             return entries

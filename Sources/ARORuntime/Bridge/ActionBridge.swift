@@ -53,9 +53,7 @@ private func convertValueToJSON(_ value: any Sendable) -> Any {
     case let b as Bool:
         return b
     case let date as Date:
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.string(from: date)
+        return AROISO8601.string(from: date)
     case let dict as [String: any Sendable]:
         return convertDictToJSONCompatible(dict)
     case let arr as [any Sendable]:

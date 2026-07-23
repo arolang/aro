@@ -117,8 +117,7 @@ public enum SendableConverter {
         case is NSNull:
             return NSNull()
         case let date as Date:
-            let formatter = ISO8601DateFormatter()
-            return formatter.string(from: date)
+            return AROISO8601.string(from: date)
         case let data as Data:
             return data.base64EncodedString()
         default:

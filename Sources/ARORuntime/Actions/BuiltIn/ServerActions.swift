@@ -1126,7 +1126,7 @@ private func convertValueToJSONCompatible(_ value: any Sendable) -> Any {
     case let b as Bool:
         return b
     case let date as Date:
-        return ISO8601DateFormatter().string(from: date)
+        return AROISO8601.string(from: date)
     case let aroDate as ARODate:
         return aroDate.iso
     case let arr as [any Sendable]:

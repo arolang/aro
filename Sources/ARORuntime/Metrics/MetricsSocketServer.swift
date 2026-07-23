@@ -59,10 +59,8 @@ private struct MetricsSnapshotDTO: Encodable {
     }
 
     init(from snap: MetricsSnapshot) {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         self.kind = "snapshot"
-        self.collectedAt = formatter.string(from: snap.collectedAt)
+        self.collectedAt = AROISO8601.string(from: snap.collectedAt, fractionalSeconds: true)
         self.uptimeSec = snap.uptimeSeconds
         self.totalExecutions = snap.totalExecutions
         self.totalSuccesses = snap.totalSuccesses

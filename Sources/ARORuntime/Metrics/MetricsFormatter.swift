@@ -93,7 +93,7 @@ public struct MetricsFormatter: Sendable {
             "totalSuccesses": snapshot.totalSuccesses,
             "totalFailures": snapshot.totalFailures,
             "uptimeSeconds": snapshot.uptimeSeconds,
-            "collectedAt": ISO8601DateFormatter().string(from: snapshot.collectedAt)
+            "collectedAt": AROISO8601.string(from: snapshot.collectedAt)
         ]
 
         var featureSetsArray: [[String: Any]] = []

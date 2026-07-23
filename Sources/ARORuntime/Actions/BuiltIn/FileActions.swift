@@ -95,7 +95,7 @@ public struct ListAction: ActionImplementation {
 // MARK: - Directory Entry Builder
 
 /// Build a file-entry dict from a URL, shared between Darwin and Linux code paths.
-private func buildEntry(url: URL, fmt: ISO8601DateFormatter) -> [String: any Sendable]? {
+private func buildEntry(url: URL) -> [String: any Sendable]? {
     guard let res = try? url.resourceValues(
         forKeys: [.isDirectoryKey, .fileSizeKey,
                   .contentModificationDateKey, .creationDateKey]
@@ -110,8 +110,8 @@ private func buildEntry(url: URL, fmt: ISO8601DateFormatter) -> [String: any Sen
         "isFile": !isDirectory,
         "isDirectory": isDirectory
     ]
-    if let d = res.contentModificationDate { dict["modified"] = fmt.string(from: d) }
-    if let d = res.creationDate           { dict["created"]  = fmt.string(from: d) }
+    if let d = res.contentModificationDate { dict["modified"] = AROISO8601.string(from: d) }
+    if let d = res.creationDate           { dict["created"]  = AROISO8601.string(from: d) }
     return dict
 }
 
@@ -123,7 +123,6 @@ private func buildEntry(url: URL, fmt: ISO8601DateFormatter) -> [String: any Sen
 public final class LazyDirectoryList: @unchecked Sendable {
     private let enumerator: FileManager.DirectoryEnumerator
     private let pattern: String?
-    private let fmt = ISO8601DateFormatter()
 
     public init(enumerator: FileManager.DirectoryEnumerator, pattern: String?) {
         self.enumerator = enumerator
@@ -148,10 +147,10 @@ public final class LazyDirectoryList: @unchecked Sendable {
             // On Linux, there is no ObjC runtime, so a plain closure is used instead.
             #if canImport(ObjectiveC)
             let entry: [String: any Sendable]? = autoreleasepool {
-                buildEntry(url: url, fmt: self.fmt)
+                buildEntry(url: url)
             }
             #else
-            let entry: [String: any Sendable]? = buildEntry(url: url, fmt: self.fmt)
+            let entry: [String: any Sendable]? = buildEntry(url: url)
             #endif
             if let entry = entry { return entry }
         }

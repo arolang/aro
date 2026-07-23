@@ -575,8 +575,7 @@ public struct FormatSerializer: Sendable {
     // MARK: - Log Serialization
 
     private static func serializeLog(_ value: any Sendable) -> String {
-        let dateFormatter = ISO8601DateFormatter()
-        let timestamp = dateFormatter.string(from: Date())
+        let timestamp = AROISO8601.string(from: Date())
 
         switch value {
         case let array as [any Sendable]:

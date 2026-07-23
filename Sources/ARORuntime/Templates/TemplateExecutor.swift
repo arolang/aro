@@ -499,18 +499,8 @@ public final class TemplateExecutor: @unchecked Sendable {
 
     /// Format an ISO date string to a custom format
     private func formatDate(_ isoString: String, format: String) -> String {
-        // Parse ISO 8601 date
-        let isoFormatter = ISO8601DateFormatter()
-        isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-
-        var date = isoFormatter.date(from: isoString)
-        if date == nil {
-            // Try without fractional seconds
-            isoFormatter.formatOptions = [.withInternetDateTime]
-            date = isoFormatter.date(from: isoString)
-        }
-
-        guard let parsedDate = date else {
+        // Parse ISO 8601 date (Foundation-free; handles fractional + offset)
+        guard let parsedDate = AROISO8601.date(from: isoString) else {
             return isoString // Return original if parsing fails
         }
 

@@ -57,12 +57,30 @@ non-Essentials APIs they use:
   (→ 93 flipped total).
 - ✅ **`swift build --target ARORuntime` succeeds** on macOS with phases 1+2.
 
+## Done in this branch (Phase 3a — ISO 8601 dates)
+
+- **`Compat/AROISO8601.swift`** — Foundation-free ISO 8601 (UTC) formatting and
+  parsing. On this toolchain even `ISO8601FormatStyle` / `TimeZone` / `Calendar`
+  are *absent* from `FoundationEssentials`, so this uses **only**
+  `Date.timeIntervalSince1970` plus integer arithmetic (Hinnant's proleptic-
+  Gregorian day-count). Verified byte-for-byte against `ISO8601DateFormatter`
+  across epoch, pre-1970, year 9999, leap day, fractional seconds, `±hh:mm`
+  offsets, and round-trips.
+- **All peripheral `ISO8601DateFormatter` sites removed** (Metrics, Git,
+  SendableConversion, ActionBridge, ServerActions, FormatSerializer,
+  FileSystem\*, EventObject, ConnectionObject, TemplateExecutor ISO parse),
+  including dropping passed/stored formatter objects.
+- `EventObject` flipped; `ConnectionObject` deliberately kept on `Foundation`
+  (it uses `JSONSerialization`, which is not in Essentials).
+- ✅ **`swift build --target ARORuntime` succeeds** (phases 1+2+3a).
+
 ## Remaining phases
 
-3. **Dates** — ISO8601 via `Date.ISO8601FormatStyle` (Essentials). `Calendar`
-   arithmetic (`ARORecurrence`, `DateOffset`) genuinely needs ICU; either accept
-   `FoundationInternationalization` there or reimplement the proleptic-Gregorian
-   math.
+3b. **Calendar dates** — `ARODate.iso` (timezone-aware) and the `Calendar` math in
+   `ARORecurrence` / `ARODateRange` / `DateService` need a proleptic-Gregorian
+   `AROCalendar` (day-of-week, nth-weekday, month arithmetic) since `Calendar` /
+   `TimeZone` are not in Essentials here. The `AROISO8601` day-count core is a
+   starting point.
 4. **Networking** — route `URLSession` through the existing `AsyncHTTPClient`
    backend and delete `HTTP/Client/URLSessionHTTPClient.swift`. Removes `libcurl`.
 5. **Subprocess / FileHandle** — the deepest change: adopt `swift-subprocess` /
