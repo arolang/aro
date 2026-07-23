@@ -3,10 +3,11 @@
 // ARO Runtime - Test Environment Cleanup Utilities
 // ============================================================
 
-#if canImport(FoundationEssentials)
-import FoundationEssentials
-#else
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
 #endif
 
 /// Global cleanup utility for test environments

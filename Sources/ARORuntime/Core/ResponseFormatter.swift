@@ -3,11 +3,7 @@
 // ARO Runtime - Context-Aware Response Formatting
 // ============================================================
 
-#if canImport(FoundationEssentials)
-import FoundationEssentials
-#else
 import Foundation
-#endif
 
 /// Formats responses and values based on output context
 public struct ResponseFormatter: Sendable {

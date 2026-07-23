@@ -15,6 +15,7 @@ import FoundationEssentials
 #else
 import Foundation
 #endif
+import Dispatch
 import AROParser
 
 #if !os(Windows)

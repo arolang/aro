@@ -12,6 +12,7 @@ import FoundationEssentials
 #else
 import Foundation
 #endif
+import Dispatch
 import AROParser
 
 /// Unified action runner that bridges async actions for synchronous callers

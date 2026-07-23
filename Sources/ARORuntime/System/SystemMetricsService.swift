@@ -8,6 +8,7 @@ import FoundationEssentials
 #else
 import Foundation
 #endif
+import Dispatch
 
 #if canImport(Darwin)
 import Darwin

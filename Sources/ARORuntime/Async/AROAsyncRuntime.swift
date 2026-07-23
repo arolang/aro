@@ -18,6 +18,7 @@ import FoundationEssentials
 #else
 import Foundation
 #endif
+import Dispatch
 
 #if !os(Windows)
 import NIO
