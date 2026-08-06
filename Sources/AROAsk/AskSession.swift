@@ -28,7 +28,7 @@ public struct AskSessionConfig: Sendable {
 
     public init(
         workingDirectory: URL,
-        model: String = "ARO-Lang/aro-coder-4bit",
+        model: String = "ARO-Lang/aro-coder-6bit",
         autoApproveAll: Bool = false,
         maxToolCallRounds: Int = 25,
         temperature: Double = 0.2,
@@ -174,6 +174,10 @@ public actor AskSession {
 
     private func startMCPBridges() async {
         var servers: [MCPServerConfig] = []
+        // No persisted context yet (first run) or an unreadable/corrupt store
+        // → start from an empty list; the built-in `aro mcp` bridge is appended
+        // below regardless, so a load failure just means no user-configured
+        // extra servers this session.
         if let existing = try? contextStore.load(), let configured = existing.mcpServers {
             servers = configured
         }
@@ -254,6 +258,9 @@ public actor AskSession {
 
     static func modifiedPath(tool: String, argumentsJSON: String) -> String? {
         guard let keys = mutatingToolPathKeys[tool] else { return nil }
+        // `argumentsJSON` is model-generated and may be malformed mid-stream;
+        // an unparseable blob (`try?` → nil) just means "no path detected here",
+        // which the caller already handles as nil.
         guard let data = argumentsJSON.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
@@ -289,6 +296,9 @@ public actor AskSession {
         // disk, so "write a function here" sees exactly what the user is
         // looking at. Falls back to disk when no editor host is attached.
         let live = await editorHooks?.liveText(url.path)
+        // The focus file is optional context. If there's no live buffer and the
+        // disk read fails (`try?` → nil) — deleted, unreadable, non-UTF-8 — we
+        // simply inject no OPEN FILE block rather than aborting the request.
         guard let content = live ?? (try? String(contentsOf: url, encoding: .utf8))
         else { return nil }
         let display = displayPath(for: url)
@@ -510,6 +520,53 @@ public actor AskSession {
                 }
             }
 
+            // Disguised-tool retry: the model sometimes "calls" a tool by
+            // printing it as a shell command in a ```bash block (e.g.
+            // `aro_mcp_aro_check /path`) instead of using the tool-call
+            // protocol, so nothing runs and the user gets a fake command.
+            // Nudge it once to re-issue as a real tool call. Operate on a
+            // copy so the corrective turn never lands in saved context.
+            if (reply.toolCalls ?? []).isEmpty
+                && looksLikeDisguisedToolCall(stripped.text, toolNames: tools.map { $0.function.name }) {
+                emitStatus(
+                    "model wrote a tool call as a code block instead of invoking it — " +
+                    "retrying via the tool-call protocol…"
+                )
+                var nudgeMessages = context.messages
+                nudgeMessages.append(AskMessage(
+                    role: "assistant",
+                    content: stripped.text.isEmpty ? nil : stripped.text,
+                    toolCalls: nil
+                ))
+                nudgeMessages.append(AskMessage(
+                    role: "user",
+                    content: """
+                    That tool call was written as a code block, so it did not run. \
+                    Never print a tool name (such as read_file or aro_check) as a shell \
+                    command or inside a code fence. Invoke the tool through the tool-call \
+                    protocol so it actually executes, then use its result to answer.
+                    """
+                ))
+                let nudgeRequest = LMChatRequest(
+                    model: config.model,
+                    messages: await requestMessages(from: nudgeMessages),
+                    tools: tools.isEmpty ? nil : tools,
+                    temperature: config.temperature,
+                    stream: false
+                )
+                let nudgeReply = try await backend.chat(request: nudgeRequest)
+                if Self.isVerbose, let raw = nudgeReply.content, !raw.isEmpty {
+                    FileHandle.standardError.write(Data(
+                        "\n=== model raw output (tool-call nudge) ===\n\(raw)\n=== end raw ===\n\n".utf8
+                    ))
+                }
+                let nudgeStripped = stripThinking(nudgeReply.content ?? "")
+                if !(nudgeReply.toolCalls ?? []).isEmpty || !nudgeStripped.text.isEmpty {
+                    reply = nudgeReply
+                    stripped = nudgeStripped
+                }
+            }
+
             if stripped.truncatedDuringThinking {
                 // Retry didn't help (or wasn't run). Surface the tail of
                 // the reasoning block as a best-effort explanation —
@@ -529,6 +586,17 @@ public actor AskSession {
                         "or `aro ask -v` to see what it was thinking about"
                     )
                 }
+            }
+
+            // Normalise the missing-space-before-`<` bug the base model bakes
+            // into ARO output, for every backend (see normalizeAROWhitespace).
+            // Done before persist so the saved turn, the self-repair `aro
+            // check`, and the returned text all see the corrected code.
+            if !stripped.text.isEmpty {
+                stripped = StrippedReply(
+                    text: normalizeAROWhitespace(stripped.text),
+                    truncatedDuringThinking: stripped.truncatedDuringThinking
+                )
             }
 
             // Persist assistant turn (stripped)
@@ -587,6 +655,9 @@ public actor AskSession {
                     // first failure but bounds the retry storm.
                     if let consec = toolConsecutiveFailures[name], consec > 0 {
                         let delayMs = min(2000, 200 * (1 << min(consec - 1, 4)))
+                        // Task.sleep only throws on cancellation; a cancelled
+                        // backoff should just fall through to the attempt (the
+                        // dispatch below will observe cancellation itself).
                         try? await Task.sleep(for: .milliseconds(delayMs))
                     }
                     output = try await registry.dispatch(
@@ -678,6 +749,9 @@ public actor AskSession {
     /// Extract ```aro code blocks from text.
     private func extractAroBlocks(_ text: String) -> [String] {
         let pattern = #"```aro\n([\s\S]*?)```"#
+        // Compile-time-constant pattern: `try?` can only yield nil if this
+        // literal is edited into something invalid, which a test would catch.
+        // At runtime it always compiles, so "no blocks" is the honest result.
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         let range = NSRange(text.startIndex..., in: text)
         return regex.matches(in: text, range: range).compactMap { match in
@@ -696,6 +770,9 @@ public actor AskSession {
     /// prose never triggers the loop.
     private func containsCompleteProgram(in text: String) -> Bool {
         let pattern = #"```aro\n[\s\S]*?\(\s*[\w\- ]+\s*:\s*[^)]+\)\s*\{"#
+        // Compile-time-constant pattern (see extractAroBlocks): only nil if the
+        // literal itself is broken. Runtime failure → "no complete program",
+        // which just skips the repair loop — a safe degradation.
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
         let r = NSRange(text.startIndex..., in: text)
         return regex.firstMatch(in: text, range: r) != nil
@@ -714,9 +791,74 @@ public actor AskSession {
             "read_proposal", "parse_aro", "run_shell", "write_openapi",
         ]
         let pattern = #"\b(\#(toolNames.joined(separator: "|")))\s*\("#
+        // Pattern is built from the fixed `toolNames` list (plain identifiers),
+        // so it always compiles; `try?` → nil is unreachable at runtime and the
+        // `false` fallback would merely skip the inlined-tool-call hint.
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
         let r = NSRange(block.startIndex..., in: block)
         return regex.firstMatch(in: block, range: r) != nil
+    }
+
+    /// True when the reply carries no structured tool call but a fenced code
+    /// block is really a disguised tool invocation — the model wrote the tool
+    /// as a shell command (```bash\naro_mcp_aro_check /path\n```) or a
+    /// function call in a non-ARO block instead of using the JSON tool-call
+    /// protocol, so nothing actually ran. Matches the underscore /
+    /// `aro_mcp_`-prefixed TOOL names, never the space-separated `aro check`
+    /// CLI form, so legitimate CLI examples in answers are left untouched.
+    private func looksLikeDisguisedToolCall(_ text: String, toolNames: [String]) -> Bool {
+        guard !toolNames.isEmpty else { return false }
+        // Candidate command tokens: each tool name plus the wrapper prefixes
+        // the model invents when it can't reach the real protocol.
+        var tokens = Set<String>()
+        for name in toolNames {
+            tokens.insert(name)
+            tokens.insert("aro_mcp_" + name)
+            tokens.insert("mcp_" + name)
+            tokens.insert("functions." + name)
+        }
+        // Scan fenced code blocks only — prose that merely names a tool is
+        // fine; a runnable-looking block is the failure signal.
+        // Compile-time-constant fence pattern: only nil if this literal is
+        // broken (a test would catch it); at runtime it always compiles.
+        guard let fence = try? NSRegularExpression(
+            pattern: #"```[^\n]*\n(.*?)```"#, options: [.dotMatchesLineSeparators]
+        ) else { return false }
+        let full = NSRange(text.startIndex..., in: text)
+        for m in fence.matches(in: text, range: full) {
+            guard let br = Range(m.range(at: 1), in: text) else { continue }
+            for rawLine in text[br].split(separator: "\n") {
+                var line = rawLine.trimmingCharacters(in: .whitespaces)
+                if line.hasPrefix("$ ") { line = String(line.dropFirst(2)) }
+                // First token, up to whitespace or an opening paren.
+                let head = line.prefix { $0 != " " && $0 != "\t" && $0 != "(" }
+                if tokens.contains(String(head)) { return true }
+            }
+        }
+        return false
+    }
+
+    /// Insert the missing space before `<` that the base model bakes into
+    /// ARO output (`Return an<OK: status>.` → `Return an <OK: status>.`,
+    /// `... to the<console>.` → `... to the <console>.`). The name after `<`
+    /// may be lowercase (system objects, qualifiers, variables) or uppercase
+    /// (status literals like OK/Created and PascalCase event names), so the
+    /// class spans both. Canonical ARO always has whitespace before `<`, so
+    /// the rewrite is safe; the space-separated `aro check` CLI form and
+    /// spaced comparisons (`count < 3`) are left untouched. Applied here
+    /// rather than in a single backend so every backend — MLX, llama-server,
+    /// remote, OpenAI — gets the same correction. Mirrors
+    /// `Train/script/config.py::_normalize_aro_whitespace`.
+    private static let missingSpaceBeforeAngle: NSRegularExpression = {
+        // Force-try is fine — the pattern is a compile-time literal.
+        try! NSRegularExpression(pattern: #"(\w)<([A-Za-z])"#)
+    }()
+
+    private func normalizeAROWhitespace(_ text: String) -> String {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return Self.missingSpaceBeforeAngle.stringByReplacingMatches(
+            in: text, range: range, withTemplate: "$1 <$2"
+        )
     }
 
     /// Render a short preview of a proposed fix for printing between
@@ -744,6 +886,8 @@ public actor AskSession {
                 arguments: ["check", tmp.path],
                 timeout: 10
             )
+            // Best-effort temp cleanup; a leftover dir under the system temp
+            // directory is harmless and reclaimed by the OS.
             try? fm.removeItem(at: tmp)
             if result.exitCode == 0 {
                 return (true, "")
@@ -752,6 +896,8 @@ public actor AskSession {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return (false, String(error.prefix(500)))
         } catch {
+            // Best-effort cleanup on the error path too; the check already
+            // failed, so a leftover temp dir is the least of our concerns.
             try? fm.removeItem(at: tmp)
             return (false, "aro check failed: \(error)")
         }
@@ -1188,6 +1334,9 @@ public actor AskSession {
             // Parse multi-file output (## filename.aro headers)
             var fixedFiles: [String: String] = [:]
             let filePattern = #"##\s+(\S+\.aro)\s*\n```aro\n([\s\S]*?)```"#
+            // Compile-time-constant pattern; nil is unreachable at runtime. If
+            // it ever failed, `fixedFiles` stays empty and the fallback below
+            // uses the first block as main.aro.
             if let regex = try? NSRegularExpression(pattern: filePattern) {
                 let range = NSRange(output.startIndex..., in: output)
                 for match in regex.matches(in: output, range: range) {
@@ -1208,6 +1357,8 @@ public actor AskSession {
             // Step 3: Validate the fix with aro check
             let tmpDir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            // Best-effort cleanup of the validation sandbox; harmless if it
+            // lingers under the system temp directory.
             defer { try? fm.removeItem(at: tmpDir) }
 
             for (name, code) in fixedFiles {
@@ -1221,6 +1372,11 @@ public actor AskSession {
                     if fileURL.pathExtension != "aro" && !fileURL.hasDirectoryPath {
                         let rel = fileURL.path.replacingOccurrences(of: appDir.path + "/", with: "")
                         let dest = tmpDir.appendingPathComponent(rel)
+                        // Best-effort copy of sidecars (openapi.yaml, .store) into
+                        // the validation sandbox. A failed copy only makes the
+                        // `aro check` slightly less complete for that one file; it
+                        // never corrupts anything, so we skip it silently rather
+                        // than abort validating the model's fix.
                         try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                         try? fm.copyItem(at: fileURL, to: dest)
                     }
@@ -1276,6 +1432,9 @@ extension AskMessage {
     func toRequestMessage() -> LMChatRequest.Message {
         var toolCallsValue: [LMToolCall]? = nil
         if let raw = toolCalls, let data = raw.data(using: .utf8) {
+            // Persisted tool-call JSON we wrote ourselves; a decode failure
+            // (schema drift across an upgrade, truncated history) degrades this
+            // message to plain text rather than crashing history rendering.
             toolCallsValue = try? JSONDecoder().decode([LMToolCall].self, from: data)
         }
         return LMChatRequest.Message(

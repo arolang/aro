@@ -108,21 +108,30 @@ struct BuildCommand: AsyncParsableCommand {
             print()
         }
 
-        // Warn about writable .store files — compiled binaries always load them
-        // as read-only, so the o+w bit is harmless (but may surprise the user).
+        // Inform about writable .store files — compiled binaries persist changes
+        // back to the .store file placed next to the executable (issue #442),
+        // matching `aro run`. The o+w bit is preserved into the bundle.
         let writableStores = appConfig.storeFiles.filter { $0.isWritable }
         if !writableStores.isEmpty {
-            print("Warning: Store files with world-write permission will be treated as read-only in compiled binaries.")
+            print("Note: Writable store files persist changes to the .store file next to the binary.")
             for store in writableStores {
-                print("  - \(store.filePath.lastPathComponent) has o+w permission set")
+                print("  - \(store.filePath.lastPathComponent) -> \(store.repositoryName) (writable, persisted next to the binary)")
             }
-            print("Hint: chmod o-w <file>.store to silence this warning.")
+            print("Hint: the .store file next to the binary must be writable by the running user; chmod o-w <file>.store for a read-only (seed-only) store.")
         }
 
         // Compile all source files to AST
         let compiler = Compiler()
         var allDiagnostics: [Diagnostic] = []
         var compiledPrograms: [AnalyzedProgram] = []
+
+        // Issue #231 — DWARF source-mapping provenance. The AST does not
+        // track which file a feature set came from, so we record it here
+        // while we still know the origin file: map each feature-set name
+        // to its `.aro` basename, and remember the file that holds
+        // `Application-Start` (the entry / fallback file).
+        var sourceFileMap: [String: String] = [:]
+        var entryFilename: String?
 
         AROLogger.debug("Starting compilation of \(appConfig.sourceFiles.count) files", subsystem: "build")
 
@@ -144,8 +153,24 @@ struct BuildCommand: AsyncParsableCommand {
 
             if result.isSuccess {
                 compiledPrograms.append(result.analyzedProgram)
+                let basename = sourceFile.lastPathComponent
+                for afs in result.analyzedProgram.featureSets {
+                    let name = afs.featureSet.name
+                    sourceFileMap[name] = basename
+                    if name == "Application-Start" {
+                        entryFilename = basename
+                    }
+                }
             }
         }
+
+        // Absolute app source directory becomes DW_AT_comp_dir; a real
+        // (non-empty) comp_dir is what makes macOS `ld64` emit an N_OSO
+        // stab for our object so `dsymutil` relocates our DWARF (#231).
+        let sourceDirectory = appConfig.rootPath.standardizedFileURL.path
+        let resolvedEntryFilename = entryFilename
+            ?? appConfig.sourceFiles.first?.lastPathComponent
+            ?? "aro_program.aro"
 
         AROLogger.debug("Compilation completed, \(compiledPrograms.count) programs", subsystem: "build")
 
@@ -187,26 +212,16 @@ struct BuildCommand: AsyncParsableCommand {
             print()
         }
 
-        // Determine output paths.
-        // --output may be a bare name (resolved against rootPath, in-place) or an
-        // absolute/relative path (out-of-place). Intermediate .ll/.o always stay in
-        // the workspace's .build dir keyed by the binary's filename, never the full
-        // path — otherwise an absolute --output produces nested junk dirs.
-        let outputArg = output ?? appConfig.rootPath.lastPathComponent
-        let buildDir = appConfig.rootPath.appendingPathComponent(".build")
-
-        // On Windows, executables need .exe extension
-        #if os(Windows)
-        let outputArgWithExt = outputArg.hasSuffix(".exe") ? outputArg : outputArg + ".exe"
-        #else
-        let outputArgWithExt = outputArg
-        #endif
-
-        let binaryPath = URL(fileURLWithPath: outputArgWithExt, relativeTo: appConfig.rootPath)
-            .standardizedFileURL
-        let intermediateBaseName = binaryPath.deletingPathExtension().lastPathComponent
-        let llPath = buildDir.appendingPathComponent("\(intermediateBaseName).ll")
-        let objectPath = buildDir.appendingPathComponent("\(intermediateBaseName).o").path
+        // Determine output paths. Binary layout + platform-flag concerns (the
+        // Windows .exe suffix, .build intermediates, managed-plugin dirs) live in
+        // BuildLayout (#354) so the command stays a thin coordinator.
+        let layout = BuildLayout(rootPath: appConfig.rootPath, output: output)
+        let binaryPath = layout.binaryPath
+        let buildDir = layout.buildDir
+        let llPath = layout.llPath
+        let objectPath = layout.objectPath
+        let sourceManagedPluginsDirEarly = layout.sourceManagedPluginsDir
+        let outputManagedPluginsDirEarly = layout.outputManagedPluginsDir
 
         AROLogger.debug("Binary path: \(binaryPath.path)", subsystem: "build")
 
@@ -218,19 +233,10 @@ struct BuildCommand: AsyncParsableCommand {
         // Native plugins (C/Rust/Swift) are statically linked via symbol renaming.
         // Python plugins fall back to base64 embedding (they run via subprocess).
         // The full pipeline lives in PluginCompiler (#366) so it stays reusable.
-        // Check both "Plugins" (canonical) and "plugins" (convention) — Linux is case-sensitive
-        let pluginsDirCandidates = [
-            appConfig.rootPath.appendingPathComponent("Plugins"),
-            appConfig.rootPath.appendingPathComponent("plugins"),
-        ]
-        let sourceManagedPluginsDirEarly = pluginsDirCandidates.first(where: { FileManager.default.fileExists(atPath: $0.path) })
-            ?? appConfig.rootPath.appendingPathComponent("Plugins")
-        let outputManagedPluginsDirEarly = binaryPath.deletingLastPathComponent().appendingPathComponent("Plugins")
-
         let pluginCompiler = PluginCompiler(
             sourcePluginsDir: sourceManagedPluginsDirEarly,
             outputPluginsDir: outputManagedPluginsDirEarly,
-            staticBuildDir: buildDir.appendingPathComponent("static-plugins"),
+            staticBuildDir: layout.staticPluginsDir,
             verbose: verbose
         )
         let compiledPlugins = try await pluginCompiler.compile(buildDir: buildDir)
@@ -247,54 +253,11 @@ struct BuildCommand: AsyncParsableCommand {
 
         AROLogger.debug("Starting LLVM IR generation", subsystem: "build")
 
-        // Serialize OpenAPI spec to JSON for embedding (if present)
-        var openAPISpecJSON: String? = nil
-        if let spec = appConfig.openAPISpec {
-            do {
-                let encoder = JSONEncoder()
-                let jsonData = try encoder.encode(spec)
-                openAPISpecJSON = String(data: jsonData, encoding: .utf8)
-                if verbose {
-                    print("  Embedding OpenAPI spec (\(jsonData.count) bytes)")
-                }
-            } catch {
-                print("Warning: Could not serialize OpenAPI spec: \(error)")
-                // Continue without embedding - fall back to file-based loading at runtime
-            }
-        }
-
-        // Discover and serialize templates for embedding (ARO-0050)
-        var templatesJSON: String? = nil
-        let templatesDir = appConfig.rootPath.appendingPathComponent("templates")
-        if FileManager.default.fileExists(atPath: templatesDir.path) {
-            do {
-                var templates: [String: String] = [:]
-                let enumerator = FileManager.default.enumerator(at: templatesDir, includingPropertiesForKeys: nil)
-                while let fileURL = enumerator?.nextObject() as? URL {
-                    var isDirectory: ObjCBool = false
-                    FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDirectory)
-                    if !isDirectory.boolValue {
-                        // Get relative path from templates directory
-                        let relativePath = fileURL.path.replacingOccurrences(
-                            of: templatesDir.path + "/",
-                            with: ""
-                        )
-                        let content = try String(contentsOf: fileURL, encoding: .utf8)
-                        templates[relativePath] = content
-                    }
-                }
-                if !templates.isEmpty {
-                    let jsonData = try JSONSerialization.data(withJSONObject: templates)
-                    templatesJSON = String(data: jsonData, encoding: .utf8)
-                    if verbose {
-                        print("  Embedding \(templates.count) template(s) (\(jsonData.count) bytes)")
-                    }
-                }
-            } catch {
-                print("Warning: Could not serialize templates: \(error)")
-                // Continue without embedding - fall back to file-based loading at runtime
-            }
-        }
+        // Gather assets embedded into the binary (OpenAPI contract + templates).
+        // The serialization / directory-walking lives in BuildAssetCollector (#354);
+        // both return nil to fall back to file-based loading at runtime.
+        let openAPISpecJSON = BuildAssetCollector.openAPISpecJSON(from: appConfig.openAPISpec, verbose: verbose)
+        let templatesJSON = BuildAssetCollector.templatesJSON(rootPath: appConfig.rootPath, verbose: verbose)
 
         #if os(Windows)
         print("Error: Native compilation is not yet supported on Windows.")
@@ -302,208 +265,47 @@ struct BuildCommand: AsyncParsableCommand {
         print("Use 'aro run' to execute ARO programs in interpreter mode instead.")
         throw ExitCode.failure
         #else
-        let llvmResult: LLVMCodeGenerationResult
-
-        do {
-            let codeGenerator = LLVMCodeGenerator()
-            llvmResult = try codeGenerator.generate(
-                program: mergedProgram,
-                openAPISpecJSON: openAPISpecJSON,
-                templatesJSON: templatesJSON,
-                embeddedPlugins: embeddedPlugins.isEmpty ? nil : embeddedPlugins,
-                staticPlugins: staticPluginIRInfos.isEmpty ? nil : staticPluginIRInfos,
-                pythonPlugins: pythonPluginIRInfos.isEmpty ? nil : pythonPluginIRInfos
-            )
-            AROLogger.debug("LLVM IR generated successfully", subsystem: "build")
-        } catch {
-            AROLogger.error("LLVM generation failed: \(error)", subsystem: "build")
-            print("Code generation error: \(error)")
-            throw ExitCode.failure
-        }
-
-        if verbose {
-            print("  LLVM module generated")
-        }
-
-        // Write LLVM IR text if requested
-        if emitLLVM {
-            do {
-                try llvmResult.irText.write(toFile: llPath.path, atomically: true, encoding: .utf8)
-                print("LLVM IR written to: \(llPath.path)")
-            } catch {
-                print("Error writing LLVM IR: \(error)")
-                throw ExitCode.failure
-            }
-            return
-        }
-
-        // Write LLVM IR to file for llc
-        do {
-            try llvmResult.irText.write(toFile: llPath.path, atomically: true, encoding: .utf8)
-            if verbose {
-                print("  LLVM IR written: \(llPath.lastPathComponent)")
-            }
-        } catch {
-            print("Error writing LLVM IR: \(error)")
-            throw ExitCode.failure
-        }
-
-        // Compile LLVM IR to object file using llc
-        if verbose {
-            print("Emitting object file...")
-        }
-
-        // Release mode enables all optimizations
-        let effectiveOptimize = optimize || release
-        let effectiveSize = size || release
-        let effectiveStrip = strip || release
-
-        let emitter = LLVMEmitter()
-        // llc only supports O0-O3, use O2 for both speed and size optimization
-        // (size optimization is applied during linking stage with -Os)
-        let optLevel: LLVMEmitter.OptimizationLevel = (effectiveOptimize || effectiveSize) ? .o2 : .none
-
-        do {
-            try emitter.emitObject(irPath: llPath.path, to: objectPath, optimize: optLevel)
-            if verbose {
-                print("  Object file created")
-            }
-        } catch {
-            print("LLVM emission error: \(error)")
-            print("LLVM IR at: \(llPath.path) for debugging")
-            throw ExitCode.failure
-        }
-
-        // Find the ARORuntime library (contains C-callable bridge via @_cdecl)
-        guard let runtimeLibPath = findARORuntimeLibrary() else {
-            AROLogger.error("Runtime library not found", subsystem: "build")
-            print("Error: ARORuntime library not found.")
-            throw ExitCode.failure
-        }
-
-        AROLogger.debug("Runtime library found: \(runtimeLibPath)", subsystem: "build")
-
-        if verbose {
-            print("Using runtime: \(runtimeLibPath)")
-        }
-
-        // Link to final executable
-        if verbose {
-            print("Linking executable...")
-            // Show Swift library path for debugging
-            let linkerTest = CCompiler(runtimeLibraryPath: runtimeLibPath, verbose: verbose)
-            if let swiftPath = linkerTest.getSwiftLibPath() {
-                print("  Swift libraries: \(swiftPath)")
-            } else {
-                print("  Warning: Swift library path not found")
-            }
-        }
-
-        AROLogger.debug("Starting linker", subsystem: "build")
-        AROLogger.debug("Object file: \(objectPath)", subsystem: "build")
-        AROLogger.debug("Output path: \(binaryPath.path)", subsystem: "build")
-
-        AROLogger.debug("Creating CCompiler with runtime: \(runtimeLibPath)", subsystem: "build")
-
-        let linker = CCompiler(runtimeLibraryPath: runtimeLibPath, verbose: verbose)
-
-        AROLogger.debug("CCompiler created", subsystem: "build")
-
-        // --static and --dynamic are mutually exclusive; --dynamic wins if both
-        // are set (caller asked for dynamic explicitly). Default is static.
-        if staticLink && dynamicLink {
-            print("Error: --static and --dynamic are mutually exclusive.")
-            throw ExitCode.failure
-        }
-        let effectiveLinkMode: CCompiler.LinkMode = dynamicLink ? .dynamicLink : .staticLink
-
-        let linkOptions = CCompiler.LinkOptions(
-            optimize: effectiveOptimize,
-            optimizeForSize: effectiveSize,
-            strip: effectiveStrip,
-            deadStrip: effectiveStrip || effectiveSize,  // Enable dead stripping when stripping or optimizing for size
-            linkMode: effectiveLinkMode
+        // Hand the native-compilation pipeline to CompilationStrategy (#354):
+        // LLVM IR generation → object emission → link → strip → .so bundling
+        // (Linux) → codesign (macOS) → intermediate cleanup. BuildCommand stays
+        // a thin coordinator around discovery, merging, and plugin pre-compile.
+        let strategy = CompilationStrategy()
+        var request = CompilationStrategy.Request(
+            mergedProgram: mergedProgram,
+            binaryPath: binaryPath,
+            llPath: llPath,
+            objectPath: objectPath,
+            buildDir: buildDir,
+            openAPISpecJSON: openAPISpecJSON,
+            templatesJSON: templatesJSON,
+            sourceDirectory: sourceDirectory,
+            sourceFileMap: sourceFileMap,
+            entryFilename: resolvedEntryFilename,
+            embeddedPlugins: embeddedPlugins,
+            staticPluginInfos: staticPluginInfos,
+            staticPluginIRInfos: staticPluginIRInfos,
+            pythonPluginIRInfos: pythonPluginIRInfos,
+            pythonLinkerFlags: pythonLinkerFlags,
+            optimize: optimize,
+            size: size,
+            strip: strip,
+            release: release,
+            staticLink: staticLink,
+            dynamicLink: dynamicLink,
+            verbose: verbose,
+            keepIntermediate: keepIntermediate,
+            emitLLVM: emitLLVM
         )
-
-        AROLogger.debug("LinkOptions created", subsystem: "build")
-        AROLogger.debug("About to call linker.link() with objectFiles: [\(objectPath)], outputPath: \(binaryPath.path)", subsystem: "build")
-
-        do {
-            AROLogger.debug("Calling linker.link()...", subsystem: "build")
-
-            // Collect all object files: main program + statically-linked plugins + Python lib
-            var allObjectFiles = [objectPath]
-            for pluginInfo in staticPluginInfos {
-                allObjectFiles.append(contentsOf: pluginInfo.objectFiles)
-            }
-            // Add Python library if Python plugins are embedded
-            allObjectFiles.append(contentsOf: pythonLinkerFlags)
-
-            try linker.link(
-                objectFiles: allObjectFiles,
-                outputPath: binaryPath.path,
-                outputType: .executable,
-                options: linkOptions
-            )
-
-            AROLogger.debug("Linking completed", subsystem: "build")
-
-            if verbose {
-                print("  Executable created")
-            }
-        } catch {
-            AROLogger.error("Linking failed: \(error)", subsystem: "build")
-            print("Linking error: \(error)")
-            throw ExitCode.failure
-        }
-
-        // Post-build strip for maximum size reduction
-        if effectiveStrip {
-            if verbose {
-                print("Stripping symbols...")
-            }
-            try? runStripCommand(on: binaryPath.path)
-        }
-
-        // Bundle Swift runtime .so files next to the binary when --dynamic
-        // (Linux only). The binary already has rpath=$ORIGIN, so the loader
-        // picks them up at runtime — no system Swift install needed.
-        #if os(Linux)
-        if effectiveLinkMode == .dynamicLink {
-            let bundleDir = binaryPath.deletingLastPathComponent()
-            if verbose {
-                print("Bundling Swift runtime libraries into \(bundleDir.path)...")
-            }
-            let copied = bundleSwiftRuntimeSOs(into: bundleDir, verbose: verbose)
-            if verbose {
-                print("  \(copied) Swift/Foundation .so files copied")
-            }
-        }
-        #endif
-
-        // Code signing (macOS only)
         #if os(macOS)
-        if let signIdentity = sign {
-            if verbose {
-                print("Signing binary with identity: \(signIdentity)...")
-            }
-            do {
-                try runCodesignCommand(on: binaryPath.path, identity: signIdentity, hardened: hardenedRuntime)
-                if verbose {
-                    print("  Binary signed successfully")
-                }
-            } catch {
-                print("Warning: Code signing failed: \(error)")
-            }
-        }
+        request.sign = sign
+        request.hardenedRuntime = hardenedRuntime
         #endif
 
-        // Cleanup intermediate files
-        if !keepIntermediate {
-            try? FileManager.default.removeItem(at: llPath)
-            try? FileManager.default.removeItem(atPath: objectPath)
-        } else if verbose {
-            print("  Intermediate files kept at: \(buildDir.path)")
+        switch try strategy.execute(request) {
+        case .emittedLLVMOnly:
+            return
+        case .built:
+            break
         }
 
         // Compile legacy plugins/ if present (ARO-0031: plugins are compiled during build, not at runtime)
@@ -515,6 +317,11 @@ struct BuildCommand: AsyncParsableCommand {
         // "Plugins/" resolve to the same directory. Skip legacy compilation in that case to
         // avoid double-compiling managed plugins and causing module-cache conflicts.
         let isLegacySameAsManaged: Bool = {
+            // Best-effort inode probe. If either directory is missing or
+            // unreadable we can't prove they're the same file, so `try?` →
+            // nil → the guard returns false (treat them as distinct). That's
+            // the safe default: worst case we attempt legacy compilation on a
+            // dir that isn't there, which the fileExists check below skips.
             guard let legacyAttrs = try? FileManager.default.attributesOfItem(atPath: sourcePluginsDir.path),
                   let managedAttrs = try? FileManager.default.attributesOfItem(atPath: sourceManagedPluginsDirEarly.path),
                   let legacyInode = legacyAttrs[.systemFileNumber] as? UInt,
@@ -532,7 +339,9 @@ struct BuildCommand: AsyncParsableCommand {
             do {
                 try await PluginLoader.shared.compilePluginsParallel(from: sourcePluginsDir, to: outputPluginsDir)
                 if verbose {
-                    // Count compiled plugins
+                    // Count compiled plugins for the verbose report only. A
+                    // failed listing (`try?` → nil) just prints "0 plugin(s)";
+                    // the build already succeeded, so this is cosmetic.
                     let pluginFiles = try? FileManager.default.contentsOfDirectory(at: outputPluginsDir, includingPropertiesForKeys: nil)
                     let dylibCount = pluginFiles?.filter { $0.pathExtension == "dylib" || $0.pathExtension == "so" }.count ?? 0
                     print("  \(dylibCount) plugin(s) compiled to: \(outputPluginsDir.path)")
@@ -571,6 +380,8 @@ struct BuildCommand: AsyncParsableCommand {
         AROLogger.debug("Binary created successfully", subsystem: "build")
         AROLogger.debug("Path: \(binaryPath.path)", subsystem: "build")
         if FileManager.default.fileExists(atPath: binaryPath.path) {
+            // Diagnostic size readout only; `try?` → nil prints "nil" in the
+            // debug line and changes nothing about the build.
             AROLogger.debug("Binary exists, size: \(String(describing: try? FileManager.default.attributesOfItem(atPath: binaryPath.path)[.size]))", subsystem: "build")
         } else {
             AROLogger.error("Binary NOT found after build!", subsystem: "build")
@@ -581,228 +392,6 @@ struct BuildCommand: AsyncParsableCommand {
             print("Completed in \(String(format: "%.2f", elapsed))s")
         }
         #endif  // !os(Windows)
-    }
-
-    private func findARORuntimeLibrary() -> String? {
-        let fm = FileManager.default
-
-        // Environment variable override: ARO_LIB_PATH points directly to the library file
-        if let envPath = ProcessInfo.processInfo.environment["ARO_LIB_PATH"],
-           !envPath.isEmpty,
-           fm.fileExists(atPath: envPath) {
-            return envPath
-        }
-
-        // Get the path to the aro executable itself
-        let executablePath = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
-        let executableDir = executablePath.deletingLastPathComponent()
-
-        // Build search paths array programmatically
-        var searchPaths: [String] = []
-
-        // Platform-specific library names to search for
-        // Swift uses .a for static libs on all platforms, but we also check .lib for Windows
-        #if os(Windows)
-        let runtimeLibNames = ["libARORuntime.a", "ARORuntime.lib", "libARORuntime.lib"]
-        #else
-        let runtimeLibNames = ["libARORuntime.a"]
-        #endif
-
-        // 0. Check ARO_BIN environment variable directory (used in CI)
-        if let aroBinPath = ProcessInfo.processInfo.environment["ARO_BIN"] {
-            #if os(Windows)
-            // On Windows, avoid URL manipulation which has path format issues
-            // Just do simple string manipulation with backslashes
-            var aroBinDir: String
-            if let lastBackslash = aroBinPath.lastIndex(of: "\\") {
-                aroBinDir = String(aroBinPath[..<lastBackslash])
-            } else if let lastSlash = aroBinPath.lastIndex(of: "/") {
-                aroBinDir = String(aroBinPath[..<lastSlash])
-            } else {
-                aroBinDir = "."
-            }
-            for libName in runtimeLibNames {
-                searchPaths.append(aroBinDir + "\\" + libName)
-            }
-            #else
-            let aroBinDir = URL(fileURLWithPath: aroBinPath).deletingLastPathComponent()
-            for libName in runtimeLibNames {
-                searchPaths.append(aroBinDir.appendingPathComponent(libName).path)
-            }
-            #endif
-        }
-
-        // 1. Same directory as executable (for distributed binaries/artifacts)
-        // This is the primary location for CI/CD artifacts
-        #if os(Windows)
-        // On Windows, use string manipulation to avoid URL path issues
-        let execPathStr = executablePath.path
-        var execDirStr: String
-        if let lastBackslash = execPathStr.lastIndex(of: "\\") {
-            execDirStr = String(execPathStr[..<lastBackslash])
-        } else if let lastSlash = execPathStr.lastIndex(of: "/") {
-            execDirStr = String(execPathStr[..<lastSlash])
-        } else {
-            execDirStr = "."
-        }
-        // Remove leading slash if present (URL.path artifact on Windows)
-        if execDirStr.hasPrefix("/") && execDirStr.count > 2 && execDirStr.dropFirst().first?.isLetter == true {
-            execDirStr = String(execDirStr.dropFirst())
-        }
-        for libName in runtimeLibNames {
-            searchPaths.append(execDirStr + "\\" + libName)
-        }
-        #else
-        for libName in runtimeLibNames {
-            searchPaths.append(executableDir.appendingPathComponent(libName).path)
-        }
-        #endif
-
-        // 2. Sibling lib/ directory relative to executable (standard Unix layout)
-        // e.g., /usr/local/bin/aro → /usr/local/lib/libARORuntime.a
-        #if !os(Windows)
-        let siblingLibDir = executableDir.deletingLastPathComponent().appendingPathComponent("lib")
-        for libName in runtimeLibNames {
-            searchPaths.append(siblingLibDir.appendingPathComponent(libName).path)
-        }
-        #endif
-
-        // 3. Homebrew/system install locations (Unix only)
-        #if os(macOS)
-        searchPaths.append("/opt/homebrew/lib/libARORuntime.a")  // Apple Silicon
-        searchPaths.append("/usr/local/lib/libARORuntime.a")     // Intel Mac
-        #elseif os(Linux)
-        searchPaths.append("/usr/local/lib/libARORuntime.a")
-        searchPaths.append("/usr/lib/libARORuntime.a")
-        #endif
-
-        // 4. Development build locations (platform-specific)
-        #if os(macOS)
-        searchPaths.append(".build/arm64-apple-macosx/release/libARORuntime.a")
-        searchPaths.append(".build/arm64-apple-macosx/debug/libARORuntime.a")
-        searchPaths.append(".build/x86_64-apple-macosx/release/libARORuntime.a")
-        searchPaths.append(".build/x86_64-apple-macosx/debug/libARORuntime.a")
-        searchPaths.append(".build/release/libARORuntime.a")
-        searchPaths.append(".build/debug/libARORuntime.a")
-        #elseif os(Linux)
-        searchPaths.append(".build/x86_64-unknown-linux-gnu/release/libARORuntime.a")
-        searchPaths.append(".build/x86_64-unknown-linux-gnu/debug/libARORuntime.a")
-        searchPaths.append(".build/aarch64-unknown-linux-gnu/release/libARORuntime.a")
-        searchPaths.append(".build/aarch64-unknown-linux-gnu/debug/libARORuntime.a")
-        searchPaths.append(".build/release/libARORuntime.a")
-        searchPaths.append(".build/debug/libARORuntime.a")
-        #elseif os(Windows)
-        // Check multiple library name variants on Windows
-        for libName in runtimeLibNames {
-            searchPaths.append(".build/x86_64-unknown-windows-msvc/release/\(libName)")
-            searchPaths.append(".build/x86_64-unknown-windows-msvc/debug/\(libName)")
-            searchPaths.append(".build/release/\(libName)")
-            searchPaths.append(".build/debug/\(libName)")
-        }
-        #endif
-
-        #if os(Windows)
-        // Debug output for Windows
-        var debugLog = "Searching for runtime library...\n"
-        debugLog += "ARO_BIN env: \(ProcessInfo.processInfo.environment["ARO_BIN"] ?? "not set")\n"
-        debugLog += "Executable path: \(executablePath.path)\n"
-        debugLog += "Executable dir: \(executableDir.path)\n"
-        debugLog += "Current working dir: \(fm.currentDirectoryPath)\n"
-        debugLog += "Search paths (\(searchPaths.count) total):\n"
-        for (index, path) in searchPaths.enumerated() {
-            let exists = fm.fileExists(atPath: path)
-            debugLog += "  \(index + 1). \(path) [\(exists ? "EXISTS" : "not found")]\n"
-        }
-        AROLogger.debug(debugLog, subsystem: "build")
-
-        // Also write to a debug file
-        let debugFilePath = fm.currentDirectoryPath + "\\aro-build-debug.log"
-        try? debugLog.write(toFile: debugFilePath, atomically: true, encoding: .utf8)
-        #endif
-
-        for path in searchPaths {
-            var fullPath: String
-            #if os(Windows)
-            // On Windows, use backslashes for path separators
-            // First, fix any URL.path artifacts (leading slash before drive letter)
-            var cleanPath = path
-            if cleanPath.hasPrefix("/") && cleanPath.count > 2 {
-                let afterSlash = cleanPath.dropFirst()
-                if afterSlash.first?.isLetter == true && afterSlash.dropFirst().first == ":" {
-                    // Path like "/D:/..." -> "D:/..."
-                    cleanPath = String(afterSlash)
-                }
-            }
-
-            if cleanPath.contains(":") {
-                // Absolute Windows path (e.g., "D:/path" or "D:\path")
-                fullPath = cleanPath.replacingOccurrences(of: "/", with: "\\")
-            } else if cleanPath.hasPrefix(".") {
-                // Relative to current directory
-                fullPath = fm.currentDirectoryPath + "\\" + cleanPath.replacingOccurrences(of: "/", with: "\\")
-            } else {
-                // Relative to current directory
-                fullPath = fm.currentDirectoryPath + "\\" + cleanPath.replacingOccurrences(of: "/", with: "\\")
-            }
-            #else
-            if path.hasPrefix("/") {
-                // Absolute path
-                fullPath = path
-            } else if path.hasPrefix(".") {
-                // Relative to current directory
-                fullPath = fm.currentDirectoryPath + "/" + path
-            } else {
-                // Relative to current directory
-                fullPath = fm.currentDirectoryPath + "/" + path
-            }
-            #endif
-
-            #if os(Windows)
-            let exists = fm.fileExists(atPath: fullPath)
-            AROLogger.debug("Checking: \(fullPath) -> \(exists ? "FOUND" : "not found")", subsystem: "build")
-            if exists {
-                return fullPath
-            }
-            #else
-            if fm.fileExists(atPath: fullPath) {
-                return fullPath
-            }
-            #endif
-        }
-
-        #if os(Windows)
-        AROLogger.debug("Runtime library NOT FOUND in standard locations", subsystem: "build")
-        AROLogger.debug("Attempting filesystem search...", subsystem: "build")
-
-        // Try to find libARORuntime.a near the executable
-        if let aroBinPath = ProcessInfo.processInfo.environment["ARO_BIN"] {
-            // Get the directory containing aro.exe
-            let aroBinURL = URL(fileURLWithPath: aroBinPath)
-            let aroBinDir = aroBinURL.deletingLastPathComponent()
-
-            // Try listing the directory contents
-            do {
-                let contents = try fm.contentsOfDirectory(atPath: aroBinDir.path)
-                AROLogger.debug("Contents of \(aroBinDir.path): \(contents)", subsystem: "build")
-                for item in contents {
-                    if item.contains("ARORuntime") || item.hasSuffix(".a") || item.hasSuffix(".lib") {
-                        let itemPath = aroBinDir.appendingPathComponent(item).path
-                        AROLogger.debug("Found potential library: \(itemPath)", subsystem: "build")
-                        if fm.fileExists(atPath: itemPath) {
-                            AROLogger.debug("Returning: \(itemPath)", subsystem: "build")
-                            return itemPath
-                        }
-                    }
-                }
-            } catch {
-                AROLogger.error("Error listing directory: \(error)", subsystem: "build")
-            }
-        }
-
-        AROLogger.error("Runtime library NOT FOUND anywhere", subsystem: "build")
-        #endif
-
-        return nil
     }
 
     private func mergePrograms(_ programs: [AnalyzedProgram]) -> AnalyzedProgram? {
@@ -848,129 +437,5 @@ struct BuildCommand: AsyncParsableCommand {
             featureSets: productionFeatureSets,
             globalRegistry: globalRegistry
         )
-    }
-
-    #if os(macOS)
-    private func runCodesignCommand(on binaryPath: String, identity: String, hardened: Bool) throws {
-        guard let codesignPath = ToolResolver.findTool("codesign", fallbackPaths: ["/usr/bin/codesign"]) else {
-            throw CodesignError.failed(status: -1)
-        }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: codesignPath)
-        var args = ["--sign", identity, "--force"]
-        if hardened {
-            args += ["--options", "runtime"]
-        }
-        args.append(binaryPath)
-        process.arguments = args
-        try process.run()
-        process.waitUntilExit()
-        if process.terminationStatus != 0 {
-            throw CodesignError.failed(status: process.terminationStatus)
-        }
-    }
-
-    private enum CodesignError: Error, CustomStringConvertible {
-        case failed(status: Int32)
-        var description: String { "codesign exited with status \(status)" }
-        var status: Int32 {
-            switch self { case .failed(let s): return s }
-        }
-    }
-    #endif
-
-    #if os(Linux)
-    /// Copy the Swift / Foundation `.so` files required by the linked binary
-    /// into `destination`. Returns the number of files actually copied.
-    ///
-    /// Used by `--dynamic` mode so the produced binary plus the `.so`s next to
-    /// it form a self-contained deployment unit — no system Swift install
-    /// needed on the target.
-    private func bundleSwiftRuntimeSOs(into destination: URL, verbose: Bool) -> Int {
-        // The same list the linker pulled in. Suffix .so.5 / .so.6 etc. is
-        // resolved by also copying the unversioned symlink target.
-        let names = [
-            "libswiftCore",
-            "libswift_Concurrency",
-            "libswiftGlibc",
-            "libswiftDispatch",
-            "libBlocksRuntime",
-            "libswift_StringProcessing",
-            "libswift_RegexParser",
-            "libswiftSwiftOnoneSupport",
-            "libFoundation",
-            "libFoundationEssentials",
-            "libFoundationNetworking",
-            "libdispatch",
-            "libicudataswift",
-            "libicui18nswift",
-            "libicuucswift",
-        ]
-        guard let swiftLibPath = findSwiftLibPath() else {
-            FileHandle.standardError.write(Data("[bundle] swift lib path not found; skipping\n".utf8))
-            return 0
-        }
-        let fm = FileManager.default
-        var copied = 0
-        let dirContents = (try? fm.contentsOfDirectory(atPath: swiftLibPath)) ?? []
-        for name in names {
-            // Match libfoo.so, libfoo.so.X, libfoo.so.X.Y to handle versioned
-            // SONAMEs the runtime loader expects.
-            let candidates = dirContents.filter { $0.hasPrefix("\(name).so") }
-            for entry in candidates {
-                let src = URL(fileURLWithPath: swiftLibPath).appendingPathComponent(entry)
-                let dst = destination.appendingPathComponent(entry)
-                try? fm.removeItem(at: dst)
-                do {
-                    // Resolve symlinks so the destination has the actual file,
-                    // not a dangling link into /usr/share/swift.
-                    let resolved = src.resolvingSymlinksInPath()
-                    try fm.copyItem(at: resolved, to: dst)
-                    copied += 1
-                    if verbose {
-                        print("    \(entry)")
-                    }
-                } catch {
-                    if verbose {
-                        print("    (skip) \(entry): \(error.localizedDescription)")
-                    }
-                }
-            }
-        }
-        return copied
-    }
-
-    /// Locate the Swift dynamic library directory the same way the linker does.
-    private func findSwiftLibPath() -> String? {
-        if let envPath = ProcessInfo.processInfo.environment["SWIFT_LIB_PATH"],
-           FileManager.default.fileExists(atPath: envPath) {
-            return envPath
-        }
-        let candidates = [
-            "/usr/share/swift/usr/lib/swift/linux",
-            "/usr/lib/swift/linux",
-            "/usr/local/lib/swift/linux",
-        ]
-        return candidates.first { FileManager.default.fileExists(atPath: $0) }
-    }
-    #endif
-
-    private func runStripCommand(on binaryPath: String) throws {
-        guard let stripPath = ToolResolver.findTool("strip", fallbackPaths: ["/usr/bin/strip"]) else {
-            return  // strip is optional — skip silently if not found
-        }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: stripPath)
-        #if os(macOS)
-        // -S: Remove debug symbols only, keep global symbols for dynamic linking
-        // -x: Remove local symbols (non-global)
-        process.arguments = ["-S", "-x", binaryPath]
-        #else
-        // Linux: strip all symbols
-        process.arguments = ["-s", binaryPath]
-        #endif
-
-        try process.run()
-        process.waitUntilExit()
     }
 }

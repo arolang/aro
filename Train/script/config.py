@@ -108,7 +108,7 @@ RUN_TIMESTAMP = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 SESSION_ID    = (os.environ.get('ARO_TRAIN_SESSION')
                  or f"{datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}")
 
-# ── Dataset assembly type caps (used by 16_dataset_assembly) ─────────────────
+# ── Dataset assembly type caps (used by 17_dataset_assembly) ─────────────────
 # Versioned so stats.json records which caps produced a given dataset
 # (issue #406). Changelog:
 #   v1 (initial): hard caps on every category (code_generation=600,
@@ -118,18 +118,23 @@ SESSION_ID    = (os.environ.get('ARO_TRAIN_SESSION')
 #   v2 (2026-04-22): majority caps doubled (code_generation=1200,
 #       syntax_qa=900); minority categories uncapped (None) so every
 #       sample we have is kept.
+#   v3 (2026-07-24): eval-derived generation (Train/eval_derived) added
+#       ~8k validated pairs weighted to error→fix. Raise code_generation
+#       (1200→3000) and syntax_qa (900→2500) so the distinct new examples
+#       aren't dropped, and bound correction at 4000 so the heavy error→fix
+#       set stays the dominant category without overwhelming the mix.
 # Bump TYPE_CAPS_VERSION whenever the caps change.
-TYPE_CAPS_VERSION = 'v2-2026-04-22'
+TYPE_CAPS_VERSION = 'v3-2026-07-24'
 
 TYPE_CAPS = {
-    'code_generation':     1200,   # doubled — primary task
-    'syntax_qa':           900,    # doubled — knowledge Q&A
+    'code_generation':     3000,   # raised — keep distinct eval-derived code
+    'syntax_qa':           2500,   # raised — keep distinct knowledge Q&A
     'code_explanation':    None,   # uncapped (minority)
     'fim':                 None,   # uncapped (minority)
     'code_transformation': None,   # uncapped (minority)
     'tool_calling':        None,   # uncapped — critical for aro ask
     'debugging':           None,   # uncapped — always useful
-    'correction':          None,   # uncapped — teaches model what actions DON'T exist
+    'correction':          4000,   # bounded — dominant error→fix, not overwhelming
     'full_application':    None,   # uncapped — plan → complete multi-file app
 }
 DEFAULT_TYPE_CAP = None   # uncapped by default for any new task types
@@ -155,17 +160,24 @@ STUDENT_MODEL_ID = 'mlx-community/Qwen3-8B-bf16'
 # After the first complete pipeline run, set to False for iterative improvement.
 TRAIN_ON_BASE = True
 
-PREFERRED_MODEL_ID = 'ARO-Lang/aro-coder-4bit'       # distilled 8B student (for inference)
-TEACHER_MODEL_ID   = 'ARO-Lang/aro-teacher-30b-4bit'  # fine-tuned 30B teacher (for retraining)
-BASE_MODEL_ID      = 'mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit'
+PREFERRED_MODEL_ID = 'ARO-Lang/aro-coder-6bit'       # distilled 8B student (for inference)
+# Teacher is kept at BF16 (not 4-bit): a 4-bit teacher base is lossy and, per the
+# note above, LoRA-on-4bit-base + fuse is fragile in MLX-LM. The bf16 base loads
+# heavier (~60 GB) but trains/distills reliably. (Was: ...-4bit.)
+TEACHER_MODEL_ID   = 'ARO-Lang/aro-teacher-30b-bf16'  # fine-tuned 30B teacher (for retraining)
+BASE_MODEL_ID      = 'mlx-community/Qwen3-Coder-30B-A3B-Instruct-bf16'
 
 # Legacy alias — notebooks that reference FALLBACK_MODEL_ID still work.
 FALLBACK_MODEL_ID  = BASE_MODEL_ID
 
 
-def _hf_model_exists(repo_id: str, timeout: int = 6) -> bool:
+def hf_model_exists(repo_id: str, timeout: int = 6) -> bool:
     """Return True if repo_id exists on HuggingFace Hub AND contains config.json.
-    A repo page existing is not enough — it may be an empty placeholder."""
+    A repo page existing is not enough — it may be an empty placeholder.
+
+    Public name (no leading underscore) so `from config import *` exports it —
+    notebooks call it bare. `_hf_model_exists` is kept as a backward-compat
+    alias for existing references."""
     try:
         import urllib.request
         # Check for config.json specifically — required by mlx-lm to load the model.
@@ -174,6 +186,11 @@ def _hf_model_exists(repo_id: str, timeout: int = 6) -> bool:
         return True
     except Exception:
         return False
+
+
+# Backward-compat alias (leading-underscore names are NOT exported by
+# `from config import *`, so notebooks must use the public `hf_model_exists`).
+_hf_model_exists = hf_model_exists
 
 
 def resolve_model_id() -> tuple[str, bool]:
@@ -190,7 +207,7 @@ def resolve_model_id() -> tuple[str, bool]:
     if TRAIN_ON_BASE:
         print(f'TRAIN_ON_BASE=True → using base model: {BASE_MODEL_ID}')
         return BASE_MODEL_ID, False
-    if _hf_model_exists(TEACHER_MODEL_ID):
+    if hf_model_exists(TEACHER_MODEL_ID):
         print(f'Fine-tuned teacher found on HF: {TEACHER_MODEL_ID}')
         return TEACHER_MODEL_ID, True
     print(f'Teacher not found on HuggingFace, using base: {BASE_MODEL_ID}')
@@ -891,6 +908,19 @@ You have tools to read and modify the user's project and to run the ARO
 toolchain. Invoke them via the JSON tool-call protocol, one call per tool:
 <tool_call>{{"name": "write_file", "arguments": {{"path": "main.aro", "content": "..."}}}}</tool_call>
 
+A tool call ONLY runs when emitted through this protocol. NEVER print a tool
+as a shell command or inside a code fence — that just shows the user a
+command that never executed. Do not prefix tool names with `aro_mcp_`,
+`mcp_`, or `functions.`. WRONG (nothing runs):
+```bash
+aro_mcp_aro_check /path/to/App
+```
+```sh
+read_file main.aro
+```
+RIGHT — emit the tool call directly, then use its result:
+<tool_call>{{"name": "aro_check", "arguments": {{"path": "/path/to/App"}}}}</tool_call>
+
 AVAILABLE TOOLS (name(arguments) — purpose):
   read_file(path, offset?, limit?)          read a file with line numbers
   write_file(path, content)                 create or overwrite a file
@@ -1104,11 +1134,15 @@ def clean_notebook_pairs(notebook_tag: str) -> int:
 # Hand-written corpus already has the space, so this regex is a no-op there.
 # ---------------------------------------------------------------------------
 
-_MISSING_SPACE_BEFORE_ANGLE_RE = _re.compile(r'(\w)<([a-z])')
+# The name after `<` may be lowercase (system objects, qualifiers,
+# variables) or uppercase (status literals like OK/Created/BadRequest and
+# PascalCase event names), so the class spans both cases. Mirrors
+# NativeMLXBackend.missingSpaceBeforeAngle.
+_MISSING_SPACE_BEFORE_ANGLE_RE = _re.compile(r'(\w)<([A-Za-z])')
 
 
 def _normalize_aro_whitespace(text: str) -> str:
-    """Insert the missing space before `<lower` in ARO source strings."""
+    """Insert the missing space before `<` in ARO source strings."""
     return _MISSING_SPACE_BEFORE_ANGLE_RE.sub(r'\1 <\2', text)
 
 
@@ -1404,15 +1438,44 @@ VERB_SUPPLEMENT = frozenset({
 CONTROL_FLOW_WORDS = frozenset({'for', 'when', 'match', 'if', 'case', 'parallel', 'otherwise'})
 
 
+def authoritative_action_verbs():
+    """The runtime ActionRegistry verb set (ground truth), read from
+    aro_action_verbs.json (regenerate with extract_action_verbs.py). This is the
+    complete set incl. aliases; knowledge.json omitted 16 of them (update, set,
+    modify, insert, join, respond, ...), which made valid verbs count as
+    hallucinations (issue #436)."""
+    p = Path(__file__).resolve().parent / 'aro_action_verbs.json'
+    try:
+        return {v.lower() for v in json.loads(p.read_text())}
+    except Exception:
+        return set()
+
+
+def authoritative_action_catalog():
+    """The authoritative per-action catalog (issue #437): for each action, its
+    role, valid prepositions, and verb aliases — extracted straight from the
+    ActionImplementation / SynchronousAction structs. Read from
+    aro_action_catalog.json (regenerate with extract_action_catalog.py). Keyed
+    by canonical verb; every alias is present in authoritative_action_verbs().
+    Returns {} if the catalog hasn't been generated."""
+    p = Path(__file__).resolve().parent / 'aro_action_catalog.json'
+    try:
+        return json.loads(p.read_text())
+    except Exception:
+        return {}
+
+
 def canonical_verb_set(kb=None):
-    """All valid ARO action verbs (lowercased) from knowledge.json plus the
-    documented supplement and control-flow keywords."""
+    """All valid ARO action verbs (lowercased): the authoritative ActionRegistry
+    set (aro_action_verbs.json) plus knowledge.json verbs, the documented
+    supplement, and control-flow keywords."""
     try:
         verbs = valid_action_verbs(kb)
     except Exception:
         # knowledge.json not built yet — fall back to the static supplement
         verbs = set()
-    return set(verbs) | set(VERB_SUPPLEMENT) | set(CONTROL_FLOW_WORDS)
+    return (set(verbs) | authoritative_action_verbs()
+            | set(VERB_SUPPLEMENT) | set(CONTROL_FLOW_WORDS))
 
 
 _STATEMENT_VERB_RE = _re.compile(r'^\s*([A-Z][a-z]+(?:[A-Z][a-z]+)*)\s+', _re.MULTILINE)

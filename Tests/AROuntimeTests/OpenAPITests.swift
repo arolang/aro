@@ -816,6 +816,202 @@ struct PathLevelParameterMergingTests {
     }
 }
 
+// MARK: - External Documentation Tests
+
+@Suite("External Documentation Parsing Tests")
+struct ExternalDocumentationTests {
+
+    @Test("Parse root-level externalDocs")
+    func testRootLevelExternalDocs() throws {
+        let json = """
+        {
+            "openapi": "3.0.3",
+            "info": { "title": "Docs API", "version": "1.0.0" },
+            "paths": {},
+            "externalDocs": {
+                "description": "Full developer guide",
+                "url": "https://example.com/docs"
+            }
+        }
+        """
+        let spec = try JSONDecoder().decode(OpenAPISpec.self, from: json.data(using: .utf8)!)
+
+        let docs = try #require(spec.externalDocs)
+        #expect(docs.url == "https://example.com/docs")
+        #expect(docs.description == "Full developer guide")
+    }
+
+    @Test("Root-level externalDocs is optional (absent by default)")
+    func testExternalDocsOptional() throws {
+        let json = """
+        {
+            "openapi": "3.0.3",
+            "info": { "title": "No Docs API", "version": "1.0.0" },
+            "paths": {}
+        }
+        """
+        let spec = try JSONDecoder().decode(OpenAPISpec.self, from: json.data(using: .utf8)!)
+        #expect(spec.externalDocs == nil)
+        #expect(spec.tags == nil)
+    }
+
+    @Test("externalDocs description is optional (only url required)")
+    func testExternalDocsUrlOnly() throws {
+        let json = """
+        {
+            "openapi": "3.0.3",
+            "info": { "title": "Docs API", "version": "1.0.0" },
+            "paths": {},
+            "externalDocs": { "url": "https://example.com/only-url" }
+        }
+        """
+        let spec = try JSONDecoder().decode(OpenAPISpec.self, from: json.data(using: .utf8)!)
+
+        let docs = try #require(spec.externalDocs)
+        #expect(docs.url == "https://example.com/only-url")
+        #expect(docs.description == nil)
+    }
+
+    @Test("Parse per-tag externalDocs")
+    func testTagExternalDocs() throws {
+        let json = """
+        {
+            "openapi": "3.0.3",
+            "info": { "title": "Tagged API", "version": "1.0.0" },
+            "paths": {},
+            "tags": [
+                {
+                    "name": "users",
+                    "description": "User operations",
+                    "externalDocs": {
+                        "description": "User guide",
+                        "url": "https://example.com/users"
+                    }
+                },
+                { "name": "misc" }
+            ]
+        }
+        """
+        let spec = try JSONDecoder().decode(OpenAPISpec.self, from: json.data(using: .utf8)!)
+
+        let tags = try #require(spec.tags)
+        #expect(tags.count == 2)
+
+        let usersTag = try #require(tags.first { $0.name == "users" })
+        #expect(usersTag.description == "User operations")
+        let tagDocs = try #require(usersTag.externalDocs)
+        #expect(tagDocs.url == "https://example.com/users")
+        #expect(tagDocs.description == "User guide")
+
+        let miscTag = try #require(tags.first { $0.name == "misc" })
+        #expect(miscTag.externalDocs == nil)
+    }
+
+    @Test("Parse per-operation externalDocs")
+    func testOperationExternalDocs() throws {
+        let json = """
+        {
+            "openapi": "3.0.3",
+            "info": { "title": "Op API", "version": "1.0.0" },
+            "paths": {
+                "/users": {
+                    "get": {
+                        "operationId": "listUsers",
+                        "externalDocs": {
+                            "description": "List endpoint docs",
+                            "url": "https://example.com/list"
+                        },
+                        "responses": { "200": { "description": "OK" } }
+                    }
+                }
+            }
+        }
+        """
+        let spec = try JSONDecoder().decode(OpenAPISpec.self, from: json.data(using: .utf8)!)
+
+        let op = try #require(spec.paths["/users"]?.get)
+        let opDocs = try #require(op.externalDocs)
+        #expect(opDocs.url == "https://example.com/list")
+        #expect(opDocs.description == "List endpoint docs")
+    }
+
+    @Test("Parse per-schema externalDocs")
+    func testSchemaExternalDocs() throws {
+        let json = """
+        {
+            "openapi": "3.0.3",
+            "info": { "title": "Schema API", "version": "1.0.0" },
+            "paths": {},
+            "components": {
+                "schemas": {
+                    "User": {
+                        "type": "object",
+                        "externalDocs": {
+                            "description": "User schema docs",
+                            "url": "https://example.com/schema/user"
+                        },
+                        "properties": {
+                            "id": { "type": "string" }
+                        }
+                    }
+                }
+            }
+        }
+        """
+        let spec = try JSONDecoder().decode(OpenAPISpec.self, from: json.data(using: .utf8)!)
+
+        let schema = try #require(spec.components?.schemas?["User"]?.value)
+        let schemaDocs = try #require(schema.externalDocs)
+        #expect(schemaDocs.url == "https://example.com/schema/user")
+        #expect(schemaDocs.description == "User schema docs")
+    }
+
+    @Test("Schema externalDocs round-trips through encode/decode")
+    func testSchemaExternalDocsRoundTrip() throws {
+        let original = Schema(
+            type: "object",
+            externalDocs: ExternalDocumentation(url: "https://example.com/rt", description: "round trip")
+        )
+        let encoded = try JSONEncoder().encode(SchemaRef(original))
+        let decoded = try JSONDecoder().decode(SchemaRef.self, from: encoded)
+
+        let docs = try #require(decoded.value.externalDocs)
+        #expect(docs.url == "https://example.com/rt")
+        #expect(docs.description == "round trip")
+    }
+
+    @Test("Parse externalDocs from YAML at all levels")
+    func testExternalDocsFromYAML() throws {
+        let yaml = """
+        openapi: 3.0.3
+        info:
+          title: YAML Docs API
+          version: 1.0.0
+        externalDocs:
+          description: Root docs
+          url: https://example.com/root
+        tags:
+          - name: users
+            externalDocs:
+              url: https://example.com/tag
+        paths:
+          /users:
+            get:
+              operationId: listUsers
+              externalDocs:
+                url: https://example.com/op
+              responses:
+                '200':
+                  description: OK
+        """
+        let spec = try OpenAPILoader.parse(data: yaml.data(using: .utf8)!, filename: "openapi.yaml")
+
+        #expect(spec.externalDocs?.url == "https://example.com/root")
+        #expect(spec.tags?.first?.externalDocs?.url == "https://example.com/tag")
+        #expect(spec.paths["/users"]?.get?.externalDocs?.url == "https://example.com/op")
+    }
+}
+
 // MARK: - Deprecation Warning Tests
 
 #if !os(Windows)
@@ -3716,4 +3912,395 @@ struct OpenAPIRuntimeExpressionTests {
     }
 }
 
+// MARK: - OpenAPI Callback Dispatch Tests (ARO-0187)
+
+/// Records every outbound callback request so dispatch behaviour can be
+/// verified without a live network.
+private actor RecordingCallbackInvoker: CallbackHTTPInvoker {
+    struct Sent: Sendable, Equatable {
+        let method: String
+        let url: String
+        let body: Data?
+        let headers: [String: String]
+    }
+
+    private(set) var sent: [Sent] = []
+    private let status: Int
+    private let shouldThrow: Bool
+
+    init(status: Int = 200, shouldThrow: Bool = false) {
+        self.status = status
+        self.shouldThrow = shouldThrow
+    }
+
+    struct InvokerError: Error {}
+
+    func send(method: String, url: String, body: Data?, headers: [String: String]) async throws -> Int {
+        sent.append(Sent(method: method, url: url, body: body, headers: headers))
+        if shouldThrow { throw InvokerError() }
+        return status
+    }
+
+    func recorded() -> [Sent] { sent }
+}
+
+@Suite("OpenAPI Callback Dispatch Tests")
+struct OpenAPICallbackDispatchTests {
+    typealias Dispatcher = OpenAPICallbackDispatcher
+
+    /// An operation with a single `onEvent` callback keyed off the request body,
+    /// plus (optionally) a second static-URL callback.
+    private static func operationJSON(secondCallback: Bool = false) -> String {
+        let second = secondCallback ? """
+        ,
+        "onPing": {
+            "https://static.example/ping": {
+                "get": { "responses": { "200": { "description": "ok" } } }
+            }
+        }
+        """ : ""
+        return """
+        {
+            "openapi": "3.0.3",
+            "info": { "title": "CB API", "version": "1.0.0" },
+            "paths": {
+                "/subscribe": {
+                    "post": {
+                        "operationId": "subscribe",
+                        "responses": { "201": { "description": "Created" } },
+                        "callbacks": {
+                            "onEvent": {
+                                "{$request.body#/callbackUrl}": {
+                                    "post": { "responses": { "200": { "description": "ack" } } }
+                                }
+                            }\(second)
+                        }
+                    }
+                }
+            }
+        }
+        """
+    }
+
+    private func subscribeOperation(secondCallback: Bool = false) throws -> ARORuntime.Operation {
+        let json = Self.operationJSON(secondCallback: secondCallback)
+        let spec = try JSONDecoder().decode(OpenAPISpec.self, from: json.data(using: .utf8)!)
+        return try #require(spec.paths["/subscribe"]?.post)
+    }
+
+    private func context(body: String) -> OpenAPIRuntimeExpression.Context {
+        OpenAPIRuntimeExpression.Context(
+            method: "POST",
+            url: "/subscribe",
+            headers: [:],
+            queryParameters: [:],
+            pathParameters: [:],
+            body: body.data(using: .utf8)
+        )
+    }
+
+    @Test("plan resolves the callback URL and method from the request body")
+    func testPlanResolves() throws {
+        let op = try subscribeOperation()
+        let ctx = context(body: #"{"callbackUrl":"https://client.example/cb"}"#)
+        let plans = Dispatcher.plan(operation: op, context: ctx)
+        #expect(plans.count == 1)
+        let plan = try #require(plans.first)
+        #expect(plan.callbackName == "onEvent")
+        #expect(plan.method == "POST")
+        #expect(plan.resolvedURL == "https://client.example/cb")
+        #expect(plan.resolutionError == nil)
+        #expect(plan.isResolved)
+    }
+
+    @Test("plan reports an unresolvable expression instead of throwing")
+    func testPlanUnresolved() throws {
+        let op = try subscribeOperation()
+        // Body has no callbackUrl field -> the JSON pointer cannot resolve.
+        let ctx = context(body: #"{"other":"value"}"#)
+        let plans = Dispatcher.plan(operation: op, context: ctx)
+        let plan = try #require(plans.first)
+        #expect(plan.resolvedURL == nil)
+        #expect(plan.resolutionError != nil)
+        #expect(!plan.isResolved)
+    }
+
+    @Test("plan on an operation without callbacks is empty")
+    func testPlanNoCallbacks() throws {
+        let op = ARORuntime.Operation(operationId: "noop", responses: ["200": OpenAPIResponse(description: "ok", headers: nil, content: nil, ref: nil)])
+        let plans = Dispatcher.plan(operation: op, context: context(body: "{}"))
+        #expect(plans.isEmpty)
+    }
+
+    @Test("plan orders multiple callbacks deterministically by name")
+    func testPlanDeterministicOrder() throws {
+        let op = try subscribeOperation(secondCallback: true)
+        let ctx = context(body: #"{"callbackUrl":"https://client.example/cb"}"#)
+        let plans = Dispatcher.plan(operation: op, context: ctx)
+        #expect(plans.map { $0.callbackName } == ["onEvent", "onPing"])
+        #expect(plans.map { $0.method } == ["POST", "GET"])
+    }
+
+    @Test("dispatch fires a resolved callback and reports delivery")
+    func testDispatchDelivers() async throws {
+        let op = try subscribeOperation()
+        let ctx = context(body: #"{"callbackUrl":"https://client.example/cb"}"#)
+        let invoker = RecordingCallbackInvoker(status: 202)
+
+        let results = await Dispatcher.dispatch(operation: op, context: ctx, invoker: invoker)
+
+        #expect(results.count == 1)
+        let result = try #require(results.first)
+        #expect(result.statusCode == 202)
+        #expect(result.isDelivered)
+        #expect(result.error == nil)
+
+        let sent = await invoker.recorded()
+        #expect(sent.count == 1)
+        #expect(sent.first?.url == "https://client.example/cb")
+        #expect(sent.first?.method == "POST")
+        // Default payload forwards the triggering request body.
+        #expect(sent.first?.body == ctx.body)
+    }
+
+    @Test("dispatch skips an unresolved callback without calling the invoker")
+    func testDispatchSkipsUnresolved() async throws {
+        let op = try subscribeOperation()
+        let ctx = context(body: #"{"other":"value"}"#)
+        let invoker = RecordingCallbackInvoker()
+
+        let results = await Dispatcher.dispatch(operation: op, context: ctx, invoker: invoker)
+
+        let result = try #require(results.first)
+        #expect(result.statusCode == nil)
+        #expect(!result.isDelivered)
+        #expect(result.error != nil)
+
+        let sent = await invoker.recorded()
+        #expect(sent.isEmpty)
+    }
+
+    @Test("dispatch reports a send failure as a non-delivered result")
+    func testDispatchSendFailure() async throws {
+        let op = try subscribeOperation()
+        let ctx = context(body: #"{"callbackUrl":"https://client.example/cb"}"#)
+        let invoker = RecordingCallbackInvoker(shouldThrow: true)
+
+        let results = await Dispatcher.dispatch(operation: op, context: ctx, invoker: invoker)
+
+        let result = try #require(results.first)
+        #expect(result.statusCode == nil)
+        #expect(!result.isDelivered)
+        #expect(result.error != nil)
+    }
+
+    @Test("dispatch uses an explicit payload over the request body")
+    func testDispatchExplicitPayload() async throws {
+        let op = try subscribeOperation()
+        let ctx = context(body: #"{"callbackUrl":"https://client.example/cb"}"#)
+        let invoker = RecordingCallbackInvoker()
+        let payload = Data(#"{"forwarded":true}"#.utf8)
+
+        _ = await Dispatcher.dispatch(operation: op, context: ctx, invoker: invoker, payload: payload)
+
+        let sent = await invoker.recorded()
+        #expect(sent.first?.body == payload)
+    }
+
+    @Test("dispatch fires every resolved callback in a multi-callback operation")
+    func testDispatchMultiple() async throws {
+        let op = try subscribeOperation(secondCallback: true)
+        let ctx = context(body: #"{"callbackUrl":"https://client.example/cb"}"#)
+        let invoker = RecordingCallbackInvoker()
+
+        let results = await Dispatcher.dispatch(operation: op, context: ctx, invoker: invoker)
+
+        #expect(results.count == 2)
+        #expect(results.allSatisfy { $0.isDelivered })
+        let sent = await invoker.recorded()
+        #expect(Set(sent.map { $0.url }) == ["https://client.example/cb", "https://static.example/ping"])
+    }
+}
+
 #endif  // !os(Windows)
+
+// MARK: - Multiple Servers & Server Selection (ARO-0195)
+
+@Suite("OpenAPI Multiple Servers & Selection Tests")
+struct OpenAPIMultipleServersTests {
+
+    private func decode(_ json: String) throws -> OpenAPISpec {
+        try JSONDecoder().decode(OpenAPISpec.self, from: Data(json.utf8))
+    }
+
+    // MARK: Variable substitution helper
+
+    @Test("resolvedURL substitutes variable defaults into the template")
+    func testResolvedURLDefaults() throws {
+        let server = Server(
+            url: "{scheme}://api.{environment}.example.com:{port}",
+            description: "Configurable",
+            variables: [
+                "scheme": ServerVariable(default: "https", enum: ["https", "http"], description: nil),
+                "environment": ServerVariable(default: "production", enum: nil, description: nil),
+                "port": ServerVariable(default: "8443", enum: ["8443", "443"], description: nil)
+            ]
+        )
+        #expect(server.resolvedURL == "https://api.production.example.com:8443")
+    }
+
+    @Test("resolvedURL(overrides:) applies valid overrides and ignores invalid ones")
+    func testResolvedURLOverrides() throws {
+        let server = Server(
+            url: "{scheme}://api.example.com:{port}",
+            description: nil,
+            variables: [
+                "scheme": ServerVariable(default: "https", enum: ["https", "http"], description: nil),
+                "port": ServerVariable(default: "8443", enum: ["8443", "443"], description: nil)
+            ]
+        )
+        // Valid override wins; invalid (not in enum) falls back to default.
+        #expect(server.resolvedURL(overrides: ["scheme": "http", "port": "9999"])
+                == "http://api.example.com:8443")
+    }
+
+    @Test("resolvedURL leaves URL untouched when no variables are declared")
+    func testResolvedURLNoVariables() throws {
+        let server = Server(url: "https://api.example.com", description: nil, variables: nil)
+        #expect(server.resolvedURL == "https://api.example.com")
+    }
+
+    // MARK: Multiple root servers + selection
+
+    private let multiServerJSON = """
+    {
+        "openapi": "3.0.3",
+        "info": { "title": "Multi", "version": "1.0.0" },
+        "paths": {},
+        "servers": [
+            { "url": "http://localhost:8080", "description": "Local development" },
+            { "url": "https://staging.example.com:9090", "description": "Staging" },
+            { "url": "https://api.example.com", "description": "Production" }
+        ]
+    }
+    """
+
+    @Test("All root servers are parsed and stored")
+    func testAllServersStored() throws {
+        let spec = try decode(multiServerJSON)
+        #expect(spec.servers?.count == 3)
+        #expect(spec.servers?.map(\.url) == [
+            "http://localhost:8080",
+            "https://staging.example.com:9090",
+            "https://api.example.com"
+        ])
+    }
+
+    @Test("selectedServer defaults to the first server")
+    func testSelectionDefaultsToFirst() throws {
+        let spec = try decode(multiServerJSON)
+        #expect(spec.selectedServer()?.url == "http://localhost:8080")
+        // serverPort/serverHost derive from the first server by default.
+        #expect(spec.serverPort == 8080)
+        #expect(spec.serverHost == "localhost")
+    }
+
+    @Test("selectedServer honours an index selection")
+    func testSelectionByIndex() throws {
+        let spec = try decode(multiServerJSON)
+        #expect(spec.selectedServer(selection: "1")?.url == "https://staging.example.com:9090")
+        #expect(spec.selectedServer(selection: "2")?.description == "Production")
+    }
+
+    @Test("selectedServer honours a description selection")
+    func testSelectionByDescription() throws {
+        let spec = try decode(multiServerJSON)
+        #expect(spec.selectedServer(selection: "Staging")?.url == "https://staging.example.com:9090")
+    }
+
+    @Test("Out-of-range or unmatched selection falls back to the first server")
+    func testSelectionFallback() throws {
+        let spec = try decode(multiServerJSON)
+        #expect(spec.selectedServer(selection: "99")?.url == "http://localhost:8080")
+        #expect(spec.selectedServer(selection: "nope")?.url == "http://localhost:8080")
+        #expect(spec.selectedServer(selection: "")?.url == "http://localhost:8080")
+    }
+
+    @Test("selectedServer returns nil when no servers are declared")
+    func testSelectionNoServers() throws {
+        let spec = try decode("""
+        { "openapi": "3.0.3", "info": { "title": "None", "version": "1.0.0" }, "paths": {} }
+        """)
+        #expect(spec.selectedServer() == nil)
+        #expect(spec.serverPort == nil)
+    }
+
+    // MARK: Path- and operation-level overrides + precedence
+
+    private let overrideJSON = """
+    {
+        "openapi": "3.0.3",
+        "info": { "title": "Overrides", "version": "1.0.0" },
+        "servers": [ { "url": "https://root.example.com", "description": "Root" } ],
+        "paths": {
+            "/widgets": {
+                "servers": [ { "url": "https://widgets.example.com", "description": "Widgets host" } ],
+                "get": {
+                    "operationId": "listWidgets",
+                    "responses": { "200": { "description": "ok" } }
+                },
+                "post": {
+                    "operationId": "createWidget",
+                    "servers": [ { "url": "https://write.example.com", "description": "Write host" } ],
+                    "responses": { "201": { "description": "created" } }
+                }
+            },
+            "/health": {
+                "get": {
+                    "operationId": "health",
+                    "responses": { "200": { "description": "ok" } }
+                }
+            }
+        }
+    }
+    """
+
+    @Test("PathItem.servers and Operation.servers are parsed and stored")
+    func testOverridesStored() throws {
+        let spec = try decode(overrideJSON)
+        let widgets = try #require(spec.paths["/widgets"])
+        #expect(widgets.servers?.first?.url == "https://widgets.example.com")
+        #expect(widgets.post?.servers?.first?.url == "https://write.example.com")
+        // Operation without its own servers stores nil.
+        #expect(widgets.get?.servers == nil)
+    }
+
+    @Test("effectiveServers applies operation > path > root precedence")
+    func testEffectiveServersPrecedence() throws {
+        let spec = try decode(overrideJSON)
+        // Operation-level override wins.
+        #expect(spec.effectiveServers(forOperationId: "createWidget")?.first?.url
+                == "https://write.example.com")
+        // Falls back to path-level when the operation has none.
+        #expect(spec.effectiveServers(forOperationId: "listWidgets")?.first?.url
+                == "https://widgets.example.com")
+        // Falls back to root when neither path nor operation declare servers.
+        #expect(spec.effectiveServers(forOperationId: "health")?.first?.url
+                == "https://root.example.com")
+    }
+
+    @Test("Single-server spec behaviour is unchanged")
+    func testSingleServerUnchanged() throws {
+        let spec = try decode("""
+        {
+            "openapi": "3.0.3",
+            "info": { "title": "Single", "version": "1.0.0" },
+            "paths": {},
+            "servers": [ { "url": "http://localhost:3000" } ]
+        }
+        """)
+        #expect(spec.selectedServer()?.url == "http://localhost:3000")
+        #expect(spec.serverPort == 3000)
+        #expect(spec.serverHost == "localhost")
+    }
+}

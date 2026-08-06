@@ -31,8 +31,8 @@ This constraint is intentional. When there is only one way to express an operati
 ```aro
 (createUser: User API) {
     <Extract> the <data> from the <request: body>.
-    <Validate> the <data> against the <user: schema>.
-    <Create> the <user> with <data>.
+    <Validate> the <valid-data> for the <data>.
+    <Create> the <user> with <valid-data>.
     <Store> the <user> into the <user-repository>.
     <Emit> a <UserCreated: event> with <user>.
     <Return> a <Created: status> with <user>.
@@ -325,6 +325,14 @@ swift build -c release
 ```
 
 The binary is at `.build/release/aro`.
+
+> **Release build after a debug build?** On macOS, a `swift build -c release`
+> that follows a `swift build` (debug) can intermittently fail with
+> `error: missing required module '_NumericsShims'` (issue #295). If you hit
+> it, run `make release` (or `make aro`) — it clears the stale release
+> artifacts and retries once. `make clean-release` does the clear by hand.
+> A clean checkout and CI are unaffected, so plain `swift build -c release`
+> works everywhere else.
 
 If LLVM is installed in a non-standard location, set the `LLVM_PATH` environment variable:
 
