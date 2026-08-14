@@ -620,7 +620,11 @@ public final class CCompiler {
         args.append("-lm")
         args.append("-lstdc++")  // C++ standard library for BoringSSL
         args.append("-lz")       // zlib for compression
-        args.append("-lxml2")    // libxml2 for Kanna HTML/XML parsing
+        // No -lxml2: the Parse action moved from Kanna to pure-Swift
+        // SwiftSoup, so nothing in the runtime links libxml2 any more
+        // (GitLab #456). The flag survived the migration and was
+        // making every produced binary depend on a system library it
+        // never called — the opposite of what --static is for.
         args.append("-lgit2")    // libgit2 for Git actions
 
         // Export symbols to dynamic symbol table for dlsym lookup
