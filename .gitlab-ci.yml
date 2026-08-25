@@ -33,6 +33,30 @@ default:
     - adt
 
 # =============================================================================
+# Proposal identifier hygiene (GitLab #481)
+# =============================================================================
+# Proposals/ is the project's top-priority source of truth, so a duplicated or
+# dangling ARO-NNNN identifier is a real defect. Cheap and dependency-free, so it
+# runs before the Swift build rather than after it.
+proposals:
+  stage: test
+  image: python:3.12-slim
+  script:
+    - python3 Scripts/check-proposals.py
+
+# =============================================================================
+# Action reference is generated, not hand-maintained (GitLab #480)
+# =============================================================================
+# ARO-0004 §11 is the authoritative action spec. It had drifted to 48 of 70
+# actions with several wrong rows; it is now derived from the runtime and this
+# job fails if the committed table no longer matches.
+action-reference:
+  stage: test
+  image: python:3.12-slim
+  script:
+    - python3 Scripts/generate-action-reference.py --check
+
+# =============================================================================
 # Test Stage - Gate for all builds (main branch only)
 # =============================================================================
 test:
@@ -272,9 +296,29 @@ integration:linux:
   # The constrained Kubernetes pod can't service that combined CPU+RAM
   # load — pipeline 17785 retry 80454 was killed with OOM (exit 137).
   # SPM plugin builds are therefore pre-warmed sequentially below, before
-  # run-tests.pl, so the tests only load pre-built libraries. Kept
-  # best-effort until a few pipelines confirm the pod copes.
-  allow_failure: true
+  # run-tests.pl, so the tests only load pre-built libraries.
+  #
+  # `allow_failure: true` accompanied that pre-warm as a temporary measure,
+  # "until a few pipelines confirm the pod copes". They have: the last ten runs
+  # on main are eight successes and two cancellations (superseded pipelines),
+  # with no OOM.
+  #
+  # It is removed because the cost showed up. A real regression — an example
+  # broken in interpreter mode — sat red across four consecutive pipelines that
+  # all reported success, and was only noticed by reading job status directly.
+  # A suite that cannot fail the build is not a gate.
+  #
+  # Infrastructure classes are retried rather than tolerated. Script failures
+  # are deliberately not retried: re-running a genuine failure costs an hour and
+  # tells you nothing. If a non-infra flake does appear here, fix it or quarantine
+  # the example — do not reinstate blanket tolerance.
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+      - api_failure
+      - scheduler_failure
   # Pre-warming the plugin builds adds serial compile time on top of the
   # ~60 min the suite already needs on this pod.
   timeout: 2h
@@ -291,6 +335,27 @@ integration:linux:
     - apt-get update -qq
     - export DEBIAN_FRONTEND=noninteractive
     - apt-get install -y -qq git ca-certificates wget curl perl llvm-14 clang-14 cpanminus libipc-run-perl libyaml-libyaml-perl libhttp-tiny-perl zlib1g-dev libsqlite3-dev libxml2-dev libgit2-dev gnupg software-properties-common python3 python3-dev python3-venv build-essential
+
+    # Python plugin SDK (GitLab #486 fallout, job 122170).
+    #
+    # Examples/QualifierPluginPython declares `stats.*` qualifiers from a
+    # python-plugin. The container had python3 but never the SDK the plugin
+    # imports, so the plugin registered nothing and every `stats.*` qualifier
+    # went unresolved. That used to be invisible: an unresolved qualifier
+    # returned its input unchanged, so the example printed empty values and
+    # still matched its occurrence-check expectations. #486 closed the
+    # qualifier namespace, the unresolved name became a hard error, and the
+    # example started failing — surfacing a plugin that had never actually
+    # run here.
+    #
+    # Installed rather than tolerated, per this job's own policy note below:
+    # fix it or quarantine it, never reinstate blanket tolerance. If the
+    # runner cannot reach the SDK the install fails loudly here, which is the
+    # honest signal — a green example that exercised no plugin was worth less
+    # than a red one that says why.
+    - apt-get install -y -qq python3-pip
+    - pip3 install --quiet "git+https://github.com/arolang/aro-plugin-sdk-python.git@main"
+    - python3 -c "import aro_plugin_sdk; print('aro-plugin-sdk ready')"
 
     # Add LLVM APT repository for LLVM 20 (required for aro binary which links against libLLVM-20)
     - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
@@ -545,6 +610,7 @@ release:
       |----------|--------------|----------|
       | Linux | x86_64 | [aro-linux-amd64.tar.gz]($CI_PROJECT_URL/-/releases/$CI_COMMIT_TAG/downloads/aro-linux-amd64.tar.gz) |
       | SOLARO Linux | x86_64 | [solaro-linux-amd64.tar.gz]($CI_PROJECT_URL/-/releases/$CI_COMMIT_TAG/downloads/solaro-linux-amd64.tar.gz) |
+      | SOLARO macOS | Apple silicon | [solaro-macos-arm64.dmg]($CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/solaro/${CI_COMMIT_TAG#v}/solaro-macos-arm64.dmg) |
 
       ### Documentation
 
@@ -563,8 +629,22 @@ release:
       curl -L $CI_PROJECT_URL/-/releases/$CI_COMMIT_TAG/downloads/aro-linux-amd64.tar.gz | tar xz
       sudo mv aro /usr/local/bin/
       ```
+
+      **macOS (SOLARO)**
+
+      Download the DMG, open it, drag Solaro to Applications. The app
+      and the disk image are both signed with a Developer ID
+      certificate and notarized by Apple, so Gatekeeper opens it
+      without the right-click dance.
     assets:
       links:
+        # Built on the GitHub macOS runner (GitLab's runners are
+        # Linux-only) and pushed into this project's generic package
+        # registry by the release workflow — see #268.
+        - name: 'solaro-macos-arm64.dmg'
+          url: '$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/solaro/${CI_COMMIT_TAG#v}/solaro-macos-arm64.dmg'
+          filepath: '/solaro-macos-arm64.dmg'
+          link_type: 'package'
         - name: 'aro-linux-amd64.tar.gz'
           url: '$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_TAG/raw/aro-linux-amd64.tar.gz?job=release'
           filepath: '/aro-linux-amd64.tar.gz'

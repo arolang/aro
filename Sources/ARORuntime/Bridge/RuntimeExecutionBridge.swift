@@ -882,24 +882,53 @@ private func stringValue(_ value: any Sendable) -> String {
 /// must agree so `aro run` and `aro build` produce the same results; see the
 /// operator-semantics contract in `ExpressionEvaluator.swift`. When you touch
 /// operator behaviour here, mirror it there (and vice versa).
+/// Reports an unrecoverable arithmetic error in compiled mode and exits.
+///
+/// `evaluateExpressionJSON` and `evaluateBinaryOp` are non-throwing all the way
+/// down the C ABI, so there is no channel to raise a catchable error on — unlike
+/// the interpreter, which throws `ActionError.runtimeError`. Terminating with a
+/// readable, ARO-shaped message is the honest behaviour available here: it beats
+/// `fatalError`'s Swift crash dump, and it beats silently returning 0 for a
+/// computation whose result cannot be represented.
+///
+/// Making this catchable in compiled mode means threading `throws` through the
+/// JSON evaluator — tracked separately, see GitLab #472.
+private func aroArithmeticFailure(_ message: String) -> Never {
+    FileHandle.standardError.write(Data("Runtime Error: \(message)\n".utf8))
+    exit(1)
+}
+
+/// Unwraps an overflow-reporting arithmetic result, failing with an ARO-shaped
+/// message instead of trapping the process.
+private func checkedInt(
+    _ result: (partialValue: Int, overflow: Bool),
+    _ left: Int,
+    _ symbol: String,
+    _ right: Int
+) -> Int {
+    guard !result.overflow else {
+        aroArithmeticFailure("Integer overflow in \(left) \(symbol) \(right)")
+    }
+    return result.partialValue
+}
+
 private func evaluateBinaryOp(op: String, left: any Sendable, right: any Sendable) -> any Sendable {
     switch op {
     // Arithmetic
     case "+":
+        if let li = left as? Int, let ri = right as? Int {
+            return checkedInt(li.addingReportingOverflow(ri), li, "+", ri)
+        }
         if let l = asDouble(left), let r = asDouble(right) {
-            // Preserve int type if both are ints
-            if let li = left as? Int, let ri = right as? Int {
-                return li + ri
-            }
             return l + r
         }
         return 0
 
     case "-":
+        if let li = left as? Int, let ri = right as? Int {
+            return checkedInt(li.subtractingReportingOverflow(ri), li, "-", ri)
+        }
         if let l = asDouble(left), let r = asDouble(right) {
-            if let li = left as? Int, let ri = right as? Int {
-                return li - ri
-            }
             return l - r
         }
         return 0
@@ -912,28 +941,30 @@ private func evaluateBinaryOp(op: String, left: any Sendable, right: any Sendabl
         if let str = right as? String, let count = left as? Int {
             return String(repeating: str, count: max(0, count))
         }
+        if let li = left as? Int, let ri = right as? Int {
+            return checkedInt(li.multipliedReportingOverflow(by: ri), li, "*", ri)
+        }
         if let l = asDouble(left), let r = asDouble(right) {
-            if let li = left as? Int, let ri = right as? Int {
-                return li * ri
-            }
             return l * r
         }
         return 0
 
     case "/":
-        if let l = asDouble(left), let r = asDouble(right) {
-            guard r != 0 else { fatalError("Division by zero") }
+        if let li = left as? Int, let ri = right as? Int {
+            guard ri != 0 else { aroArithmeticFailure("Division by zero") }
             // Integer / Integer → integer floor division (e.g. 80/3 = 26)
-            if let li = left as? Int, let ri = right as? Int {
-                return li / ri
-            }
+            return checkedInt(li.dividedReportingOverflow(by: ri), li, "/", ri)
+        }
+        if let l = asDouble(left), let r = asDouble(right) {
+            guard r != 0 else { aroArithmeticFailure("Division by zero") }
             return l / r
         }
         return 0
 
     case "%":
-        if let li = left as? Int, let ri = right as? Int, ri != 0 {
-            return li % ri
+        if let li = left as? Int, let ri = right as? Int {
+            guard ri != 0 else { aroArithmeticFailure("Division by zero") }
+            return checkedInt(li.remainderReportingOverflow(dividingBy: ri), li, "%", ri)
         }
         return 0
 
@@ -1049,11 +1080,11 @@ private func asString(_ value: any Sendable) -> String {
     case let s as String: return s
     case let i as Int: return String(i)
     case let d as Double:
-        // Format nicely - no trailing zeros
-        if d == floor(d) {
-            return String(Int(d))
-        }
-        return String(format: "%.2f", d)
+        // Shared with the interpreter's ResponseFormatter so `aro run` and
+        // `aro build` render the same number the same way (#474). Also avoids
+        // the `String(Int(d))` trap this used to hit for whole values outside
+        // Int's range, e.g. 1e21.
+        return AroNumberFormatting.string(for: d)
     case let b as Bool: return b ? "true" : "false"
     default: return String(describing: value)
     }
@@ -2056,7 +2087,7 @@ public func aro_runtime_foreach_stream(
     semaphore.wait()
 }
 
-// MARK: - Mutable Scope (ARO-0131 While Loop)
+// MARK: - Mutable Scope (GitLab #131 While Loop)
 
 /// Enter a mutable scope in the given context (called at start of while loop)
 @_cdecl("aro_runtime_enter_mutable_scope")

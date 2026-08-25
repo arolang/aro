@@ -169,14 +169,40 @@ public final class FeatureSetExecutor: Sendable {
         // that the next consumer forces, so the runtime parallelises at
         // the action level without a separate scheduler.
         do {
-            for statement in featureSet.statements {
+            // A frame with a tail-call slot is a user-defined action being run
+            // by `UserDefinedActionHost`'s trampoline. When the statement in
+            // tail position dispatches, it parks the next call instead of
+            // nesting one, and this loop stops so the host can reuse the frame
+            // (ARO-0081, GitLab #473).
+            let frame = context as? RuntimeContext
+            let tailCallIndex = frame?.enclosingTailCallSlot == nil
+                ? nil
+                : TailCallAnalysis.tailCallStatementIndex(of: featureSet)
+
+            for (index, statement) in featureSet.statements.enumerated() {
+                if index == tailCallIndex {
+                    frame?.setExecutingTailCallStatement(true)
+                }
+                defer { frame?.setExecutingTailCallStatement(false) }
+
                 try await executeStatement(statement, context: context)
+
+                // A parked tail call replaces both the rest of this frame and
+                // the frame itself — there is nothing left to run here.
+                if frame?.enclosingTailCallSlot?.isParked == true {
+                    break
+                }
 
                 // Check if we have a response (Return was called)
                 if context.getResponse() != nil {
                     break
                 }
             }
+
+            // Feature-set exit is a force point (ARO-0088 §3). Without it a
+            // deferred action nobody read would be cancelled when its handle is
+            // released, so a failing statement could leave no trace at all.
+            try drainDeferredResults(context: context)
 
             // Check for response (either from sequential or scheduled execution)
             if let response = context.getResponse() {
@@ -494,8 +520,21 @@ public final class FeatureSetExecutor: Sendable {
 
     private func executeAROStatement(
         _ statement: AROStatement,
-        context: ExecutionContext
+        context outerContext: ExecutionContext
     ) async throws {
+        // Every statement gets its own scope for the `_`-prefixed framework
+        // variables below (ARO-0088 §2). A deferred action runs after later
+        // statements have rebound them, so reading them from a shared context
+        // would hand it the wrong `_with_`, `_where_value_`, or `_literal_`.
+        // Non-framework binds — including the action's own result — write
+        // through to `outerContext`, so consumers are unaffected.
+        let context: ExecutionContext
+        if let runtime = outerContext as? RuntimeContext {
+            context = runtime.createStatementScope()
+        } else {
+            context = outerContext
+        }
+
         // Clear transient bindings from previous statements
         // These are statement-local and should not persist between statements
         context.unbind("_literal_")
@@ -513,6 +552,7 @@ public final class FeatureSetExecutor: Sendable {
         context.unbind("_default_value_")
         context.unbind("_to_")
         context.unbind("_with_")
+        context.unbind("_against_")
 
         // ARO-0004: Evaluate when condition before processing statement
         // If condition is present and evaluates to false, skip this statement entirely
@@ -529,7 +569,15 @@ public final class FeatureSetExecutor: Sendable {
 
         // ARO-0002: Evaluate expression if present
         if case .expression(let expression) = statement.valueSource {
-            let expressionValue = try await expressionEvaluator.evaluate(expression, context: context)
+            // GitLab #475: an `as Float` / `as Double` result annotation puts the
+            // expression in floating-point mode, so `<x> / 2 as Float` is 3.5
+            // instead of truncating to 3. Coercing after the fact cannot work —
+            // by then the integer division has already happened.
+            let evaluator = ResultTypeCoercion.evaluator(
+                for: statement.result.asType,
+                default: expressionEvaluator
+            )
+            let expressionValue = try await evaluator.evaluate(expression, context: context)
             context.bind("_expression_", value: expressionValue)
 
             // ARO-0042: If preposition is "with" and object is expression, also bind to _with_
@@ -571,16 +619,16 @@ public final class FeatureSetExecutor: Sendable {
                 if !needsExecution {
                     context.bind(resultDescriptor.base, value: expressionValue)
 
-                    // Still need to get the action for side effects (like Return, Log, etc.)
-                    if let action = actionRegistry.action(for: verb) {
-                        // For response actions, execute them with the expression result
-                        if statement.action.semanticRole == .response {
-                            _ = try await action.execute(
-                                result: resultDescriptor,
-                                object: objectDescriptor,
-                                context: context
-                            )
-                        }
+                    // Still need to run the action for side effects (like Return, Log, etc.).
+                    // Goes through the registry so middleware sees it too (#107).
+                    if statement.action.semanticRole == .response,
+                       actionRegistry.isRegistered(verb) {
+                        _ = try await actionRegistry.execute(
+                            verb: verb,
+                            result: resultDescriptor,
+                            object: objectDescriptor,
+                            context: context
+                        )
                     }
                     return
                 }
@@ -664,6 +712,12 @@ public final class FeatureSetExecutor: Sendable {
             context.bind("_with_", value: withValue)
         }
 
+        // GitLab #469: Compare's right-hand operand.
+        if let againstClause = statement.rangeModifiers.againstClause {
+            let againstValue = try await expressionEvaluator.evaluate(againstClause, context: context)
+            context.bind("_against_", value: againstValue)
+        }
+
         // ARO-0043: Evaluate result expression if present (for sink syntax)
         // Sink syntax: <Log> "message" to the <console>.
         if case .sinkExpression(let resultExpression) = statement.valueSource {
@@ -671,23 +725,57 @@ public final class FeatureSetExecutor: Sendable {
             context.bind("_result_expression_", value: resultValue)
         }
 
+        // An unread request body reaching a verb that needs a value (GitLab
+        // #477). Extract, Write, Send and Return take the stream as it is;
+        // anything else has to look inside, so the body is read here — bounded
+        // by the route's limit, and reported against the statement that asked.
+        // The materialization analysis normally prevents a streamed route from
+        // ever reaching this, so it is the safety net rather than the path.
+        try await materializeRequestBodyIfNeeded(
+            statement: statement,
+            verb: verb,
+            objectDescriptor: objectDescriptor,
+            context: context
+        )
+
+        // Deferred execution (ARO-0088 §2): the action starts here, but the wait
+        // for its result moves to the first read of the binding. Statements that
+        // follow run while it is in flight; a read forces it.
+        let canonicalVerb = ActionRunner.canonicalizeVerb(verb)
+        if LazyActionPolicy.deferrable(canonicalVerb),
+           statement.action.semanticRole != .response,
+           !testVerbs.contains(canonicalVerb),
+           let owner = outerContext as? RuntimeContext,
+           let scope = context as? RuntimeContext {
+            scope.markDeferredScope()
+            let future = deferredResult(
+                statement: statement,
+                verb: verb,
+                resultDescriptor: resultDescriptor,
+                objectDescriptor: objectDescriptor,
+                statementScope: context
+            )
+            owner.registerPendingFuture(future)
+
+            // Atomic: the future is already running, so the action can finish
+            // and bind its own result between any separate check and bind.
+            owner.bindDeferredPlaceholder(resultDescriptor.base, future: future)
+            return
+        }
+
         // Execute action with ARO-0008 error wrapping
         do {
-            // Get action implementation (try built-in first, then dynamic plugin actions)
-            let result: any Sendable
-            if let action = actionRegistry.action(for: verb) {
-                // Execute built-in action
-                result = try await action.execute(
-                    result: resultDescriptor,
-                    object: objectDescriptor,
-                    context: context
-                )
-            } else if let dynamicHandler = actionRegistry.dynamicHandler(for: verb) {
-                // Execute dynamic plugin action
-                result = try await dynamicHandler(resultDescriptor, objectDescriptor, context)
-            } else {
-                throw ActionError.unknownAction(verb)
-            }
+            // Dispatch through the registry rather than resolving built-in and
+            // dynamic handlers here. The registry performs the identical lookup
+            // (`action(for:)` then `dynamicHandler(for:)`, else `unknownAction`)
+            // and is the single place middleware wraps (#107) — resolving locally
+            // meant `aro run` bypassed every registered hook.
+            let result = try await actionRegistry.execute(
+                verb: verb,
+                result: resultDescriptor,
+                object: objectDescriptor,
+                context: context
+            )
 
             // Bind result to context (unless it's a response action that already set the response)
             // Also skip binding if the action already bound the result (to avoid double-binding)
@@ -695,26 +783,19 @@ public final class FeatureSetExecutor: Sendable {
                 // Check if this is a rebinding action (accept, update, delete, merge, etc.)
                 // Also include REQUEST actions (retrieve, fetch, etc.) since they always get fresh data
                 // and should override parent context values (fixes event handler variable shadowing)
-                let rebindingVerbs: Set<String> = [
-                    "accept", "update", "modify", "change", "set", "configure",
-                    "delete", "remove", "destroy", "clear", "show",
-                    "merge", "combine", "join", "concat"
-                ]
-                let requestVerbs: Set<String> = [
-                    "retrieve", "fetch", "load", "find", "extract", "parse", "get",
-                    "request", "probe", "receive", "read"
-                ]
-                // #316: lowercase once, not twice.
-                let lowerVerb = verb.lowercased()
-                let allowRebind = rebindingVerbs.contains(lowerVerb) ||
-                                  requestVerbs.contains(lowerVerb)
+                let allowRebind = allowsRebinding(verb)
 
                 // Only bind if variable doesn't exist LOCALLY or if this is a rebinding/request action.
                 // We check existsLocally (not exists) so event handlers can create local shadow
                 // bindings even when a parent context has already bound the same variable name.
                 // Without this, e.g. Transform/Compute in a handler would silently skip the bind
                 // if Application-Start already bound the same variable in the root context.
-                let existsLocally = (context as? RuntimeContext)?.existsLocally(resultDescriptor.base) ?? context.exists(resultDescriptor.base)
+                // Against the owning feature-set context, not the statement
+                // scope: the scope holds only framework variables, so asking it
+                // whether a result already exists always answers "no" and every
+                // rebind would trip the immutability check.
+                let existsLocally = (outerContext as? RuntimeContext)?.existsLocally(resultDescriptor.base)
+                    ?? outerContext.exists(resultDescriptor.base)
                 if allowRebind || !existsLocally {
                     context.bind(resultDescriptor.base, value: result, allowRebind: allowRebind)
                 }
@@ -728,6 +809,11 @@ public final class FeatureSetExecutor: Sendable {
         } catch let aroError as AROError {
             // Already an AROError, re-throw
             throw ActionError.statementFailed(aroError)
+        } catch ActionError.callDepthExceeded(let message) {
+            // Runaway recursion: every frame on the way out is a call site of
+            // the same recursion, so wrapping it here would report the last
+            // statement that noticed instead of what happened (GitLab #473).
+            throw ActionError.callDepthExceeded(message)
         } catch {
             // Wrap other errors with statement context (ARO-0008: Code Is The Error Message)
             let aroError = AROError.fromStatement(
@@ -738,9 +824,115 @@ public final class FeatureSetExecutor: Sendable {
                 condition: statement.statementGuard.isPresent ? "when <condition>" : nil,
                 featureSet: context.featureSetName,
                 businessActivity: context.businessActivity,
-                resolvedValues: gatherResolvedValues(for: statement, context: context)
+                resolvedValues: gatherResolvedValues(for: statement, context: context),
+                hint: Self.statementHint(for: error)
             )
             throw ActionError.statementFailed(aroError)
+        }
+    }
+
+    /// Extra sentence appended to a statement-shaped error when the
+    /// statement alone can't convey what went wrong (GitLab #486).
+    private static func statementHint(for error: any Error) -> String? {
+        guard let actionError = error as? ActionError,
+              case .unknownComputation = actionError
+        else { return nil }
+        return actionError.description
+    }
+
+    /// Force everything still outstanding and rethrow the first failure.
+    ///
+    /// Also surfaces a failure that a read already swallowed: `resolveAny` keeps
+    /// reads total by handing back `""` when a deferred action failed, and this
+    /// is where that gets reported instead of disappearing.
+    private func drainDeferredResults(context: ExecutionContext) throws {
+        guard let runtime = context as? RuntimeContext else { return }
+        let drainError = runtime.drainPendingFutures()
+        if let observed = runtime.takeDeferredFailure() {
+            throw observed
+        }
+        if let drainError {
+            throw drainError
+        }
+    }
+
+    /// Verbs that may overwrite an existing binding rather than shadow it.
+    ///
+    /// Rebinding actions replace a value in place; REQUEST actions always
+    /// produce fresh external data and must override a parent binding so an
+    /// event handler doesn't read the value Application-Start left behind.
+    private func allowsRebinding(_ verb: String) -> Bool {
+        let rebindingVerbs: Set<String> = [
+            "accept", "update", "modify", "change", "set", "configure",
+            "delete", "remove", "destroy", "clear", "show",
+            "merge", "combine", "join", "concat"
+        ]
+        let requestVerbs: Set<String> = [
+            "retrieve", "fetch", "load", "find", "extract", "parse", "get",
+            "request", "probe", "receive", "read"
+        ]
+        let lowerVerb = verb.lowercased()
+        return rebindingVerbs.contains(lowerVerb) || requestVerbs.contains(lowerVerb)
+    }
+
+    /// Start a deferred action and hand back the handle to bind (ARO-0088 §2).
+    ///
+    /// The work begins immediately on `ActionTaskExecutor` — "eager start, lazy
+    /// join". That matters for more than throughput: a `Retrieve` reads the
+    /// repository at the point in time its statement implies, not at whatever
+    /// later moment someone happens to read the binding.
+    ///
+    /// Failures are wrapped in the same `AROError` the eager path produces, at
+    /// construction time, so the message names the statement that failed rather
+    /// than the read that observed it (ARO-0088 §4).
+    private func deferredResult(
+        statement: AROStatement,
+        verb: String,
+        resultDescriptor: ResultDescriptor,
+        objectDescriptor: ObjectDescriptor,
+        statementScope: ExecutionContext
+    ) -> AROFuture {
+        let registry = actionRegistry
+        let resultName = resultDescriptor.fullName
+        let objectName = objectDescriptor.fullName
+        let preposition = statement.object.preposition.rawValue
+        let condition = statement.statementGuard.isPresent ? "when <condition>" : nil
+        let featureSet = statementScope.featureSetName
+        let activity = statementScope.businessActivity
+        let location = "\(statement.span.start.line):\(statement.span.start.column)"
+
+        return AROFuture(bindingName: resultDescriptor.base, sourceLocation: location) {
+            do {
+                return try await registry.execute(
+                    verb: verb,
+                    result: resultDescriptor,
+                    object: objectDescriptor,
+                    context: statementScope
+                )
+            } catch let assertionError as AssertionError {
+                throw assertionError
+            } catch let templateError as TemplateError {
+                throw templateError
+            } catch let aroError as AROError {
+                throw ActionError.statementFailed(aroError)
+            } catch {
+                let aroError = AROError.fromStatement(
+                    verb: verb,
+                    result: resultName,
+                    preposition: preposition,
+                    object: objectName,
+                    condition: condition,
+                    featureSet: featureSet,
+                    businessActivity: activity,
+                    resolvedValues: [:],
+                    // Lazy actions fail here rather than in the
+                    // synchronous path above, so the unknown-qualifier
+                    // sentence has to be attached in both places or the
+                    // message depends on which path ran (#486 × ARO-0088).
+                    hint: Self.statementHint(for: error)
+                )
+                throw ActionError.statementFailed(aroError)
+            }
         }
     }
 
@@ -785,8 +977,19 @@ public final class FeatureSetExecutor: Sendable {
         context: ExecutionContext
     ) async throws {
         // Get the internal value
-        guard let value = context.resolveAny(statement.internalVariable) else {
+        guard var value = context.resolveAny(statement.internalVariable) else {
             throw ActionError.undefinedVariable(statement.internalVariable)
+        }
+
+        // A published binding outlives the feature set that made it, so an
+        // unread request body has to be anchored on the way out (GitLab #477):
+        // drained to a file a chunk at a time, readable afterwards by anyone
+        // who looks the name up. Publishing the live stream would hand out a
+        // handle to a connection that is about to close.
+        if let body = value as? RequestBodyValue {
+            let statementText = "Publish as <\(statement.externalName)> <\(statement.internalVariable)>"
+            value = try await AnchoredBody.anchor(body, statement: statementText)
+            context.bind(statement.internalVariable, value: value, allowRebind: true)
         }
 
         // Publish to global symbols with business activity and execution owner
@@ -1026,6 +1229,42 @@ public final class FeatureSetExecutor: Sendable {
         throw ActionError.propertyNotFound(property: property, on: String(describing: type(of: value)))
     }
 
+    // MARK: - Request body materialization (GitLab #477)
+
+    /// Read an unread request body when the statement about to run needs it as
+    /// a value.
+    ///
+    /// The classification is `StreamConsumptionPolicy`, the same table the
+    /// compile-time analysis uses — one source of truth, so what the analyzer
+    /// predicts and what the runtime does cannot drift apart.
+    private func materializeRequestBodyIfNeeded(
+        statement: AROStatement,
+        verb: String,
+        objectDescriptor: ObjectDescriptor,
+        context: ExecutionContext
+    ) async throws {
+        let consumption = StreamConsumptionPolicy.consumption(
+            ofVerb: verb,
+            resultQualifiers: statement.result.specifiers
+        )
+        let description = "\(statement.action.verb) the <\(statement.result.base)> "
+            + "\(objectDescriptor.preposition.rawValue) the <\(objectDescriptor.fullName)>"
+
+        // The body can be in either slot: `Compute … from <upload>` puts it in
+        // the object, `Log <upload> to the <console>` in the result.
+        if let body = context.resolveAny(objectDescriptor.base) as? any UnreadBody,
+           !objectDescriptor.specifiers.isEmpty || consumption == .wholeValue {
+            let value = try await body.materializedValue(statement: description)
+            context.bind(objectDescriptor.base, value: value, allowRebind: true)
+        }
+
+        if let body = context.resolveAny(statement.result.base) as? any UnreadBody,
+           !statement.result.specifiers.isEmpty || consumption == .wholeValue {
+            let value = try await body.materializedValue(statement: description)
+            context.bind(statement.result.base, value: value, allowRebind: true)
+        }
+    }
+
     // MARK: - Range Loop Execution (ARO-0072)
 
     private func executeRangeLoop(_ loop: RangeLoop, context: ExecutionContext) async throws {
@@ -1231,7 +1470,7 @@ public final class FeatureSetExecutor: Sendable {
         return true  // Non-nil values are truthy
     }
 
-    // MARK: - While Loop Execution (ARO-0131)
+    // MARK: - While Loop Execution (GitLab #131)
 
     private func executeWhileLoop(
         _ loop: WhileLoop,

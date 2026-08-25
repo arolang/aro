@@ -45,6 +45,18 @@ struct CenterPaneView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(SolaroColor.backdrop)
+        // Hand the Snippets panel a way into the editor buffer
+        // (#242). Same shape as `nodeEditApply` below: the panel
+        // lives in the right rail and has no access to the caret,
+        // so the pane that owns it publishes the insert.
+        .onAppear {
+            controller.insertSnippetAtCaret = { [controller = controller] snippet in
+                guard let url = controller.currentFile else { return }
+                CenterPaneView.insertSnippet(
+                    snippet, into: url, replacingTrigger: nil,
+                    controller: controller)
+            }
+        }
         // Run → Auto Layout Canvas menu item posts this so we can
         // wipe the saved positions in the project's layout store
         // from outside the canvas's right-click context menu.
@@ -55,7 +67,7 @@ struct CenterPaneView: View {
         }
         .task(id: FileLoadKey(url: controller.currentFile,
                               tick: controller.fileReloadTick)) {
-            loadCurrentFileIntoCache()
+            await loadCurrentFileIntoCache()
         }
         // "Edit Breakpoint…" sheet (#259) — opened by right-clicking a
         // gutter line. Only meaningful for a line that already carries a
@@ -104,31 +116,123 @@ struct CenterPaneView: View {
         let tick: Int
     }
 
-    /// Read the current file from disk into `fileText` once when
-    /// the active file changes. Subsequent reads in the view body
-    /// hit `fileText` instead of round-tripping through Foundation.
-    private func loadCurrentFileIntoCache() {
+    /// Load the current file into `fileText` when the active file
+    /// changes. Subsequent reads in the view body hit `fileText`
+    /// instead of round-tripping through Foundation.
+    ///
+    /// Both branches read off the main thread (#487). Small files
+    /// arrive in one hop; large ones show their head immediately and
+    /// stream the rest in batches, so the window keeps drawing and
+    /// accepting input while a multi-hundred-MB file loads. The
+    /// enclosing `.task(id:)` cancels this when the user switches
+    /// files, and the loop checks for that between batches — an
+    /// abandoned open stops reading instead of finishing in the
+    /// background.
+    private func loadCurrentFileIntoCache() async {
         guard let url = controller.currentFile else {
             fileText = ""
             fileTextURL = nil
+            streamingProgress = nil
             return
         }
         fileTextURL = url
-        let loaded = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        fileText = loaded
-        // Mirror into the controller so the AI co-pilot's context reads the
-        // live buffer for this file (see WorkspaceController.liveText).
-        controller.liveEditorText[url.standardizedFileURL] = loaded
+        let size = StreamReader.byteSize(of: url) ?? 0
+
+        // A cancelled streaming load re-keys this task; keep what
+        // was already streamed rather than starting the read again.
+        if streamingLoadCancelled {
+            streamingLoadCancelled = false
+            streamingProgress = nil
+            return
+        }
+
+        guard size >= LargeFilePolicy.parseThreshold else {
+            // Small file: one background read, no streaming ceremony.
+            let text = await Task.detached(priority: .userInitiated) {
+                StreamReader(url: url).readAll()
+            }.value
+            guard !Task.isCancelled, controller.currentFile == url else { return }
+            fileText = text
+            streamingProgress = nil
+            // Mirror into the controller so the AI co-pilot's context
+            // reads the live buffer for this file (see
+            // WorkspaceController.liveText).
+            controller.liveEditorText[url.standardizedFileURL] = text
+            return
+        }
+
+        // Large file. Drop any stale mirror first: `liveEditorText`
+        // is a second full copy of the buffer, and for a file this
+        // size that doubles peak memory for a co-pilot context we
+        // would refuse to send anyway.
+        controller.liveEditorText.removeValue(forKey: url.standardizedFileURL)
+        fileText = ""
+        streamingProgress = .init(loadedBytes: 0, totalBytes: size)
+
+        var loadedScalars = 0
+        for await batch in fileBatches(of: url) {
+            guard !Task.isCancelled, controller.currentFile == url else { return }
+            fileText += batch
+            loadedScalars += batch.unicodeScalars.count
+            streamingProgress = .init(loadedBytes: loadedScalars,
+                                      totalBytes: size)
+        }
+        guard !Task.isCancelled, controller.currentFile == url else { return }
+        streamingProgress = nil
     }
+
+    /// Batches of decoded text for `url`, produced on a background
+    /// task. Cancelling the consuming loop terminates the stream,
+    /// which cancels the producer — the reader checks between
+    /// batches and stops mid-file.
+    private func fileBatches(of url: URL) -> AsyncStream<String> {
+        AsyncStream { continuation in
+            let task = Task.detached(priority: .userInitiated) {
+                let reader = StreamReader(url: url)
+                // The first batch is the head: small enough to
+                // decode and hand over immediately, big enough to
+                // fill any window several times.
+                reader.streamBatches(
+                    batchBytes: LargeFilePolicy.streamBatchBytes
+                ) { batch in
+                    continuation.yield(batch)
+                    return !Task.isCancelled
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Progress of an in-flight streaming load, or nil when the file
+    /// is fully present. Drives the banner over the editor.
+    struct StreamingProgress: Equatable {
+        let loadedBytes: Int
+        let totalBytes: Int
+        var fraction: Double {
+            totalBytes > 0
+                ? min(1, Double(loadedBytes) / Double(totalBytes))
+                : 0
+        }
+    }
+    @State private var streamingProgress: StreamingProgress? = nil
 
     /// Return the cached content for `url` when it matches the
     /// active file, falling back to a one-off disk read otherwise
     /// (e.g. when a closure outside the current-file flow asks
     /// for arbitrary file text — saveAndReparse's pre-write diff,
     /// the find-bar's per-file scan, …).
+    ///
+    /// The fallback goes through `StreamReader` rather than
+    /// `String(contentsOf:)` so it doesn't hold a full `Data` copy
+    /// alongside the `String`, and it refuses outright above the
+    /// large-file guard — a synchronous whole-file read of a
+    /// gigabyte from inside a view body is the freeze this issue is
+    /// about.
     private func cachedText(for url: URL) -> String {
         if fileTextURL == url { return fileText }
-        return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        guard !LargeFilePolicy.isLarge(url) else { return "" }
+        return StreamReader(url: url).readAll()
     }
 
     // MARK: - Text
@@ -169,10 +273,37 @@ struct CenterPaneView: View {
         if let url = controller.currentFile {
             if isDiffFile(url) {
                 diffView(for: url)
+            } else if MarkdownFile.isMarkdown(url), !markdownRawSource {
+                markdownView(for: url)
             } else {
                 editorView(for: url)
             }
         }
+    }
+
+    /// Rendered markdown with a block-level inline editor (#488).
+    /// The `.id(url)` rebuilds the editor's model when the active
+    /// file changes — its block list and caret belong to one file.
+    @ViewBuilder
+    private func markdownView(for url: URL) -> some View {
+        MarkdownInlineEditor(
+            text: editableBinding(for: url),
+            fontSize: CGFloat(editorFontSize)
+        )
+        .id(url.standardizedFileURL)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @AppStorage(SolaroPrefs.editorFontSize.rawValue)
+    private var editorFontSize: Double = 13
+
+    /// Per-file "show raw markdown" flag, persisted in the file's
+    /// layout sidecar so the choice survives a relaunch. Toggled
+    /// from the toolbar, the View menu, and ⌘⇧P.
+    private var markdownRawSource: Bool {
+        guard let url = controller.currentFile else { return false }
+        _ = controller.markdownModeTick   // re-render on toggle
+        return LayoutSidecar.load(for: url).markdownRawSource
     }
 
     @ViewBuilder
@@ -185,6 +316,7 @@ struct CenterPaneView: View {
     private func editorView(for url: URL) -> some View {
         VStack(spacing: 0) {
             conflictBanner(for: url)
+            largeFileBanner(for: url)
             editorWithGutters(for: url)
         }
         .sheet(isPresented: $showConflictResolver) {
@@ -203,6 +335,62 @@ struct CenterPaneView: View {
             )
         }
     }
+
+    /// Notice shown for files opened under the large-file guard
+    /// (#487): says why the buffer is read-only and un-highlighted,
+    /// and shows streaming progress while the rest of the file
+    /// arrives. Cancel stops the read and drops back to the head
+    /// that is already on screen.
+    @ViewBuilder
+    private func largeFileBanner(for url: URL) -> some View {
+        if LargeFilePolicy.isLarge(url) {
+            HStack(spacing: SolaroSpace.s) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(SolaroColor.stateWarn)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Large file · \(LargeFilePolicy.describeSize(url))")
+                        .font(SolaroFont.bodyBold)
+                        .foregroundStyle(SolaroColor.textPrimary)
+                    Text(streamingProgress == nil
+                         ? "Opened read-only. Syntax highlighting and parsing are off at this size."
+                         : "Streaming… the rest of the file is loading in the background.")
+                        .font(SolaroFont.caption)
+                        .foregroundStyle(SolaroColor.textSecondary)
+                }
+                Spacer(minLength: 0)
+                if let progress = streamingProgress {
+                    ProgressView(value: progress.fraction)
+                        .progressViewStyle(.linear)
+                        .frame(width: 120)
+                    Button("Cancel") { cancelStreamingLoad() }
+                        .buttonStyle(.plain)
+                        .font(SolaroFont.caption)
+                        .foregroundStyle(SolaroColor.accent)
+                }
+            }
+            .padding(.horizontal, SolaroSpace.m)
+            .padding(.vertical, SolaroSpace.s)
+            .background(SolaroColor.surfaceRaised.opacity(0.6))
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(SolaroColor.divider)
+                    .frame(height: 1)
+            }
+        }
+    }
+
+    /// Stop an in-flight streaming load. Bumping the reload tick
+    /// re-keys the `.task(id:)`, which cancels the current task; the
+    /// text already streamed in stays on screen.
+    private func cancelStreamingLoad() {
+        streamingLoadCancelled = true
+        streamingProgress = nil
+        controller.fileReloadTick &+= 1
+    }
+
+    /// Set by Cancel so the re-keyed load task knows to leave the
+    /// partial buffer alone instead of starting over.
+    @State private var streamingLoadCancelled: Bool = false
 
     @ViewBuilder
     private func conflictBanner(for url: URL) -> some View {
@@ -280,10 +468,12 @@ struct CenterPaneView: View {
                     pausedLine: controller.pausedLine,
                     pauseSymbols: controller.pauseSymbols,
                     language: editorLanguage(for: url),
+                    isEditable: !LargeFilePolicy.isLarge(url),
                     onSave: { saveAndReparse(text: $0, url: url) },
                     requestGhost: ghostRequest(for: url),
                     requestAI: aiRequest(for: url),
                     acceptGhost: ghostAccept(for: url),
+                    expandSnippet: snippetExpand(for: url),
                     caretMoveTick: controller.caretMoveTick,
                     findSelection: controller.editorFindSelection,
                     findSelectionTick: controller.editorFindSelectionTick,
@@ -360,6 +550,11 @@ struct CenterPaneView: View {
     /// coloring; openapi.yaml gets the lightweight YAML pass;
     /// everything else stays uncoloured.
     private func editorLanguage(for url: URL) -> AROCodeEditor.Language {
+        // Above the parse threshold the Lexer-driven highlighter is
+        // the single most expensive thing the editor does per
+        // keystroke, and it re-lexes the whole document. Plain text
+        // keeps the pane responsive (#487).
+        guard LargeFilePolicy.shouldParse(url) else { return .plain }
         let name = url.lastPathComponent.lowercased()
         if name.hasSuffix(".aro") { return .aro }
         if name.hasSuffix(".yaml") || name.hasSuffix(".yml") { return .yaml }
@@ -487,6 +682,19 @@ struct CenterPaneView: View {
         // setter no-op → getter re-emitted the old dict and the
         // text snapped back), and `Yams.dump` re-formatted valid
         // edits (sorted keys, changed quoting).
+        // A file opened under the large-file guard gets a
+        // write-blocking binding (#487). This is not belt-and-braces
+        // on top of the read-only text view — it is load-bearing.
+        // The streaming load fills `fileText` batch by batch, and
+        // every push into the text view makes its delegate report
+        // the new contents back through this setter. With the
+        // ordinary setter that writes a *partial* buffer straight to
+        // disk, mid-stream, over the file still being read: the file
+        // ends up truncated to however much had streamed. Observed
+        // on the 1 GB fixture, which came back as 18 MB.
+        guard LargeFilePolicy.allowsWriteBack(url) else {
+            return Binding(get: { fileText }, set: { _ in })
+        }
         return Binding(
             get: { cachedText(for: url) },
             set: { newValue in
@@ -563,6 +771,9 @@ struct CenterPaneView: View {
     }
 
     private func saveAndReparse(text: String, url: URL) {
+        // Never write back a buffer that may still be streaming in
+        // (#487) — the same truncation hazard as `editableBinding`.
+        guard LargeFilePolicy.allowsWriteBack(url) else { return }
         let oldText = cachedText(for: url)
         let formatted = formatIfEnabled(text, for: url)
         try? formatted.write(to: url, atomically: true, encoding: .utf8)
@@ -660,6 +871,74 @@ struct CenterPaneView: View {
     /// Splices the accepted text at the current caret position and
     /// writes the buffer back through the save-and-reparse path so
     /// the canvas + LSP both see the change.
+    /// Tab-trigger snippet expansion (#242). Handed to the editor,
+    /// which calls it with the word before the caret; returning
+    /// false leaves Tab alone.
+    private func snippetExpand(for url: URL) -> ((String) -> Bool) {
+        { [controller = controller] trigger in
+            guard let snippet = controller.snippets.snippet(forTrigger: trigger)
+            else { return false }
+            return CenterPaneView.insertSnippet(
+                snippet, into: url, replacingTrigger: trigger,
+                controller: controller)
+        }
+    }
+
+    /// Splice a snippet into `url` at the caret and select its first
+    /// placeholder. Shared by the Tab trigger and the Snippets
+    /// panel's insert button — both want the same indentation,
+    /// reparse, and cursor behaviour.
+    ///
+    /// Static because both callers are escaping closures that should
+    /// capture the controller, not a copy of the whole view.
+    @discardableResult
+    static func insertSnippet(
+        _ snippet: AROSnippet,
+        into url: URL,
+        replacingTrigger trigger: String?,
+        controller: WorkspaceController
+    ) -> Bool {
+        guard
+            let source = try? String(contentsOf: url, encoding: .utf8),
+            let line = controller.currentLine,
+            let result = SnippetSplice.apply(
+                body: snippet.body,
+                to: source,
+                line: line,
+                column: controller.currentColumn ?? 0,
+                replacingTrigger: trigger)
+        else { return false }
+
+        do {
+            try result.text.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            return false
+        }
+        controller.lsp.didChange(url: url, text: result.text)
+        controller.openFile(url)
+
+        // Placeholder → select it so the first thing the user types
+        // replaces the label. No placeholder → park the caret just
+        // past what we inserted.
+        if let selection = result.selection {
+            controller.requestEditorFindSelection(selection)
+        } else {
+            let ns = result.text as NSString
+            var lineNumber = 1
+            var lastNewline = -1
+            for i in 0..<min(result.caretOffset, ns.length)
+                where ns.character(at: i) == 0x0A
+            {
+                lineNumber += 1
+                lastNewline = i
+            }
+            controller.requestCaretMove(
+                line: lineNumber,
+                column: result.caretOffset - lastNewline - 1)
+        }
+        return true
+    }
+
     private func ghostAccept(for url: URL) -> ((String) -> Void) {
         { [controller = controller] text in
             guard
@@ -750,6 +1029,15 @@ struct CenterPaneView: View {
     }
 
     private func reparse(url: URL) {
+        // Skip entirely above the parse threshold: lexing a
+        // multi-MB buffer on the main thread is the freeze in #487,
+        // and the canvas/inspector that consume `programs` are not
+        // useful at that size anyway.
+        guard LargeFilePolicy.shouldParse(url) else {
+            controller.programs.removeValue(forKey: url)
+            controller.parseErrors.removeValue(forKey: url)
+            return
+        }
         guard let text = try? String(contentsOf: url, encoding: .utf8) else {
             controller.parseErrors[url] = "Could not read file."
             controller.programs.removeValue(forKey: url)
@@ -936,8 +1224,26 @@ struct CenterPaneView: View {
         }
         if insertAt > 0 { insertAt -= 1 }  // sit just before the `}`
 
+        // A dropped payload that declares its own feature sets (a
+        // Snippets-tab pattern, #242) can't go *inside* one —
+        // append it at the end of the file instead.
+        if declaresFeatureSet(template) {
+            var appended = text
+            if !appended.hasSuffix("\n") { appended += "\n" }
+            appended += "\n" + template
+            if !appended.hasSuffix("\n") { appended += "\n" }
+            try? appended.write(to: url, atomically: true, encoding: .utf8)
+            reparse(url: url)
+            return
+        }
+
         let indent = inferIndent(in: nsText, around: insertAt)
-        var snippet = indent + template
+        // Indent every line, not just the first: the Snippets tab
+        // drops multi-line statement groups through this same path.
+        var snippet = template
+            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .map { $0.isEmpty ? "" : indent + $0 }
+            .joined(separator: "\n")
         if !snippet.hasSuffix("\n") { snippet += "\n" }
 
         let updated = nsText.replacingCharacters(
@@ -946,6 +1252,19 @@ struct CenterPaneView: View {
         )
         try? updated.write(to: url, atomically: true, encoding: .utf8)
         reparse(url: url)
+    }
+
+    /// True when a dropped payload opens a feature set of its own —
+    /// `(Name: Business Activity) {` at the start of some line.
+    private func declaresFeatureSet(_ text: String) -> Bool {
+        text.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline)
+            .contains { line in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                guard trimmed.hasPrefix("("), trimmed.hasSuffix("{"),
+                      let close = trimmed.firstIndex(of: ")")
+                else { return false }
+                return trimmed[trimmed.startIndex..<close].contains(":")
+            }
     }
 
     /// Find the feature set whose laid-out node bounding box
@@ -1311,10 +1630,12 @@ struct CenterPaneView: View {
                     pausedLine: controller.pausedLine,
                     pauseSymbols: controller.pauseSymbols,
                     language: editorLanguage(for: url),
+                    isEditable: !LargeFilePolicy.isLarge(url),
                     onSave: { saveAndReparse(text: $0, url: url) },
                     requestGhost: ghostRequest(for: url),
                     requestAI: aiRequest(for: url),
                     acceptGhost: ghostAccept(for: url),
+                    expandSnippet: snippetExpand(for: url),
                     caretMoveTick: controller.caretMoveTick,
                     findSelection: controller.editorFindSelection,
                     findSelectionTick: controller.editorFindSelectionTick,

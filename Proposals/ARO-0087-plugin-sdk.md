@@ -1,6 +1,9 @@
 # Proposal: Plugin SDK & Developer Experience
 
-**Proposal-ID:** ARO-0073
+> **Renumbered from ARO-0073** — that number was claimed by four different proposals (GitLab #481). External references to ARO-0073 for this document should be updated to ARO-0087.
+
+
+**Proposal-ID:** ARO-0087
 **Author:** ARO Language Team
 **Status:** Draft
 **Created:** 2026-04-11
@@ -1456,7 +1459,7 @@ Plugins should also include `.aro` test files that test the plugin through the A
     (* Test 1: Hash produces consistent results *)
     Hash the <hash1: sha256> from "hello".
     Hash the <hash2: sha256> from "hello".
-    Compare the <hash1> against the <hash2>.
+    Compare the <same-hash> from the <hash1> against the <hash2>.
     When <comparison: not-equal> {
         Log "FAIL: Hash not deterministic" to the <console>.
         Return an <Error: status> for the <test>.

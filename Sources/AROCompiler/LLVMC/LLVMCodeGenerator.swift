@@ -339,6 +339,11 @@ public final class LLVMCodeGenerator {
         let normalReturnBlock = ctx.module.appendBlock(named: "normal_return", to: function)
         let errorExitBlock = ctx.module.appendBlock(named: "error_exit", to: function)
 
+        // A `Return` ends the feature set here, exactly as it does in the
+        // interpreter — see `currentEarlyReturnBlock`.
+        ctx.currentEarlyReturnBlock = normalReturnBlock
+        defer { ctx.currentEarlyReturnBlock = nil }
+
         // Generate statements
         for (index, statement) in fs.statements.enumerated() {
             ctx.currentSourceSpan = statement.span
@@ -363,11 +368,16 @@ public final class LLVMCodeGenerator {
 
         // Normal return block
         ctx.setInsertionPoint(atEndOf: normalReturnBlock)
+        // Feature-set exit is a force point (ARO-0088 §3): anything deferred and
+        // never read still has to run, and a failure has to reach the context's
+        // error slot — the per-statement check ran while it was still in flight.
+        _ = ctx.module.insertCall(externals.contextDrainDeferred, on: [ctxParam], at: ctx.insertionPoint)
         let finalResult = ctx.module.insertLoad(ctx.ptrType, from: resultPtr, at: ctx.insertionPoint)
         ctx.module.insertReturn(finalResult, at: ctx.insertionPoint)
 
         // Error exit block
         ctx.setInsertionPoint(atEndOf: errorExitBlock)
+        _ = ctx.module.insertCall(externals.contextDrainDeferred, on: [ctxParam], at: ctx.insertionPoint)
         _ = ctx.module.insertCall(externals.contextPrintError, on: [ctxParam], at: ctx.insertionPoint)
         ctx.module.insertReturn(ctx.ptrType.null, at: ctx.insertionPoint)
     }
@@ -632,11 +642,38 @@ public final class LLVMCodeGenerator {
 
         ctx.setInsertionPoint(atEndOf: continueBlock)
 
+        // `Return` ends the feature set. The interpreter stops at the first
+        // response it sees; a compiled binary used to run every remaining
+        // statement, so a guarded base case like
+        // `Return … with { depth: <v> } when <v> <= 0.` set the response and
+        // then fell through into the recursive call below it — which is why a
+        // recursive action never terminated in a binary (GitLab #473).
+        if isFeatureSetTerminator(statement), let earlyReturn = ctx.currentEarlyReturnBlock {
+            ctx.module.insertBr(to: earlyReturn, at: ctx.insertionPoint)
+
+            // Guarded: carry on in the merge block, which the skip path reaches
+            // when the guard does not fire. Unguarded: whatever follows is dead
+            // code, but it still has to land in a block with no terminator.
+            let continuation = guardMergeBlock
+                ?? ctx.module.appendBlock(named: "\(prefix)_after_return", to: ctx.currentFunction!)
+            ctx.setInsertionPoint(atEndOf: continuation)
+            return
+        }
+
         // If we had a when guard, branch to merge block and continue from there
         if let mergeBlock = guardMergeBlock {
             ctx.module.insertBr(to: mergeBlock, at: ctx.insertionPoint)
             ctx.setInsertionPoint(atEndOf: mergeBlock)
         }
+    }
+
+    /// Whether this statement ends the feature set when it executes.
+    ///
+    /// `Return` only — `Throw` already routes through the error path, and the
+    /// other verbs `ActionSemanticRole` files under `.response` (`Render`,
+    /// `Repaint`) paint a terminal and carry on.
+    private func isFeatureSetTerminator(_ statement: AROStatement) -> Bool {
+        statement.action.verb.lowercased() == "return"
     }
 
     // MARK: - Control Flow (Stubs)
@@ -1008,6 +1045,10 @@ public final class LLVMCodeGenerator {
         let outerContextVar = ctx.currentContextVar
         let outerResultPtr  = ctx.currentResultPtr
         let outerIP         = ctx.currentInsertionPoint
+        // The body is its own function: an early-return block belonging to the
+        // enclosing feature set is not a valid branch target from here.
+        let outerEarlyReturn = ctx.currentEarlyReturnBlock
+        ctx.currentEarlyReturnBlock = nil
 
         // Switch to body function
         ctx.currentFunction = bodyFunc
@@ -1083,6 +1124,7 @@ public final class LLVMCodeGenerator {
         ctx.currentContextVar  = outerContextVar
         ctx.currentResultPtr   = outerResultPtr
         ctx.currentInsertionPoint = outerIP
+        ctx.currentEarlyReturnBlock = outerEarlyReturn
 
         // --- Call aro_runtime_foreach_stream in the outer function ---
         let collVarName = ctx.stringConstant(loop.collection.base)
@@ -1195,7 +1237,7 @@ public final class LLVMCodeGenerator {
         ctx.setInsertionPoint(atEndOf: endBlock)
     }
 
-    // MARK: - While Loop Generation (ARO-0131)
+    // MARK: - While Loop Generation (GitLab #131)
 
     private func generateWhileLoop(_ loop: WhileLoop, index: Int, errorBlock: BasicBlock) {
         let prefix = "while\(index)"
@@ -1496,6 +1538,9 @@ public final class LLVMCodeGenerator {
         // Phase 1: embed OpenAPI spec + templates metadata into the runtime.
         emitRuntimeMetadataSetup(openAPISpecJSON: openAPISpecJSON, templatesJSON: templatesJSON, at: ip)
 
+        // Phase 1b: bake in each route's request-body policy (GitLab #477).
+        emitBodyPolicies(program: program, openAPISpecJSON: openAPISpecJSON, at: ip)
+
         // Phase 2: register embedded / static / Python / precompiled plugins.
         emitPluginRegistration(embeddedPlugins: embeddedPlugins, staticPlugins: staticPlugins, pythonPlugins: pythonPlugins, pythonBundle: pythonBundle, at: ip)
 
@@ -1526,6 +1571,54 @@ public final class LLVMCodeGenerator {
         if let templates = templatesJSON {
             let templatesStr = ctx.stringConstant(templates)
             _ = ctx.module.insertCall(externals.setEmbeddedTemplates, on: [templatesStr], at: ip)
+        }
+    }
+
+    /// Phase 1b — bake in each route's request-body policy (GitLab #477).
+    ///
+    /// A compiled binary has no AST at startup, so the answer to "does this
+    /// route read its body?" has to travel with it. It is computed here, from
+    /// the same `BodyMaterializationAnalyzer` the interpreter uses, and paired
+    /// with the route's declared `x-aro-max-body` — copied through as written,
+    /// so the size is parsed in exactly one place at runtime.
+    ///
+    /// Without this the two modes would disagree about the same program, which
+    /// is the failure ARO-0009's dual-mode parity exists to prevent.
+    private func emitBodyPolicies(program: AnalyzedProgram, openAPISpecJSON: String?, at ip: InsertionPoint) {
+        guard let json = openAPISpecJSON,
+              let data = json.data(using: .utf8),
+              let spec = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let paths = spec["paths"] as? [String: Any] else { return }
+
+        let summaries = BodyMaterializationAnalyzer.analyze(program.featureSets.map(\.featureSet))
+
+        for (_, pathItem) in paths.sorted(by: { $0.key < $1.key }) {
+            guard let operations = pathItem as? [String: Any] else { continue }
+            for (_, operation) in operations.sorted(by: { $0.key < $1.key }) {
+                guard let op = operation as? [String: Any],
+                      let operationId = op["operationId"] as? String else { continue }
+
+                // Unknown operations count as reading, the same way the
+                // analysis treats anything it cannot see through.
+                let streams = summaries[operationId].map { !$0.materializes } ?? false
+
+                let declared: String
+                if let text = op["x-aro-max-body"] as? String {
+                    declared = text
+                } else if let number = op["x-aro-max-body"] as? Int {
+                    declared = String(number)
+                } else {
+                    declared = ""
+                }
+
+                let idStr = ctx.stringConstant(operationId)
+                let limitStr = ctx.stringConstant(declared)
+                _ = ctx.module.insertCall(
+                    externals.httpSetBodyPolicy,
+                    on: [idStr, ctx.i32Type.constant(streams ? 1 : 0), limitStr],
+                    at: ip
+                )
+            }
         }
     }
 

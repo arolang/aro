@@ -568,12 +568,19 @@ public struct RangeModifiers: Sendable, CustomStringConvertible {
     /// Set operation operand: `from <a> with <b>`
     public let withClause: (any Expression)?
 
+    /// Comparison right-hand operand: `from <a> against <b>`
+    /// (GitLab #469). Separate from `withClause` because a
+    /// statement can carry both — `Compare` reads this one.
+    public let againstClause: (any Expression)?
+
     public init(
         toClause: (any Expression)? = nil,
-        withClause: (any Expression)? = nil
+        withClause: (any Expression)? = nil,
+        againstClause: (any Expression)? = nil
     ) {
         self.toClause = toClause
         self.withClause = withClause
+        self.againstClause = againstClause
     }
 
     /// Empty range modifiers
@@ -833,7 +840,7 @@ public struct ErrorStatement: Statement {
     }
 }
 
-// MARK: - While Loop (ARO-0002 extension, ARO-0131)
+// MARK: - While Loop (ARO-0002 extension, GitLab #131)
 
 /// An unbounded `while <condition> { body }` loop.
 ///
@@ -940,14 +947,36 @@ public enum ActionSemanticRole: String, Sendable, CaseIterable {
 /// - `<name: String>` - Primitive type annotation
 /// - `<items: List<Order>>` - Collection type annotation
 /// - `<user: User>` - OpenAPI schema type annotation
+/// - `<file: "data.json">` - Quoted string literal (an opaque value, never a property path)
 public struct QualifiedNoun: Sendable, Equatable, CustomStringConvertible {
     public let base: String
     public let typeAnnotation: String?  // Raw type string (e.g., "String", "List<User>")
     public let span: SourceSpan
 
+    /// The `as <Type>` result annotation, when present.
+    ///
+    /// Kept separate from `typeAnnotation` because the two are different things:
+    /// the qualifier selects an *operation* (`<n: length>`), while `as` requests a
+    /// *result type* (`as Float`). The parser used to overwrite `typeAnnotation`
+    /// with the `as` type, which silently discarded the operation — so
+    /// `Compute the <m: length> as Integer from <s>.` computed the identity and
+    /// returned the string, not its length (GitLab #475).
+    public let asType: String?
+
+    /// True when the qualifier was written as a quoted string literal, e.g. `<file: "data.json">`.
+    ///
+    /// A quoted literal is a value, not a property path, so it must never be split on `.`.
+    /// Without this the extension of a bare relative filename is silently discarded and
+    /// `<file: "data.json">` resolves to the path `data`.
+    public let isLiteralQualifier: Bool
+
     // Specifiers are parsed from typeAnnotation as dot-separated property path
     public var specifiers: [String] {
         guard let type = typeAnnotation else { return [] }
+        // A quoted string literal is an opaque value — never a property path.
+        if isLiteralQualifier {
+            return [type]
+        }
         // Qualifier chains (e.g., "stats.sort|list.take") are returned as a single element
         // so that the runtime can detect and handle them via resolveChain.
         if type.contains("|") {
@@ -955,15 +984,6 @@ public struct QualifiedNoun: Sendable, Equatable, CustomStringConvertible {
         }
         // If it contains < it's a generic type like List<User>, return as single element
         if type.contains("<") {
-            return [type]
-        }
-        // If it looks like a file path, don't split by dots (preserve extensions)
-        // File paths start with /, ./, ../, or ~ (home directory)
-        if type.hasPrefix("/") || type.hasPrefix("./") || type.hasPrefix("../") || type.hasPrefix("~") {
-            return [type]
-        }
-        // If it looks like a URL, don't split by dots (ARO-0052)
-        if type.hasPrefix("http://") || type.hasPrefix("https://") {
             return [type]
         }
         // Split by dots for property path syntax (e.g., "customer.address.city")
@@ -982,10 +1002,18 @@ public struct QualifiedNoun: Sendable, Equatable, CustomStringConvertible {
         return type.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
-    public init(base: String, typeAnnotation: String? = nil, span: SourceSpan) {
+    public init(
+        base: String,
+        typeAnnotation: String? = nil,
+        span: SourceSpan,
+        asType: String? = nil,
+        isLiteralQualifier: Bool = false
+    ) {
         self.base = base
         self.typeAnnotation = typeAnnotation
         self.span = span
+        self.asType = asType
+        self.isLiteralQualifier = isLiteralQualifier
     }
 
     /// Initializer for when you have a specifiers array (joins with dots)
@@ -993,6 +1021,8 @@ public struct QualifiedNoun: Sendable, Equatable, CustomStringConvertible {
         self.base = base
         self.typeAnnotation = specifiers.isEmpty ? nil : specifiers.joined(separator: ".")
         self.span = span
+        self.asType = nil
+        self.isLiteralQualifier = false
     }
 
     /// The full qualified name
@@ -1381,6 +1411,34 @@ public struct ExistenceExpression: Expression {
 }
 
 /// Type check expression: <x> is a Number
+/// `<collection> is empty` / `<collection> is not empty` (ARO-0002).
+///
+/// Kept as its own node rather than desugared to a length
+/// comparison: emptiness is defined across strings, lists and
+/// objects, and `length == 0` would have to pick one meaning for
+/// a nil value. Here nil *is* empty, which is what the guard in
+/// `when <username> is empty` is asking about.
+public struct EmptinessCheckExpression: Expression {
+    public let expression: any Expression
+    /// True for `is not empty`.
+    public let negated: Bool
+    public let span: SourceSpan
+
+    public init(expression: any Expression, negated: Bool, span: SourceSpan) {
+        self.expression = expression
+        self.negated = negated
+        self.span = span
+    }
+
+    public var description: String {
+        "\(expression.description) is \(negated ? "not " : "")empty"
+    }
+
+    public func accept<V: ASTVisitor>(_ visitor: V) throws -> V.Result {
+        try visitor.visit(self)
+    }
+}
+
 public struct TypeCheckExpression: Expression {
     public let expression: any Expression
     public let typeName: String
@@ -1546,6 +1604,7 @@ public protocol ExpressionVisitor {
     func visit(_ node: GroupedExpression) -> Result
     func visit(_ node: ExistenceExpression) -> Result
     func visit(_ node: TypeCheckExpression) -> Result
+    func visit(_ node: EmptinessCheckExpression) -> Result
     func visit(_ node: InterpolatedStringExpression) -> Result
 }
 
@@ -1580,6 +1639,9 @@ public extension ExistenceExpression {
     func accept<V: ExpressionVisitor>(_ visitor: V) -> V.Result { visitor.visit(self) }
 }
 public extension TypeCheckExpression {
+    func accept<V: ExpressionVisitor>(_ visitor: V) -> V.Result { visitor.visit(self) }
+}
+public extension EmptinessCheckExpression {
     func accept<V: ExpressionVisitor>(_ visitor: V) -> V.Result { visitor.visit(self) }
 }
 public extension InterpolatedStringExpression {
@@ -1618,6 +1680,7 @@ public protocol ASTVisitor {
     func visit(_ node: GroupedExpression) throws -> Result
     func visit(_ node: ExistenceExpression) throws -> Result
     func visit(_ node: TypeCheckExpression) throws -> Result
+    func visit(_ node: EmptinessCheckExpression) throws -> Result
     func visit(_ node: InterpolatedStringExpression) throws -> Result
 }
 
@@ -1717,6 +1780,9 @@ public extension ASTVisitor where Result == Void {
         try node.expression.accept(self)
     }
     func visit(_ node: TypeCheckExpression) throws {
+        try node.expression.accept(self)
+    }
+    func visit(_ node: EmptinessCheckExpression) throws {
         try node.expression.accept(self)
     }
     func visit(_ node: InterpolatedStringExpression) throws {
@@ -1982,6 +2048,14 @@ public struct ASTPrinter: ASTVisitor {
 
     public func visit(_ node: TypeCheckExpression) -> String {
         var result = "\(indentation())TypeCheck: \(node.typeName)\n"
+        var printer = self
+        printer.indent += 1
+        result += (try? node.expression.accept(printer)) ?? ""
+        return result
+    }
+
+    public func visit(_ node: EmptinessCheckExpression) -> String {
+        var result = "\(indentation())EmptinessCheck\(node.negated ? " (not)" : "")\n"
         var printer = self
         printer.indent += 1
         result += (try? node.expression.accept(printer)) ?? ""

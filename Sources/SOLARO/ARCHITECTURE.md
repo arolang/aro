@@ -33,6 +33,9 @@ Sources/
 │   ├── FileTree.swift            ← directory-grouped tree builder
 │   ├── CenterPane.swift          ← Text / Canvas / Split / Map dispatcher
 │   ├── CodeEditor.swift          ← NSViewRepresentable around NSTextView
+│   ├── MarkdownDocument.swift    ← markdown buffer + block source ranges (#488)
+│   ├── MarkdownInlineEditor.swift← rendered .md with one raw block (#488)
+│   ├── MarkdownBlockSourceEditor.swift ← the single editable block
 │   ├── SyntaxHighlighter.swift   ← Lexer-driven token coloring
 │   ├── CanvasView.swift          ← action-graph rendering + Bézier wires (#232)
 │   ├── CanvasGraph.swift         ← node + edge data model
@@ -41,6 +44,8 @@ Sources/
 │   ├── ProjectMap.swift          ← feature-set graph data model (note 8519)
 │   ├── ProjectMapView.swift      ← domain columns + emit/call wires
 │   ├── Inspector.swift           ← right rail (file header + AST tree + deploy rail)
+│   ├── SnippetLibrary.swift      ← built-in + .solaro/snippets patterns (#242)
+│   ├── SnippetsListView.swift    ← right-rail Snippets tab (drag / Tab-trigger)
 │   ├── StatusBar.swift           ← bottom bar (path / parse / palette / time travel / runtime)
 │   ├── OpenAPIEndpoints.swift    ← openapi.yaml discovery (pure logic)
 │   ├── OpenAPIPaletteView.swift  ← ⌘K palette sheet (note 8467 fig 10)

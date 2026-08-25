@@ -300,7 +300,7 @@ public final class Parser {
         (.for,               { try $0.parseForOrRangeLoop() }),               // ARO-0005 / ARO-0072
         (.preposition(.for), { try $0.parseForOrRangeLoop() }),
         (.parallel,          { try $0.parseParallelForEachLoop() }),
-        (.while,             { try $0.parseWhileLoop() }),                    // ARO-0002 / ARO-0131
+        (.while,             { try $0.parseWhileLoop() }),                    // ARO-0002 / GitLab #131
         (.break,             { try $0.parseBreakStatement() }),
         (.publish,           { try $0.parsePublishStatementForm() }),
         (.require,           { try $0.parseRequireStatementForm() }),         // ARO-0003
@@ -408,7 +408,7 @@ public final class Parser {
         let action = try parseActionVerb()
 
         // 2. Result (sink syntax or standard <result>)
-        let (result, resultExpression) = try parseAROResult(action: action)
+        var (result, resultExpression) = try parseAROResult(action: action)
 
         // 3. Preposition
         let prep = try parsePreposition()
@@ -417,7 +417,9 @@ public final class Parser {
         var (objectNoun, expression) = try parseAROObject(preposition: prep)
 
         // 5. Optional trailing clauses
-        let clauses = try parseOptionalClauses(objectNoun: &objectNoun, expression: &expression)
+        let clauses = try parseOptionalClauses(
+            objectNoun: &objectNoun, expression: &expression,
+            result: &result, verb: action.verb)
 
         // 6. Terminating dot
         let endToken: Token
@@ -515,7 +517,7 @@ public final class Parser {
             let actionToken = advance()
             var fullVerb = actionToken.lexeme
             var endSpan = actionToken.span
-            // ARO-0095: Handle Namespace.Verb dotted syntax (e.g., Markdown.ToHTML)
+            // GitLab #95: Handle Namespace.Verb dotted syntax (e.g., Markdown.ToHTML)
             while case .dot = peek().kind {
                 let savedPosition = current
                 advance() // consume dot
@@ -552,11 +554,20 @@ public final class Parser {
         var result = try parseQualifiedNoun()
         try expect(.rightAngle, message: "'>'")
 
-        // ARO-0038: optional 'as Type' annotation
+        // ARO-0038: optional 'as Type' annotation.
+        // Recorded in `asType`, NOT by overwriting `typeAnnotation` — the
+        // qualifier selects the operation and `as` requests the result type, so
+        // clobbering one with the other silently changed what the statement
+        // computed (GitLab #475).
         if check(.as) {
             advance()
-            let typeAnnotation = try parseTypeAnnotation()
-            result = QualifiedNoun(base: result.base, typeAnnotation: typeAnnotation, span: result.span)
+            let asType = try parseTypeAnnotation()
+            result = QualifiedNoun(
+                base: result.base,
+                typeAnnotation: result.typeAnnotation,
+                span: result.span,
+                asType: asType
+            )
         }
 
         return (result, nil)
@@ -576,7 +587,57 @@ public final class Parser {
 
     /// Parses the object position: expression or standard `[article] <object>`
     /// Returns the object noun and an optional expression
+    /// HTTP methods accepted between `via` and the object
+    /// (ARO-0008 §3.3).
+    private static let httpMethodWords: Set<String> = [
+        "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS",
+    ]
+
     private func parseAROObject(preposition prep: Preposition) throws -> (QualifiedNoun, (any Expression)?) {
+        // `Request the <result> via PUT the <url> with <data>.`
+        // (ARO-0008 §3.3, GitLab #464). The method is a bare word
+        // between the preposition and the object, so without this
+        // `PUT` was consumed *as* the object and the statement died
+        // on the article that followed it.
+        //
+        // It lands in the object's specifiers because that is where
+        // `RequestAction` already looks — `case .via:
+        // object.specifiers.first` has been there all along. Only
+        // the syntax was missing.
+        if prep == .via,
+           case .identifier(let word) = peek().kind,
+           Self.httpMethodWords.contains(word.uppercased()),
+           let next = peekAt(1),
+           next.kind.isArticle || next.kind == .leftAngle
+        {
+            let methodToken = advance()
+            if case .article = peek().kind { advance() }
+            if check(.leftAngle) {
+                advance()
+                let noun = try parseQualifiedNoun()
+                let close = try expect(.rightAngle, message: "'>'")
+                return (
+                    QualifiedNoun(
+                        base: noun.base,
+                        // Method first: the runtime reads
+                        // `specifiers.first`, and a qualifier the
+                        // author wrote on the object still follows.
+                        specifiers: [methodToken.lexeme.uppercased()] + noun.specifiers,
+                        span: methodToken.span.merged(with: close.span)),
+                    nil
+                )
+            }
+            let startSpan = peek().span
+            let base = try parseCompoundIdentifier()
+            return (
+                QualifiedNoun(
+                    base: base,
+                    specifiers: [methodToken.lexeme.uppercased()],
+                    span: startSpan.merged(with: previous().span)),
+                nil
+            )
+        }
+
         let shouldParseExpression = (prep == .to || prep == .from || prep == .with || prep == .for) && isExpressionStart(peek())
 
         if shouldParseExpression && !isObjectPattern() {
@@ -623,15 +684,43 @@ public final class Parser {
     /// Parses optional trailing clauses: with, to, where, by, default, when
     private func parseOptionalClauses(
         objectNoun: inout QualifiedNoun,
-        expression: inout (any Expression)?
+        expression: inout (any Expression)?,
+        result: inout QualifiedNoun,
+        verb: String
     ) throws -> AROClauses {
         var aggregation: AggregationClause? = nil
         var withExpression: (any Expression)? = nil
         var toExpression: (any Expression)? = nil
+        var againstExpression: (any Expression)? = nil
         var whereClause: WhereClause? = nil
         var byClause: ByClause? = nil
         var defaultValue: (any Expression)? = nil
         var whenCondition: (any Expression)? = nil
+
+        // `Map the <names> from the <users> with name.` — the field
+        // projection spelling documented in ARO-0019 §2.1, and used
+        // again in ARO-0051 and ARO-0086 (GitLab #465). It did not
+        // parse at all: a bare identifier is not an expression start,
+        // so the with-clause fell through and the statement died on
+        // "Expected '.', but got identifier(name)".
+        //
+        // Desugared into the specifier form that already works —
+        // `Map the <names: name> from the <users>.` — so MapAction
+        // needs no change and the two spellings cannot drift apart.
+        // Scoped to Map by verb: a bare identifier after `with` is a
+        // parse error for every other verb and stays one.
+        if verb.lowercased() == "map",
+           case .preposition(.with) = peek().kind,
+           let next = peekAt(1), case .identifier = next.kind,
+           !isExpressionStart(next)
+        {
+            advance()
+            let fieldToken = advance()
+            result = QualifiedNoun(
+                base: result.base,
+                typeAnnotation: fieldToken.lexeme,
+                span: result.span.merged(with: fieldToken.span))
+        }
 
         // with clause (ARO-0042)
         if case .preposition(.with) = peek().kind {
@@ -650,6 +739,18 @@ public final class Parser {
         if case .preposition(let p) = peek().kind, p == .to {
             advance()
             toExpression = try parseExpression()
+        }
+
+        // against clause (GitLab #469) — Compare's right-hand
+        // operand, so `Compare the <same> from the <a> against the
+        // <b>.` can bind a fresh result instead of trying to
+        // rebind its own first operand.
+        if case .preposition(.against) = peek().kind {
+            advance()
+            // Articles are optional everywhere else in ARO, and
+            // every documented Compare writes `against the <b>`.
+            if case .article = peek().kind { advance() }
+            againstExpression = try parseExpression()
         }
 
         // where clause (ARO-0018)
@@ -708,7 +809,8 @@ public final class Parser {
             ),
             rangeModifiers: RangeModifiers(
                 toClause: toExpression,
-                withClause: withExpression
+                withClause: withExpression,
+                againstClause: againstExpression
             ),
             guard_: StatementGuard(condition: whenCondition)
         )
@@ -1318,7 +1420,7 @@ public final class Parser {
         )
     }
 
-    // MARK: - While Loop Parsing (ARO-0002 extension, ARO-0131)
+    // MARK: - While Loop Parsing (ARO-0002 extension, GitLab #131)
 
     /// Parses: "while" <condition> "{" statements "}"
     ///
@@ -1395,15 +1497,19 @@ public final class Parser {
         let startToken = peek()
         let base = try parseCompoundIdentifier()
         var typeAnnotation: String? = nil
+        var isLiteralQualifier = false
 
         if check(.colon) {
             advance()
 
             // ARO-0068: Check for string literal after colon (e.g., <command: "uptime">)
-            // This allows commands and other values to be specified inline
+            // This allows commands and other values to be specified inline.
+            // Flag it so the value is never mistaken for a dot-separated property
+            // path — `<file: "data.json">` is the path `data.json`, not `data` → `json`.
             if case .stringLiteral(let value) = peek().kind {
                 advance()
                 typeAnnotation = value
+                isLiteralQualifier = true
             } else {
                 // Parse type annotation (ARO-0006)
                 typeAnnotation = try parseTypeAnnotation()
@@ -1413,7 +1519,8 @@ public final class Parser {
         return QualifiedNoun(
             base: base,
             typeAnnotation: typeAnnotation,
-            span: startToken.span.merged(with: previous().span)
+            span: startToken.span.merged(with: previous().span),
+            isLiteralQualifier: isLiteralQualifier
         )
     }
 
@@ -1434,6 +1541,15 @@ public final class Parser {
         // Check for numeric range specifier (ARO-0038): 0, 0-19, 0,3,7
         if case .intLiteral(let startValue) = peek().kind, startValue >= 0 {
             return try parseNumericSpecifier()
+        }
+
+        // `matches` is the regex comparison keyword, but it is also
+        // the natural name for Compare's boolean field, and a
+        // keyword in qualifier position is unambiguous — nothing
+        // else can appear after the colon (GitLab #469).
+        if check(.matches) {
+            advance()
+            return "matches"
         }
 
         // Parse compound identifier (may contain hyphens like "password-hash")
@@ -2074,6 +2190,21 @@ extension Parser {
                     return BinaryExpression(left: left, op: compOp, right: right, span: span)
                 default:
                     break
+                }
+
+                // `is empty` / `is not empty` (ARO-0002, GitLab #463).
+                // Must come before the type-name path: `empty` is its
+                // own keyword token, so `expectIdentifier` rejected it
+                // with "Expected type name, but got empty" — the
+                // documented spelling of a very common guard didn't
+                // parse at all.
+                if check(.empty) {
+                    let emptyToken = advance()
+                    let span = left.span.merged(with: emptyToken.span)
+                    return EmptinessCheckExpression(
+                        expression: left,
+                        negated: actualOp == .isNot,
+                        span: span)
                 }
 
                 // Handle type check: <expr> is [a/an] TypeName

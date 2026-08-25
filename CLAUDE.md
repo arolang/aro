@@ -32,6 +32,8 @@ aro run ./Examples/UserService      # Run multi-file application
 aro run ./Examples/HTTPServer       # Run server (uses Keepalive action)
 aro compile ./MyApp   # Compile all .aro files in directory
 aro check ./MyApp     # Syntax check all .aro files
+aro diff --graph main..my-branch          # Feature-set/statement diff between revisions
+aro diff --graph main..my-branch --html report.html   # Same comparison as a standalone report
 aro build ./MyApp     # Compile to native binary (LLVM IR + object file)
 aro build ./MyApp --verbose --optimize  # Verbose build with optimizations
 aro build ./MyApp --static   # Default. Static Swift runtime; single file. (Linux: Foundation still dynamic.)
@@ -215,20 +217,75 @@ Actions are classified by data flow direction:
 - **RESPONSE** (Return, Throw): Internal → External
 - **EXPORT** (Publish, Store, Log, Send, Emit, Commit, Push, Tag): Makes symbols globally accessible or exports data
 
-### Lazy Execution (Default)
+### Statement Execution (ARO-0088)
 
-Actions return an `AROFuture` handle rather than the resolved value. Work runs
-on a dedicated `ActionTaskExecutor` and is **forced** the first time something
-reads the value — typically a Return, an Emit payload extraction, a When
-guard, a `with` expression, or an export. Sequential reads happen in source
-order; independent results overlap. The eager path and `ARO_LAZY_ACTIONS` flag
-have been removed — lazy is the only model.
+Statements start in source order; the program waits for one at the **first read
+of its result**. Independent statements therefore overlap: two 2-second requests
+in one feature set take ~2.1s interpreted (~2.8s compiled), not 4.2s.
 
-Effects (Log, Store, Emit, Commit, Send, Push, Stage, …) keep source order
-within a feature set: the runtime forces any pending future its arguments
-depend on before the effect runs. Slow-force diagnostics surface when a
-read blocks on a future for longer than the configured threshold (see
-`AROFuture` / `ActionTaskExecutor` in `ARORuntime/Core/`).
+Effects (`Log`, `Store`, `Emit`, `Send`, `Publish`, `Return`, …) never defer —
+they run at their own statement and force what they read first, so observable
+output stays in source order. Deferral is an allowlist of value-producing verbs
+(`LazyActionPolicy.deferrableVerbs`); `Sleep` is deliberately excluded because
+the delay *is* the effect.
+
+Mechanics: a deferred action returns an `AROFuture` running on
+`ActionTaskExecutor` (GCD's elastic queue, so blocked forcers can't starve the
+work that would unblock them). Each statement gets its own scope for framework
+variables (`_with_`, `_literal_`, …) — otherwise a deferred action would read
+the next statement's modifiers. Feature-set exit forces whatever is outstanding,
+so a failure nobody read is still reported, attributed to the statement that
+caused it. Slow-force warnings fire after `ARO_FORCE_WARN_SECONDS` (default 5s).
+
+Streams pipeline the same way: the producer runs ahead of the consumer by
+`ARO_STREAM_PREFETCH` elements (default 2) through a bounded channel.
+
+`ARO_NO_DEFER=1` disables deferral entirely — the fastest way to find out
+whether a suspected bug is order-related.
+
+### Request Bodies (ARO-0090)
+
+**Streams don't have a size. Values do.** A feature set that only *moves* its
+request body — `Write … to the <file: …>`, `Send`, `Return`, `Emit`, `for each`
+— never builds it in memory, so its size is bounded by the sink and no limit
+applies. A feature set that *reads* it — a field access, `Compute`, `Store`,
+`Log`, or a `when` guard — turns it into a value, and that is what is bounded.
+
+```aro
+(uploadDocument: Files API) {
+    Extract the <upload> from the <request: body>.   (* binds — reads nothing *)
+    Write the <upload> to the <file: target>.        (* streams; 4 GB is fine *)
+    Return a <Created: status> with <name>.
+}
+```
+
+The limit is declared per route in the contract and defaults to 1 MB:
+
+```yaml
+paths:
+  /notes:
+    post:
+      operationId: createNote
+      x-aro-max-body: 256KB
+```
+
+`Configure the <http-server: max-body> with "1MB".` (or `ARO_MAX_BODY`) sets the
+default; the route's own declaration wins. A body over the limit is answered
+`413` before it is read — from `Content-Length` at the request head where the
+client declared one, incrementally otherwise.
+
+Which of the two a route is, is computed from the source before the server
+binds a port (`BodyMaterializationAnalyzer`, verb table in
+`StreamConsumptionPolicy`), so `aro check` reports it per route. Anything the
+analysis cannot see through — a plugin action, an unknown verb — counts as
+reading. A body arrives once and can be consumed once. `Emit`/`Publish` of a
+body *anchors* it: drained to a temp file a chunk at a time so handlers that
+outlive the request can each read it, deleted when the last reference goes.
+Folding qualifiers (`sha256`, `length`, `lines`) consume the body chunk by
+chunk, so hashing a 4 GB upload costs a chunk too — and hashes the upload's
+bytes rather than a rendering of its parsed form. `aro run` and `aro build`
+agree: the analysis is baked into the binary at build time, and the compiled
+server enforces the same limits and streams the same bodies.
 
 ### User-Defined Actions (ARO-0081)
 
@@ -261,6 +318,16 @@ Application.SumAndDouble the <res> from { a: 3, b: 4 }.
 `input.<name>`. Without `takes`, callers pass an object literal via `with`.
 The return value follows the standard Return action shape; the caller pulls
 named fields off it the same way they would for any other record.
+
+**Recursion has no depth limit** (ARO-0081 §9). A call in tail position — the
+final statement is an unguarded `Return … with <r>.` forwarding the call's
+result untouched — reuses its frame, so depth costs nothing. Any other
+recursion keeps its frames on the heap and is bounded by memory. A callee sees
+its own bindings and application-level ones, never the caller's locals, so
+lookup cost doesn't grow with depth. `aro check` warns when every path through
+an action reaches a call before a `Return` (direct or mutual cycle), and a
+runaway recursion stops at `ARO_MAX_CALL_DEPTH` (default 50 000, `0` disables)
+with an error naming the call chain instead of an OOM kill.
 
 ## Services
 
@@ -341,7 +408,7 @@ Log <numbers: collections.reverse> to the <console>.
 ```yaml
 name: plugin-collection
 version: 1.0.0
-handle: Collections        # root-level PascalCase handle (canonical, ARO-0095)
+handle: Collections        # root-level PascalCase handle (canonical, GitLab #95)
 provides:
   - type: swift-plugin
     path: Sources/
@@ -413,7 +480,33 @@ The Compute action transforms data using built-in operations:
 | `uppercase` | Convert to UPPERCASE | `Compute the <upper: uppercase> from <text>.` |
 | `lowercase` | Convert to lowercase | `Compute the <lower: lowercase> from <text>.` |
 | `hash` | Compute hash value | `Compute the <hash: hash> from <password>.` |
+| `trim` | Strip surrounding whitespace | `Compute the <clean: trim> from <field>.` |
+| `replace` | Substring replacement | `Compute the <out: replace> from <t> with { find: "-", replace: "_" }.` |
+| `html-escape` | Escape `& < > " '` for HTML | `Compute the <safe: html-escape> from <input>.` |
+| `url-encode` / `url-decode` | Percent-encode a query value | `Compute the <enc: url-encode> from <query>.` |
+| `base64-encode` / `base64-decode` | Standard Base64 | `Compute the <b64: base64-encode> from <creds>.` |
+| `base64url-encode` / `base64url-decode` | URL-safe Base64 (JWTs) | `Compute the <tok: base64url-encode> from <payload>.` |
+| `json-escape` | Escape for a JSON string literal | `Compute the <esc: json-escape> from <text>.` |
+| `lines` | Split text into a list of lines | `Compute the <ls: lines> from <content>.` |
+| `join` | Join a collection into a string | `Compute the <csv: join> from <items> with { separator: ", " }.` |
+| `sum` | Total of a numeric collection | `Compute the <total: sum> from <amounts>.` |
+| `avg` / `average` | Arithmetic mean | `Compute the <mean: avg> from <scores>.` |
+| `unique` | Remove duplicates, first wins | `Compute the <tags: unique> from <all>.` |
+| `random` | Random element, or Int below a bound | `Compute the <pick: random> from <options>.` |
+| `sha256` | SHA-256 hex digest (alias of `hash`) | `Compute the <d: sha256> from <payload>.` |
 | Arithmetic | +, -, *, /, % | `Compute the <total> from <price> * <qty>.` |
+
+Encoding qualifiers are specified in `Proposals/ARO-0019-standard-library.md` §3.1,
+collection/text qualifiers in §3.2. Always `html-escape` untrusted values before
+rendering them into an HTML template — the template engine does not escape for you.
+
+**The qualifier namespace is closed** (§3.3, GitLab #486). A Compute qualifier must
+resolve to a built-in, a plugin qualifier (`handle.qualifier`), a chain (`a|b`), or a
+date offset (`-7d`); anything else is a runtime error naming the closest match. It
+used to return the input unchanged, so an invented qualifier compiled, passed
+`aro check`, exited `[OK]`, and printed the wrong value. Counting lines is
+`lines` then `length` — `lines` already drops the trailing newline's phantom
+element. Run `aro actions --qualifiers` for the live set.
 
 **Qualifier-as-Name Syntax**: When you need multiple results of the same operation, use the qualifier to specify the operation while the base becomes the variable name:
 
@@ -426,8 +519,15 @@ Compute the <first-length: length> from the <first-message>.
 Compute the <second-length: length> from the <second-message>.
 
 (* Now both values are available *)
-Compare the <first-length> against the <second-length>.
+Compare the <same-length> from the <first-length> against the <second-length>.
+Return an <OK: status> for the <check> when <same-length: matches>.
 ```
+
+`Compare` takes both operands as inputs and binds a fresh result
+(GitLab #469) — `<result: matches>` is the boolean, `<result: result>`
+is `equal` / `less` / `greater`. The older two-operand spelling
+(`Compare the <a> against the <b>.`) tried to rebind its own first
+operand and could never run under immutability.
 
 See `Proposals/ARO-0001-language-fundamentals.md` for the full specification.
 
@@ -569,6 +669,7 @@ Examples/               # 65 examples organized by category (run `ls Examples/` 
 ├── Immutability/       # Immutable bindings, new-name pattern, qualifier-as-name
 ├── ErrorHandling/      # Error philosophy demonstration
 ├── UserDefinedActions/ # Application.<Name> callable actions (ARO-0081)
+├── RecursiveActions/   # Recursion shapes: nested frames, tail calls, mutual (ARO-0081 §9)
 │
 │   # Events & Lifecycle
 ├── EventExample/       # Custom event emission and handling
@@ -579,6 +680,7 @@ Examples/               # 65 examples organized by category (run `ls Examples/` 
 │
 │   # HTTP & WebSocket
 ├── HTTPServer/         # HTTP server with Keepalive
+├── FileUpload/         # Streamed uploads, per-route body limits (ARO-0090)
 ├── HTTPClient/         # HTTP client requests
 ├── WeatherClient/      # Request action fetching live external API data
 ├── UserService/        # Multi-file REST API application
@@ -675,7 +777,15 @@ Proposals/              # Language specifications
 ├── ARO-0051-streaming-execution.md
 ├── ARO-0073-store-files.md
 ├── ARO-0080-git-actions.md
-└── ARO-0081-user-defined-actions.md
+├── ARO-0081-user-defined-actions.md
+├── ARO-0082-numeric-separators.md
+├── ARO-0083-terminal-ui.md
+├── ARO-0084-local-llm.md
+├── ARO-0085-terminal-shadow-buffer.md
+├── ARO-0086-automatic-pipeline-detection.md
+├── ARO-0087-plugin-sdk.md
+├── ARO-0088-concurrency-model.md
+└── ARO-0090-streaming-io-and-materialization.md
 ```
 
 ## Language Proposals
@@ -722,6 +832,20 @@ The `Proposals/` directory contains language specifications:
 | **0073 Store Files** | File-backed repositories, YAML seed data, permission-based writability |
 | **0080 Git Actions** | Native Git via libgit2: status, stage, commit, push, pull, clone, checkout, tag |
 | **0081 User-Defined Actions** | Feature sets callable as `Application.<Name>` from any other feature set |
+| **0082 Numeric Separators** | Underscores in decimal literals (supersedes 0056) |
+| **0083 Terminal UI** | Terminal UI system |
+| **0084 Local LLM** | `aro lm` (superseded by `aro ask`) |
+| **0085 Terminal Shadow Buffer** | Terminal shadow-buffer optimization (draft) |
+| **0086 Automatic Pipeline Detection** | Implicit pipeline detection |
+| **0087 Plugin SDK** | Plugin SDK & developer experience |
+| **0088 Concurrency Model** | What runs concurrently, ordering guarantees, `parallel for each`, event dispatch |
+| **0090 Streaming I/O** | Request bodies that stream vs. bodies that become values, `x-aro-max-body`, anchoring |
+
+Proposal identifiers are unique and every `ARO-NNNN` reference must resolve —
+enforced by `Scripts/check-proposals.py`, which runs in CI. When citing a GitLab
+issue in code or docs, write `GitLab #<number>` — never the `ARO-` prefix, which
+reads as a proposal reference. Eight such mistakes had accumulated in `Sources/`
+before the check existed (GitLab #481).
 
 ## Concurrency
 

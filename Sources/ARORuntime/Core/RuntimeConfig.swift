@@ -39,6 +39,35 @@ public enum RuntimeDefaults {
     /// purely the memory budget.
     public static let visitedURLStoreMaxSize: Int = 100_000
 
+    /// How many elements a stream's producer may run ahead of its consumer
+    /// (ARO-0088 §6). Small on purpose: the win is overlapping one element's
+    /// read/parse with the previous one's processing, and a deep buffer only
+    /// trades memory for latency the consumer cannot use. Override with
+    /// `ARO_STREAM_PREFETCH`.
+    public nonisolated(unsafe) static var streamPrefetchCapacity: Int = {
+        if let raw = ProcessInfo.processInfo.environment["ARO_STREAM_PREFETCH"],
+           let n = Int(raw), n > 0 { return n }
+        return 2
+    }()
+
+    /// How many user-defined action frames may be live at once before the
+    /// runtime stops and says so (ARO-0081, GitLab #473).
+    ///
+    /// This is a diagnostic backstop, not the recursion model. Recursion in
+    /// tail position reuses its frame and is not counted here at all, so it has
+    /// no ceiling; recursion that must keep its frames is bounded by memory,
+    /// and this budget exists so that hitting that bound produces an ARO error
+    /// naming the call chain instead of an OOM kill or a `SIGSEGV` with no
+    /// output. The default is far above any legitimate call depth and roughly
+    /// an order of magnitude below what exhausts a developer machine.
+    ///
+    /// Override with `ARO_MAX_CALL_DEPTH`; `0` disables the check entirely.
+    public nonisolated(unsafe) static var maxUserActionDepth: Int = {
+        if let raw = ProcessInfo.processInfo.environment["ARO_MAX_CALL_DEPTH"],
+           let n = Int(raw), n >= 0 { return n }
+        return 50_000
+    }()
+
     // MARK: - Observer dispatch backpressure (#227)
 
     /// When true, `Store` publishes `RepositoryChangedEvent` fire-and-forget
@@ -76,5 +105,36 @@ public enum RuntimeDefaults {
         if let raw = ProcessInfo.processInfo.environment["ARO_OBSERVER_QUEUE_CAPACITY"],
            let n = Int(raw), n > 0 { return n }
         return 4096
+    }()
+
+    // MARK: - Request body limits (GitLab #477)
+
+    /// How many bytes of a request body may become a value in memory.
+    ///
+    /// This is a *materialization* limit, not a transport limit: a route whose
+    /// feature set only moves its body (to a file, a socket, the response) is
+    /// not bounded by it, because nothing accumulates. It applies wherever a
+    /// body has to exist as a whole — a field access, a parse, a repository
+    /// store — and it exists because before #477 the server accumulated an
+    /// entire body with no ceiling at all, so one connection could exhaust the
+    /// process.
+    ///
+    /// A route may raise or lower it in the contract with `x-aro-max-body`.
+    /// This is the default for routes that declare nothing. Override the
+    /// default with `ARO_MAX_BODY` (`1MB`, `512KB`, `2097152`) or, from ARO,
+    /// `Configure the <http-server: max-body> with "1MB".`
+    public nonisolated(unsafe) static var maxMaterializedBody: Int = {
+        if let raw = ProcessInfo.processInfo.environment["ARO_MAX_BODY"],
+           let n = ByteSize.parse(raw), n > 0 { return n }
+        return 1_000_000
+    }()
+
+    /// Chunk size for streamed request bodies and streamed file writes.
+    /// Matches `AROFileSystemService.readChunks`, so a body streamed from a
+    /// socket to a file moves in one buffer size end to end.
+    public nonisolated(unsafe) static var bodyChunkSize: Int = {
+        if let raw = ProcessInfo.processInfo.environment["ARO_BODY_CHUNK_SIZE"],
+           let n = ByteSize.parse(raw), n > 0 { return n }
+        return 65_536
     }()
 }

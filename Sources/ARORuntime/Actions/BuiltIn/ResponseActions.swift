@@ -67,6 +67,16 @@ public struct ReturnAction: SynchronousAction {
                     // Plain string value
                     data["value"] = AnySendable(str)
                 }
+            } else if let body = expr as? RequestBodyValue {  // live body: streams back out
+                // Returning an unread request body writes it straight back to
+                // the client, chunk by chunk (GitLab #477). Carried through the
+                // response as itself; `Application.convertToHTTPResponse` turns
+                // it into a chunked body without ever holding the whole.
+                data["value"] = AnySendable(body)
+            } else if let anchored = expr as? AnchoredBody {
+                // Same for a body that has been anchored: the response is
+                // written from the file rather than from memory.
+                data["value"] = AnySendable(anchored)
             } else if let int = expr as? Int {
                 data["value"] = AnySendable(int)
             } else if let double = expr as? Double {
@@ -441,6 +451,9 @@ public struct LogAction: ActionImplementation {
             // Apply specifiers (qualifiers) to the value
             // e.g., Log <numbers: reverse> applies the "reverse" qualifier
             for specifier in result.specifiers {
+                // `raw` is an escaping directive for template output (#476), not a
+                // value transform — applying it would warn about an unknown qualifier.
+                if TemplateEscaping.isRawQualifier(specifier) { continue }
                 // Apply qualifier; skip on failure (qualifier may not apply to this type)
                 do {
                     value = try context.container.qualifierRegistry.resolve(specifier, value: value)
@@ -464,9 +477,22 @@ public struct LogAction: ActionImplementation {
         // ARO-0050: Check for template target
         // Syntax: <Print> "message" to the <template>.
         if target.lowercased() == "template" {
+            // GitLab #476: escape by default for the template's format, so the safe
+            // path is the short path. `<value: raw>` opts a single value out for
+            // deliberate markup injection.
+            // The opt-out is a qualifier on the *target*, not the value:
+            // `Print <trusted> to the <template: raw>.` A qualifier on the value
+            // (`<trusted: raw>`) cannot work — the expression evaluator resolves
+            // result specifiers as qualifiers or property access, so `raw` would
+            // fail as an undefined member before Log ever sees it. Target
+            // qualifiers are also the established pattern here, matching
+            // `<console: error>` for stream selection.
+            let isRaw = object.specifiers.contains(where: { TemplateEscaping.isRawQualifier($0) })
+            let escaped = isRaw ? message : context.templateEscaping.apply(to: message)
+
             // Append to template buffer instead of stdout/stderr
-            context.appendToTemplateBuffer(message)
-            return LogResult(message: message, target: target)
+            context.appendToTemplateBuffer(escaped)
+            return LogResult(message: escaped, target: target)
         }
 
         // Extract output stream qualifier (for console: stdout vs stderr)
@@ -553,7 +579,12 @@ public struct LogAction: ActionImplementation {
 public struct StoreAction: ActionImplementation {
     public static let role: ActionRole = .response
     public static let verbs: Set<String> = ["store", "save", "persist"]
-    public static let validPrepositions: Set<Preposition> = [.into, .to, .in]
+    // `.in` used to be listed here too, which is why ARO-0004 documented Store as
+    // accepting `in`. It is an alias for `.into` (ServerActions.swift), not a case,
+    // and the lexer has no `in` token — so `Store the <x> in the <repo>.` never
+    // parsed. Dropping it is a no-op for the set and stops the declaration from
+    // implying otherwise (GitLab #480).
+    public static let validPrepositions: Set<Preposition> = [.into, .to]
 
     public init() {}
 
@@ -736,7 +767,7 @@ public struct WriteAction: ActionImplementation {
         try validatePreposition(object.preposition)
 
         // Handle <url: ...> pattern for HTTP POST (ARO-0052)
-        if object.base == "url", let specifier = object.specifiers.first {
+        if object.base == "url", let specifier = object.pathSpecifier {
             let urlString: String
             if let resolvedURL: String = context.resolve(specifier) {
                 urlString = resolvedURL
@@ -748,7 +779,7 @@ public struct WriteAction: ActionImplementation {
 
         // Get file path - handle <file: path-variable> pattern
         let path: String
-        if object.base == "file", let specifier = object.specifiers.first {
+        if object.base == "file", let specifier = object.pathSpecifier {
             // Pattern: <file: path-variable> - resolve the specifier as the path
             if let resolvedPath: String = context.resolve(specifier) {
                 path = resolvedPath
@@ -762,6 +793,21 @@ public struct WriteAction: ActionImplementation {
         } else {
             // Use object base as literal path
             path = object.base
+        }
+
+        // An unread request body goes to the file chunk by chunk (GitLab #477):
+        // the size of the upload never becomes the size of a buffer, and the
+        // destination appears only once the last chunk has landed.
+        if let body = context.resolveAny(result.base) as? any UnreadBody {
+            let statement = "Write the <\(result.base)> to the <\(object.fullName)>"
+            let chunks = try body.chunkStream(consumer: statement)
+            let written = try await StreamingFileWriter.write(chunks, to: path)
+            MetricsCollector.shared.recordBodyStreamed(bytes: written)
+            return [
+                "path": path,
+                "bytes": written,
+                "streamed": true,
+            ] as [String: any Sendable]
         }
 
         // Resolve format: explicit qualifier wins over extension detection,
@@ -1253,17 +1299,21 @@ public struct EmitAction: ActionImplementation {
             payloadKey = "data" // Default fallback
         }
 
-        // Issue #55, "Resolved Emit semantics": store payload values **without
-        // forcing AROFutures**, so the value is materialized at first handler
-        // read (memoized via AROFuture's ResultStorage) instead of eagerly at
-        // emit time. resolveAnyRaw returns the future itself; resolveAny would
-        // auto-force it.
+        // Payload values are forced here, at emit (ARO-0088 §3: an effect forces
+        // its inputs at its own statement).
         //
-        // Literals don't go through resolveAny so they're never AROFutures,
-        // but we still keep the same source of truth for consistency.
+        // The original design deferred this to "first handler read" so the
+        // emitter wouldn't block. That only worked while nothing was ever
+        // genuinely pending: once actions really defer, an unforced handle in
+        // the payload escapes into the event, and every one of the ten places
+        // that binds `event` into a handler context would have to know how to
+        // unwrap it — including the ones that serialise the payload to JSON or
+        // ship it over a socket. Forcing at the emitting statement keeps the
+        // handle inside the runtime that created it. Emit is force-at-site
+        // anyway, so its statement was never going to be deferred.
         if let literalValue = context.resolveAny("_literal_") {
             payload[payloadKey] = literalValue
-        } else if object.base == "_expression_", let exprValue = context.resolveAnyRaw("_expression_") {
+        } else if object.base == "_expression_", let exprValue = context.resolveAny("_expression_") {
             let exprName: String = context.resolve("_expression_name_") ?? ""
             if exprName.isEmpty, let dictValue = exprValue as? [String: any Sendable] {
                 // Object literal expression `with { key: val, ... }` — spread dict directly as payload
@@ -1273,10 +1323,21 @@ public struct EmitAction: ActionImplementation {
                 // Variable reference expression — wrap with the variable name as key
                 payload[exprName.isEmpty ? "data" : exprName] = exprValue
             }
-        } else if let payloadValue = context.resolveAnyRaw(object.base) {
+        } else if let payloadValue = context.resolveAny(object.base) {
             // Named variable payload - wrap with the payload key
             // This allows handlers to extract with: <Extract> the <user> from the <event: user>
             payload[payloadKey] = payloadValue
+        }
+
+        // A body handed to an event outlives the request it arrived on, so it
+        // is anchored first (GitLab #477): drained to a file one chunk at a
+        // time and passed on as a value any number of handlers can read. The
+        // alternative is a stream tied to a connection that will be closed
+        // before the handlers run, which is not a value at all.
+        for (key, value) in payload {
+            guard let body = value as? RequestBodyValue else { continue }
+            let statement = "Emit a <\(eventType): event> with <\(key)>"
+            payload[key] = try await AnchoredBody.anchor(body, statement: statement)
         }
 
         // Create and emit the domain event.
