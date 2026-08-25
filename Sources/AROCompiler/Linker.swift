@@ -732,13 +732,21 @@ public final class CCompiler {
             args.append("-L\(umPath)")
         }
 
-        // Link against Windows CRT libraries to resolve __imp_strdup, __imp__wassert etc.
-        // Use DLL versions (no 'lib' prefix) to match what Swift uses
-        args.append("-lucrt")               // Universal CRT (basic C runtime)
-        args.append("-lvcruntime")          // VC runtime (exceptions, etc.)
-        args.append("-lmsvcrt")             // MS VC runtime (strdup, etc.)
-        args.append("-llegacy_stdio_definitions")  // Legacy stdio (additional POSIX functions)
-        args.append("-loldnames")           // POSIX name mappings (strdup -> _strdup)
+        // The C runtime. GitLab #461 asks for the static CRT (`/MT`)
+        // so the .exe does not need the VC redistributable installed.
+        //
+        // That is only half the promise, and the smaller half. The
+        // Swift runtime on Windows ships as DLLs — the toolchain has no
+        // `swift_static` equivalent — so the .exe still needs
+        // swiftCore.dll and friends on PATH regardless of the CRT
+        // choice. Linking the static CRT is worth doing anyway: it
+        // removes one class of "works on my machine" for a flag we
+        // already accept, and it is the piece that will still be
+        // correct when the runtime side becomes possible.
+        //
+        // Fully-static Windows is therefore *not* claimed. See
+        // ARO-0089 for what `--static` does and does not mean here.
+        args.append(contentsOf: WindowsCRT.libraries(linkMode: options.linkMode))
         args.append("-lkernel32")           // Windows kernel functions
         args.append("-luser32")             // Windows user functions
         args.append("-lws2_32")             // Windows sockets (networking)

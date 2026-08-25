@@ -55,9 +55,29 @@ which permits `/usr/lib` and `/System/Library` and fails on
 anything else — including `@rpath` entries, since a relative
 dependency is a file the user has to receive alongside the binary.
 
-### Windows — *fully static* (planned, #461)
+### Windows — *static CRT, dynamic Swift runtime*
 
-Static CRT plus static Swift runtime. Not yet implemented.
+`aro build --static` links the **static C runtime** (`/MT`:
+`libucrt`, `libvcruntime`, `libcmt`), so the `.exe` does not need
+the Visual C++ redistributable installed on the target. `--dynamic`
+links the DLL CRT. The two forms are alternatives and never mixed —
+combining them is the classic MSVC failure, duplicate symbols if
+you are lucky and a heap allocated by one runtime and freed by the
+other if you are not.
+
+**This is not a fully static binary, and #461 is not closed by
+it.** The Swift toolchain on Windows distributes its runtime as
+DLLs, with no `swift_static` equivalent to link against, so the
+`.exe` still requires `swiftCore.dll` and its siblings on `PATH`
+whichever CRT is chosen. That half is a toolchain limitation rather
+than a flag we have failed to pass, and pretending otherwise would
+make `--static` mean something different on Windows than it does
+everywhere else in this document.
+
+What the CRT half buys is real: one class of "works on my machine"
+removed, for a flag that was already being accepted and quietly
+ignored. `WindowsCRT.requiresSwiftRuntimeDLLs` states the remaining
+gap in code so this claim and the linker cannot drift apart.
 
 ## What "no unexpected dependencies" is worth
 
@@ -182,4 +202,8 @@ the bar that is reachable today — nothing the target does not
 already have — and blocks, and `static:musl` attempts the real
 thing.
 
-**Windows** (#461) has no static build yet.
+**Windows fully-static** (#461) is blocked on the Swift toolchain,
+not on ARO. The static CRT half is done; the runtime half needs
+static Swift archives for Windows, which the toolchain does not
+ship. `WindowsCRT.requiresSwiftRuntimeDLLs` is the one place to
+change when it does.
