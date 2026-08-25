@@ -257,10 +257,19 @@ build:linux:
 # every produced binary depend on a system library it never called — nothing
 # noticed, because nothing was looking. This looks.
 #
-# allow_failure while libgit2 still links dynamically (#455). The check is
-# real and its one known failure is recorded rather than hidden; it flips to
-# blocking the moment #455 lands. A gate that is switched off is worth
-# nothing — a gate whose expected failure is written down is worth having.
+# Two gates, because there are two different promises.
+#
+# `static:deps` holds the toolchain binary to the *fully static* bar —
+# `ldd` must say "not a dynamic executable". That is unreachable until the
+# musl SDK lands (#454): full Foundation on Linux is dynamic-only. It stays
+# allow_failure until then, with the reason written down, because a gate
+# whose expected failure is recorded is worth having and a gate that is
+# switched off is not.
+#
+# `static:deps:app` holds an actual `aro build` output — the thing the epic
+# is about — to the bar that *is* reachable today: nothing the target does
+# not already have. libgit2 was the last third-party dependency and #455
+# made it static, so this one blocks.
 static:deps:
   stage: build
   image: swift:6.3-jammy
@@ -275,6 +284,31 @@ static:deps:
   script:
     - chmod +x Scripts/check-dynamic-deps.sh
     - ./Scripts/check-dynamic-deps.sh aro-dist/aro --platform linux --profile static
+
+static:deps:app:
+  stage: build
+  image: swift:6.3-jammy
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: build:linux
+      artifacts: true
+  before_script:
+    # A vendored static libgit2 is what keeps the produced binary free
+    # of a libgit2 .so (#455). Building it here is the point: if the
+    # script breaks, this job fails rather than silently falling back
+    # to the shared library and passing for the wrong reason.
+    - apt-get update -qq && apt-get install -y -qq cmake libssl-dev >/dev/null
+    - chmod +x Scripts/build-static-libgit2.sh Scripts/check-dynamic-deps.sh
+    - ./Scripts/build-static-libgit2.sh
+  script:
+    - ./aro-dist/aro build Examples/HelloWorld --static
+    - ./Scripts/check-dynamic-deps.sh Examples/HelloWorld/HelloWorld --platform linux --profile standalone
+    # The binary has to run, not merely link. A dependency-free binary
+    # that segfaults on startup passes every dependency check there is.
+    - ./Examples/HelloWorld/HelloWorld
 
 # SOLARO Linux job was removed (ADR-001 follow-up 2026-06): SOLARO is
 # now a native SwiftUI/AppKit macOS app — see .github/workflows/build.yml

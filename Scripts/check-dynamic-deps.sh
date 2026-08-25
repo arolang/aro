@@ -18,6 +18,13 @@
 #               third-party dylib is a failure. macOS cannot link
 #               libSystem statically, so this is the honest
 #               contract there (#460).
+#               On Linux the same profile permits the C runtime and
+#               what ships with it (libc, libm, libstdc++, libz, …)
+#               and fails on anything the target would have to
+#               install by hand — libgit2, libcurl, libxml2, libssl.
+#               That is the honest bar until the musl SDK lands
+#               (#454); it does not claim to be fully static.
+#
 #   static      (Linux) — nothing at all may be dynamic. `ldd` must
 #               report "not a dynamic executable" (the vDSO and the
 #               loader itself excepted).
@@ -106,7 +113,31 @@ case "$PLATFORM" in
           if [ "$PROFILE" = "static" ]; then
             echo "  ✗ dynamic dependency in a static build: $SONAME" >&2
             FAILURES=$((FAILURES + 1))
+            continue
           fi
+          # standalone (Linux): the C runtime and the libraries that
+          # ship with it are part of any distro that can run a binary
+          # at all. Everything else has to be installed by hand on the
+          # target, which is precisely what #450 is removing — libgit2
+          # was the last one (#455).
+          #
+          # This profile is the honest bar until the musl SDK lands
+          # (#454). It is not "fully static", and it does not pretend
+          # to be; it is "nothing the target does not already have".
+          case "$SONAME" in
+            libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|libutil.so*)
+              ;;
+            libstdc++.so*|libgcc_s.so*)
+              # Pulled in by BoringSSL via NIOSSL. Present wherever a
+              # C++ toolchain runtime is, which is every glibc distro.
+              ;;
+            libz.so*)
+              ;;
+            *)
+              echo "  ✗ third-party dynamic dependency: $SONAME" >&2
+              FAILURES=$((FAILURES + 1))
+              ;;
+          esac
         done <<< "$OUT"
       fi
     else

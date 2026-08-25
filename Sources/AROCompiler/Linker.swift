@@ -486,12 +486,15 @@ public final class CCompiler {
         }
         args.append("-lSystem")
 
-        // libgit2 (Homebrew). libARORuntime.a references git_* symbols from
-        // the GitService implementation; without -lgit2 the link fails.
-        if let libgit2Dir = findLibgit2Dir() {
-            args.append("-L\(libgit2Dir)")
-            args.append("-Wl,-rpath,\(libgit2Dir)")
-        }
+        // libgit2. `libARORuntime.a` references git_* from GitService, and
+        // `Clibgit2` autolinks `-lgit2` into every object that imports it,
+        // so the dependency exists whether or not this code names it
+        // (GitLab #455). What we control is which file it resolves to: a
+        // search path holding a self-contained `libgit2.a` and no dylib
+        // makes the same directive pull the archive, which is the
+        // difference between meeting the ARO-0089 standalone contract and
+        // shipping one Homebrew path in `otool -L`.
+        args.append(contentsOf: Libgit2Locator.linkerArguments(for: resolveLibgit2()))
         args.append("-lgit2")
 
         // Dead code stripping (macOS specific)
@@ -625,6 +628,10 @@ public final class CCompiler {
         // (GitLab #456). The flag survived the migration and was
         // making every produced binary depend on a system library it
         // never called — the opposite of what --static is for.
+        // Same reasoning as the macOS branch (GitLab #455): the autolink
+        // directive names `-lgit2` regardless, so the search path decides
+        // whether it resolves to an archive or a shared object.
+        args.append(contentsOf: Libgit2Locator.linkerArguments(for: resolveLibgit2()))
         args.append("-lgit2")    // libgit2 for Git actions
 
         // Export symbols to dynamic symbol table for dlsym lookup
@@ -943,22 +950,26 @@ public final class CCompiler {
         return findSwiftLibPath()
     }
 
-    /// Locate the directory containing libgit2.dylib on macOS (Homebrew).
-    /// Returns nil if libgit2 is on the default search path or cannot be found —
-    /// callers still append `-lgit2` and let clang resolve it.
-    private func findLibgit2Dir() -> String? {
-        let candidates = [
-            "/opt/homebrew/lib",       // Apple Silicon Homebrew
-            "/usr/local/lib",          // Intel Homebrew / manual install
-            "/opt/local/lib",          // MacPorts
-        ]
-        for dir in candidates {
-            if FileManager.default.fileExists(atPath: "\(dir)/libgit2.dylib") {
-                return dir
-            }
+    /// Decide how libgit2 links, and say so when it cannot be static.
+    ///
+    /// A dynamic fallback is a real outcome, not a detail: the binary
+    /// will carry a third-party dependency and fail the ARO-0089 check.
+    /// Naming the fix at build time beats letting the gate report it
+    /// later with no context (GitLab #455).
+    private func resolveLibgit2() -> Libgit2Linkage {
+        let linkage = Libgit2Locator.resolve(
+            searchRoots: Libgit2Locator.toolchainRoots(runtimeLibraryPath: runtimeLibraryPath))
+        if case .dynamicLibrary = linkage {
+            debugLog("[LINKER] libgit2: no static archive found; linking the shared library. "
+                   + "The binary will carry a libgit2 dynamic dependency. "
+                   + "Run Scripts/build-static-libgit2.sh, or set "
+                   + "\(Libgit2Locator.overrideEnvVar)=/path/to/libgit2.a")
+        } else {
+            debugLog("[LINKER] libgit2: linking the static archive")
         }
-        return nil
+        return linkage
     }
+
 
     private func findSwiftLibPath() -> String? {
         // Check environment variable first (allows CI/CD to override)
