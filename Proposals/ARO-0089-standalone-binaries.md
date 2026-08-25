@@ -142,6 +142,35 @@ removal beneath them lands (#452, #453): the SDK ships
 `FoundationEssentials` archives, and the runtime still reaches for
 parts of full Foundation that are not in them.
 
+## Plugins
+
+A self-contained binary cannot load a shared object, so the plugin
+contract has two halves (#459):
+
+- **Plugins present when `aro build` runs are baked in.** Native
+  Swift, Rust and C plugins are compiled to object files, their ABI
+  symbols renamed to avoid collisions, and linked into the
+  executable. This is not conditional on `--static`; it is what
+  `aro build` has always done, and it is what makes plugins work in
+  a fully static binary at all.
+- **Plugins installed after the build need a build that can
+  `dlopen`.** Under musl there is no libdl to link and no dynamic
+  linker in the process, so `dlopen` returns NULL for every path it
+  is handed.
+
+The second half is a real limitation of a single-file binary, not
+an oversight, and the only honest thing to do with it is say so at
+the moment it bites. The loader's own message does not: it reads
+like a broken plugin, when the plugin is fine and the binary simply
+has no loader in it. `DynamicLoading.isAvailable` asks first, and
+the error names the build mode — which is the actual cause, and the
+only thing the user can change.
+
+`-rdynamic` is dropped under musl for the same underlying reason
+(#454): there is no dynamic symbol table to export into. The HTTP
+path's feature-set lookup, which used `dlsym` to find `aro_fs_*`,
+uses the static registry instead.
+
 ## Open items
 
 **Foundation removal** (#452 networking, #453 subprocess and file

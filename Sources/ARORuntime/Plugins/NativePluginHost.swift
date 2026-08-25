@@ -395,6 +395,15 @@ public final class NativePluginHost: @unchecked Sendable, PluginHostProtocol {
 
         guard let handle = dlopen(libraryPath.path, Int32(dlopenFlags)) else {
             let error = String(cString: dlerror())
+            // GitLab #459: in a fully static binary every dlopen fails,
+            // whatever it is handed, and the loader's message reads
+            // like a broken plugin. The cause is a build-mode decision
+            // made several commands earlier; say that instead.
+            if !DynamicLoading.isAvailable {
+                throw NativePluginError.loadFailed(
+                    pluginName,
+                    message: DynamicLoading.unavailableExplanation(pluginName: pluginName))
+            }
             throw NativePluginError.loadFailed(pluginName, message: error)
         }
         libraryHandle = handle
