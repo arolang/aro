@@ -46,12 +46,56 @@ struct Libgit2LocatorTests {
             searchRoots: ["/repo"],
             environment: [Libgit2Locator.overrideEnvVar: "/custom/libgit2.a"],
             fileExists: exists("/custom/libgit2.a", "/repo/Vendor/libgit2/lib/libgit2.a"))
-        #expect(linkage == .staticArchive(
-            searchPath: "/custom",
-            archive: "/custom/libgit2.a",
-            systemFrameworks: Libgit2Locator.macOSFrameworks,
-            systemLibraries: Libgit2Locator.macOSSystemLibraries))
+        // Asserted by part, not by whole equality: what the archive drags
+        // in with it is platform-specific (frameworks on Darwin, OpenSSL
+        // archives elsewhere), and pinning the macOS shape here failed the
+        // Linux runner for a reason that had nothing to do with search
+        // order — which is all this test is about.
+        guard case let .staticArchive(searchPath, archive, _, _) = linkage else {
+            Issue.record("expected a static archive, got \(linkage)")
+            return
+        }
+        #expect(searchPath == "/custom")
+        #expect(archive == "/custom/libgit2.a")
     }
+
+    #if os(macOS)
+    @Test("On macOS the archive brings the system frameworks it needs")
+    func macOSStaticLinkageCarriesFrameworks() {
+        // A SecureTransport-backed libgit2.a needs CoreFoundation and
+        // Security, and libiconv for HFS+ path decomposition. All three
+        // are system, so they cost the ARO-0089 contract nothing — but a
+        // static archive brings no dependencies of its own, so they have
+        // to be named or the link fails on `_iconv`.
+        let linkage = Libgit2Locator.resolve(
+            searchRoots: [],
+            environment: [Libgit2Locator.overrideEnvVar: "/custom/libgit2.a"],
+            fileExists: exists("/custom/libgit2.a"))
+        guard case let .staticArchive(_, _, frameworks, systemLibraries) = linkage else {
+            Issue.record("expected a static archive, got \(linkage)")
+            return
+        }
+        #expect(frameworks == Libgit2Locator.macOSFrameworks)
+        #expect(systemLibraries == Libgit2Locator.macOSSystemLibraries)
+    }
+    #else
+    @Test("Off Darwin the archive brings the TLS archives instead")
+    func nonDarwinStaticLinkageCarriesTLS() {
+        // No framework concept; glibc supplies iconv. Under musl the
+        // OpenSSL archives come from the SDK (GitLab #457).
+        let linkage = Libgit2Locator.resolve(
+            searchRoots: [],
+            environment: [Libgit2Locator.overrideEnvVar: "/custom/libgit2.a"],
+            fileExists: exists("/custom/libgit2.a"))
+        guard case let .staticArchive(_, _, frameworks, systemLibraries) = linkage else {
+            Issue.record("expected a static archive, got \(linkage)")
+            return
+        }
+        #expect(frameworks.isEmpty)
+        #expect(systemLibraries.contains("-lssl"))
+        #expect(systemLibraries.contains("-lcrypto"))
+    }
+    #endif
 
     @Test("An override pointing at a missing file falls through")
     func missingOverrideFallsThrough() {

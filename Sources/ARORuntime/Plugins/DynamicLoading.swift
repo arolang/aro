@@ -41,7 +41,7 @@ public enum DynamicLoading {
         // that means "is there a dynamic linker here". In a fully
         // static binary it fails like everything else; anywhere else
         // it succeeds without loading anything new.
-        guard let handle = dlopen(nil, RTLD_LAZY) else {
+        guard let handle = dlopen(nil, Int32(RTLD_LAZY)) else {
             return false
         }
         dlclose(handle)
