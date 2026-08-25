@@ -319,18 +319,25 @@ public final class CCompiler {
         public var deadStrip: Bool = false
         public var linkMode: LinkMode = .staticLink
 
+        /// Which platform the output runs on (GitLab #454). `.linuxMusl`
+        /// links against the Swift Static Linux SDK, which is the only
+        /// configuration that yields "not a dynamic executable".
+        public var buildTarget: BuildTarget = .native
+
         public init(
             optimize: Bool = false,
             optimizeForSize: Bool = false,
             strip: Bool = false,
             deadStrip: Bool = false,
-            linkMode: LinkMode = .staticLink
+            linkMode: LinkMode = .staticLink,
+            buildTarget: BuildTarget = .native
         ) {
             self.optimize = optimize
             self.optimizeForSize = optimizeForSize
             self.strip = strip
             self.deadStrip = deadStrip
             self.linkMode = linkMode
+            self.buildTarget = buildTarget
         }
     }
 
@@ -405,8 +412,9 @@ public final class CCompiler {
 
         // On Linux, export all symbols to the dynamic symbol table
         // This is required for dlsym() to find feature set functions (aro_fs_*)
-        // when handling HTTP requests in compiled binaries
-        if outputType == .executable {
+        // when handling HTTP requests in compiled binaries.
+        // A musl static build has no dynamic symbol table (GitLab #454/#459).
+        if outputType == .executable && !options.buildTarget.isMusl {
             args.append("-rdynamic")
         }
         #endif
@@ -502,8 +510,13 @@ public final class CCompiler {
             args.append("-Wl,-dead_strip")
         }
         #elseif os(Linux)
-        // Add Swift library path for runtime libraries
-        if let swiftLibPath = findSwiftLibPath() {
+        // GitLab #454: the musl target is a different link entirely —
+        // its own sysroot, its own archives, and `-static`. Handling it
+        // by patching the glibc path below would mean every flag there
+        // needing a musl caveat; it gets its own branch instead.
+        if options.buildTarget.isMusl {
+            try appendMuslArguments(&args, options: options)
+        } else if let swiftLibPath = findSwiftLibPath() {
             // Check which compiler we're using
             let compiler = args[0]
             let usingSwiftc = compiler.contains("swiftc")
@@ -618,11 +631,17 @@ public final class CCompiler {
             FileHandle.standardError.write(Data("[LINKER] WARNING: Swift library path not found\n".utf8))
         }
 
-        args.append("-lpthread")
-        args.append("-ldl")
-        args.append("-lm")
-        args.append("-lstdc++")  // C++ standard library for BoringSSL
-        args.append("-lz")       // zlib for compression
+        if options.buildTarget.isMusl {
+            // musl resolves everything from the SDK's archives, and has
+            // no separate libdl to name (GitLab #457).
+            args.append(contentsOf: StaticLinuxSDK.systemLibraries)
+        } else {
+            args.append("-lpthread")
+            args.append("-ldl")
+            args.append("-lm")
+            args.append("-lstdc++")  // C++ standard library for BoringSSL
+            args.append("-lz")       // zlib for compression
+        }
         // No -lxml2: the Parse action moved from Kanna to pure-Swift
         // SwiftSoup, so nothing in the runtime links libxml2 any more
         // (GitLab #456). The flag survived the migration and was
@@ -634,9 +653,17 @@ public final class CCompiler {
         args.append(contentsOf: Libgit2Locator.linkerArguments(for: resolveLibgit2()))
         args.append("-lgit2")    // libgit2 for Git actions
 
-        // Export symbols to dynamic symbol table for dlsym lookup
-        // Required for HTTP binaries to find compiled feature set functions at runtime
-        args.append("-rdynamic")
+        // Export symbols to dynamic symbol table for dlsym lookup.
+        // Required for HTTP binaries to find compiled feature set
+        // functions at runtime.
+        //
+        // Not under musl: a fully static binary has no dynamic symbol
+        // table to export into, and `-rdynamic` there is at best inert.
+        // The feature-set lookup uses the static registry instead —
+        // that is the same trade GitLab #459 describes for plugins.
+        if !options.buildTarget.isMusl {
+            args.append("-rdynamic")
+        }
 
         // Dead code stripping on Linux
         if options.deadStrip {
@@ -956,6 +983,45 @@ public final class CCompiler {
     /// will carry a third-party dependency and fail the ARO-0089 check.
     /// Naming the fix at build time beats letting the gate report it
     /// later with no context (GitLab #455).
+    /// Append the Swift Static Linux SDK's flags for a musl build.
+    ///
+    /// Fails rather than falling back (GitLab #454). `--target
+    /// linux-musl` is a request for a binary with no dynamic
+    /// dependencies; quietly producing a glibc-linked one instead
+    /// would hand back something that passes every local check and
+    /// fails on the `alpine` container it was built for. The error
+    /// carries the install command verbatim.
+    private func appendMuslArguments(_ args: inout [String], options: LinkOptions) throws {
+        guard let triple = options.buildTarget.triple else {
+            throw LinkerError.linkFailed("--target linux-musl has no triple for this architecture")
+        }
+        guard let sdk = StaticLinuxSDK.locate(triple: triple) else {
+            throw LinkerError.linkFailed("""
+                --target linux-musl needs the Swift Static Linux SDK, and no \
+                SDK for \(triple) was found.
+
+                Install it:
+                  \(StaticLinuxSDK.installCommand(swiftVersion: "6.3.2"))
+
+                Or point at an existing one:
+                  export \(StaticLinuxSDK.overrideEnvVar)=/path/to/sdk
+                """)
+        }
+        debugLog("[LINKER] musl SDK: \(sdk.sysroot)")
+        args.append(contentsOf: StaticLinuxSDK.linkerArguments(for: sdk))
+
+        // The Swift archives, static every one. Foundation is included
+        // here where it could not be in the glibc path: the SDK ships
+        // `libFoundationEssentials.a`, which is the whole reason the
+        // Foundation removal (#451–#453) had to come first.
+        args.append("-lswiftCore")
+        args.append("-lswift_Concurrency")
+        args.append("-lswiftSynchronization")
+        args.append("-lswift_StringProcessing")
+        args.append("-lswift_RegexParser")
+        args.append("-lFoundationEssentials")
+    }
+
     private func resolveLibgit2() -> Libgit2Linkage {
         let linkage = Libgit2Locator.resolve(
             searchRoots: Libgit2Locator.toolchainRoots(runtimeLibraryPath: runtimeLibraryPath))

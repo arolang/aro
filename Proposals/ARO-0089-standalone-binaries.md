@@ -103,16 +103,54 @@ no relationship to where ARO was installed. `ARO_LIBGIT2_STATIC`
 overrides the search. With no archive anywhere, the build falls
 back to the shared library and says so.
 
+## The musl target
+
+`aro build --target linux-musl` links against the Swift Static
+Linux SDK: a musl sysroot and static Swift archives, so libc itself
+ends up inside the binary (#454). It is the only configuration in
+which "static" means what the word says.
+
+It refuses rather than falls back. `--target linux-musl` is a
+request for a binary with no dynamic dependencies, so a missing SDK
+is an error carrying the `swift sdk install` command verbatim —
+quietly producing a glibc-linked binary instead would hand back
+something that passes every check the developer runs and fails on
+the container it was built for. A misspelled target is an error for
+the same reason; `--target linux_musl` must not mean "native".
+
+Two flags disappear under musl (#457):
+
+- **`-ldl`.** musl has no separate libdl and naming it fails the
+  link. That absence is also why a fully-static binary cannot
+  `dlopen` a plugin — see #459.
+- **`-rdynamic`.** There is no dynamic symbol table to export into.
+  The HTTP path's feature-set lookup uses the static registry.
+
+`ARO_SWIFT_SDK` points at a bundled SDK, so an application CI box
+needs no Swift toolchain (#458).
+
+Cross-compiling from macOS is not supported: the object files come
+out of LLVM configured for the host, and feeding Mach-O objects to
+an ELF link fails somewhere unhelpful. The build says so directly.
+
+Verification is CI's, because it cannot be anywhere else — the path
+needs a Linux host and a 2 GB SDK. `static:musl` builds and checks;
+`static:musl:alpine` runs the result in a container with no Swift,
+no glibc and nothing installed, which is #450's acceptance criterion
+stated exactly. Both run `allow_failure` until the Foundation
+removal beneath them lands (#452, #453): the SDK ships
+`FoundationEssentials` archives, and the runtime still reaches for
+parts of full Foundation that are not in them.
+
 ## Open items
 
-**Linux fully-static** (#454) is the remaining gap. Full Foundation
-on Linux is dynamic-only, so `ldd` cannot yet print "not a dynamic
-executable"; that needs the Swift Static Linux SDK and the
-Foundation removal it depends on. Until then Linux has two gates:
-`static:deps` holds the toolchain to the fully-static bar and runs
-`allow_failure`, with the reason recorded rather than the check
-switched off; `static:deps:app` holds an actual `aro build` output
-to the bar that is reachable today — nothing the target does not
-already have — and blocks.
+**Foundation removal** (#452 networking, #453 subprocess and file
+handles) is what stands between the musl target working and the
+musl target passing. Until then Linux has three gates:
+`static:deps` holds the toolchain to the fully-static bar
+(`allow_failure`), `static:deps:app` holds an `aro build` output to
+the bar that is reachable today — nothing the target does not
+already have — and blocks, and `static:musl` attempts the real
+thing.
 
 **Windows** (#461) has no static build yet.

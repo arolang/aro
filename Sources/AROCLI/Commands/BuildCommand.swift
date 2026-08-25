@@ -42,6 +42,20 @@ struct BuildCommand: AsyncParsableCommand {
     @Flag(name: .customLong("dynamic"), help: "Dynamically link the Swift runtime and copy required .so files next to the binary (rpath=$ORIGIN)")
     var dynamicLink: Bool = false
 
+    @Option(
+        name: .long,
+        help: """
+            Link target: 'native' (default) or 'linux-musl' for a fully static \
+            Linux binary via the Swift Static Linux SDK. --target linux-musl \
+            requires the SDK; the build fails with the install command rather \
+            than quietly producing a glibc-linked binary (GitLab #454).
+            """
+    )
+    // Spelled as a literal, not `BuildTarget.native.rawValue`: AROCompiler
+    // is not imported on Windows, and an argument declaration cannot be
+    // conditionally compiled without also splitting the command.
+    var target: String = "native"
+
     @Flag(name: .shortAndLong, help: "Enable verbose logging")
     var verbose: Bool = false
 
@@ -60,9 +74,34 @@ struct BuildCommand: AsyncParsableCommand {
     #endif
 
 
+    #if !os(Windows)
+    /// `--target` parsed, with a typo reported rather than silently
+    /// treated as native — `--target linux_musl` producing a glibc
+    /// binary is the failure mode #454 exists to close.
+    private func resolveTarget() throws -> BuildTarget {
+        guard let resolved = BuildTarget(rawValue: target) else {
+            let known = BuildTarget.allCases.map(\.rawValue).joined(separator: ", ")
+            throw ValidationError("Unknown --target '\(target)'. Known targets: \(known)")
+        }
+        return resolved
+    }
+    #endif
+
     func run() async throws {
         let resolvedPath = URL(fileURLWithPath: path)
         let startTime = Date()
+
+        // Object files come out of LLVM configured for the host, so a
+        // musl link from macOS would emit Mach-O objects into an ELF
+        // link and fail somewhere unhelpful. Say the real thing here.
+        #if os(macOS)
+        if try resolveTarget().isMusl {
+            print("Error: --target linux-musl must be built on Linux.")
+            print("       The object files are produced for the host architecture and format;")
+            print("       cross-compiling them from macOS is not supported (GitLab #454).")
+            throw ExitCode.failure
+        }
+        #endif
 
         if verbose {
             AROLogger.setLevel(.debug)
@@ -293,6 +332,7 @@ struct BuildCommand: AsyncParsableCommand {
             release: release,
             staticLink: staticLink,
             dynamicLink: dynamicLink,
+            buildTarget: try resolveTarget(),
             verbose: verbose,
             keepIntermediate: keepIntermediate,
             emitLLVM: emitLLVM

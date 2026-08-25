@@ -68,6 +68,11 @@ struct CompilationStrategy: Sendable {
         var release: Bool
         var staticLink: Bool
         var dynamicLink: Bool
+        /// Link target (GitLab #454). `.linuxMusl` selects the Swift
+        /// Static Linux SDK so the output has no dynamic dependencies
+        /// at all — the one configuration where "static" means what
+        /// the word says.
+        var buildTarget: BuildTarget = .native
         var verbose: Bool
         var keepIntermediate: Bool
         var emitLLVM: Bool
@@ -210,12 +215,22 @@ struct CompilationStrategy: Sendable {
         }
         let effectiveLinkMode: CCompiler.LinkMode = request.dynamicLink ? .dynamicLink : .staticLink
 
+        // `--target linux-musl` is a fully-static build by definition;
+        // pairing it with `--dynamic` asks for two contradictory things
+        // and the SDK would silently win. Say so instead (GitLab #454).
+        if request.buildTarget.isMusl && request.dynamicLink {
+            print("Error: --target linux-musl produces a fully static binary; "
+                + "it cannot be combined with --dynamic.")
+            throw ExitCode.failure
+        }
+
         let linkOptions = CCompiler.LinkOptions(
             optimize: effectiveOptimize,
             optimizeForSize: effectiveSize,
             strip: effectiveStrip,
             deadStrip: effectiveStrip || effectiveSize,  // Enable dead stripping when stripping or optimizing for size
-            linkMode: effectiveLinkMode
+            linkMode: request.buildTarget.isMusl ? .staticLink : effectiveLinkMode,
+            buildTarget: request.buildTarget
         )
 
         AROLogger.debug("LinkOptions created", subsystem: "build")
