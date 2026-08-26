@@ -16,8 +16,16 @@
 #
 #   bundled zlib          no libz
 #   bundled HTTP parser   no llhttp
+#   builtin regex         no libpcre
 #   SSH off               no libssh2
 #   TLS via the platform  SecureTransport (macOS) / OpenSSL (Linux)
+#
+# The regex backend is the one that bit in CI rather than locally:
+# libgit2's cmake picks PCRE when it finds it, and the Swift image
+# has it, so the archive came out referencing pcre_compile /
+# pcre_exec / pcre_free with nothing to resolve them against. On a
+# Mac with no PCRE it had quietly chosen regcomp_l and linked fine.
+# Pinning the backend makes the archive the same everywhere.
 #
 # On macOS that leaves CoreFoundation and Security, both in
 # /System, both always present. ARO-0089 permits system frameworks
@@ -102,6 +110,7 @@ cmake -S "$SRC" -B "$SRC/build" \
   -DUSE_SHA1=CollisionDetection \
   -DUSE_HTTP_PARSER=builtin \
   -DUSE_BUNDLED_ZLIB=ON \
+  -DREGEX_BACKEND=builtin \
   >/dev/null
 
 echo "==> building with $JOBS jobs"
