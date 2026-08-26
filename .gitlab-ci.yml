@@ -313,8 +313,12 @@ static:deps:app:
     - apt-get install -y -qq cmake libssl-dev curl ca-certificates wget gnupg libgit2-dev >/dev/null
     - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
     - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
-    - apt-get update -qq && apt-get install -y -qq libllvm20 >/dev/null
+    # llvm-20 and clang-20, not just libllvm20: `aro build` shells out to
+    # `llc` and links with clang, so the shared library alone gets as far
+    # as "llc not found. Please install LLVM".
+    - apt-get update -qq && apt-get install -y -qq libllvm20 llvm-20 clang-20 >/dev/null
     - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
+    - export PATH="/usr/lib/llvm-20/bin:$PATH"
     - chmod +x Scripts/build-static-libgit2.sh Scripts/check-dynamic-deps.sh
     - ./Scripts/build-static-libgit2.sh
   script:
@@ -357,8 +361,12 @@ static:musl:
     - apt-get install -y -qq cmake libssl-dev curl ca-certificates wget gnupg libgit2-dev >/dev/null
     - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
     - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
-    - apt-get update -qq && apt-get install -y -qq libllvm20 >/dev/null
+    # llvm-20 and clang-20, not just libllvm20: `aro build` shells out to
+    # `llc` and links with clang, so the shared library alone gets as far
+    # as "llc not found. Please install LLVM".
+    - apt-get update -qq && apt-get install -y -qq libllvm20 llvm-20 clang-20 >/dev/null
     - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
+    - export PATH="/usr/lib/llvm-20/bin:$PATH"
     - chmod +x Scripts/build-static-libgit2.sh Scripts/check-dynamic-deps.sh
     - ./Scripts/build-static-libgit2.sh
     - swift sdk install
