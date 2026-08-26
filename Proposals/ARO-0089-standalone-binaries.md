@@ -195,12 +195,26 @@ uses the static registry instead.
 
 **Foundation removal** (#452 networking, #453 subprocess and file
 handles) is what stands between the musl target working and the
-musl target passing. Until then Linux has three gates:
-`static:deps` holds the toolchain to the fully-static bar
-(`allow_failure`), `static:deps:app` holds an `aro build` output to
-the bar that is reachable today — nothing the target does not
-already have — and blocks, and `static:musl` attempts the real
-thing.
+musl target passing — and it is also why the standalone bar is
+still out of reach on Linux for an ordinary `aro build`: Foundation
+is dynamic there and pulls in libcurl and ICU behind it, whatever
+the link line says.
+
+So Linux has three gates, and only the narrowest of them blocks:
+
+| Job | Bar | Blocks |
+|---|---|---|
+| `static:deps` | toolchain fully static (`ldd`: not a dynamic executable) | no — needs #454 |
+| `static:musl` | an `aro build --target linux-musl` output, fully static | no — needs #452, #453 |
+| `static:deps:app` | the dependencies this epic *removed* stay removed | **yes** |
+
+That last bar is deliberately narrow. It is not "standalone"; it is
+"libgit2 and libxml2 do not come back", checked against an actual
+`aro build` output which is then run. Both of those regressions
+happened once already and nothing noticed — `-lxml2` outlived Kanna
+by an entire migration, and libgit2 was linked into every binary
+whether or not the program used Git. A gate that blocks on a true
+claim is worth more than one that aspires and is switched off.
 
 **Windows fully-static** (#461) is blocked on the Swift toolchain,
 not on ARO. The static CRT half is done; the runtime half needs

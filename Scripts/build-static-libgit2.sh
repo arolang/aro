@@ -66,7 +66,19 @@ TARBALL="$WORK/libgit2.tar.gz"
 URL="https://github.com/libgit2/libgit2/archive/refs/tags/v${VERSION}.tar.gz"
 
 echo "==> fetching $URL"
-curl -sSLf -o "$TARBALL" "$URL"
+# curl or wget, whichever the machine has. The Swift CI images ship
+# wget and no curl, which failed this script at exit 127 with
+# "curl: command not found" — a build-tooling assumption, not a
+# missing dependency worth documenting.
+if command -v curl >/dev/null 2>&1; then
+  curl -sSLf -o "$TARBALL" "$URL"
+elif command -v wget >/dev/null 2>&1; then
+  wget -qO "$TARBALL" "$URL"
+else
+  echo "error: need curl or wget to fetch libgit2" >&2
+  exit 1
+fi
+[ -s "$TARBALL" ] || { echo "error: download produced an empty file" >&2; exit 1; }
 tar xzf "$TARBALL" -C "$WORK"
 SRC="$WORK/libgit2-${VERSION}"
 [ -d "$SRC" ] || { echo "error: unexpected archive layout" >&2; exit 1; }

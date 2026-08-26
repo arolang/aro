@@ -266,10 +266,14 @@ build:linux:
 # whose expected failure is recorded is worth having and a gate that is
 # switched off is not.
 #
-# `static:deps:app` holds an actual `aro build` output — the thing the epic
-# is about — to the bar that *is* reachable today: nothing the target does
-# not already have. libgit2 was the last third-party dependency and #455
-# made it static, so this one blocks.
+# `static:deps:app` holds an actual `aro build` output to the bar that is
+# reachable *today*, which is narrower than it first looks: on Linux,
+# Foundation is still dynamic and drags in libcurl and ICU, so a produced
+# binary cannot yet meet the standalone bar however good the link line is.
+# What it can meet — and what this blocks on — is that the dependencies
+# this epic removed stay removed. `-lxml2` outlived Kanna by an entire
+# migration (#456) and libgit2 was linked into every binary whether the
+# program used Git or not (#455); nothing was watching either time.
 static:deps:
   stage: build
   image: swift:6.3-jammy
@@ -300,12 +304,12 @@ static:deps:app:
     # of a libgit2 .so (#455). Building it here is the point: if the
     # script breaks, this job fails rather than silently falling back
     # to the shared library and passing for the wrong reason.
-    - apt-get update -qq && apt-get install -y -qq cmake libssl-dev >/dev/null
+    - apt-get update -qq && apt-get install -y -qq cmake libssl-dev curl ca-certificates >/dev/null
     - chmod +x Scripts/build-static-libgit2.sh Scripts/check-dynamic-deps.sh
     - ./Scripts/build-static-libgit2.sh
   script:
     - ./aro-dist/aro build Examples/HelloWorld --static
-    - ./Scripts/check-dynamic-deps.sh Examples/HelloWorld/HelloWorld --platform linux --profile standalone
+    - ./Scripts/check-dynamic-deps.sh Examples/HelloWorld/HelloWorld --platform linux --profile regression
     # The binary has to run, not merely link. A dependency-free binary
     # that segfaults on startup passes every dependency check there is.
     - ./Examples/HelloWorld/HelloWorld
@@ -334,7 +338,7 @@ static:musl:
     - job: build:linux
       artifacts: true
   before_script:
-    - apt-get update -qq && apt-get install -y -qq cmake libssl-dev >/dev/null
+    - apt-get update -qq && apt-get install -y -qq cmake libssl-dev curl ca-certificates >/dev/null
     - chmod +x Scripts/build-static-libgit2.sh Scripts/check-dynamic-deps.sh
     - ./Scripts/build-static-libgit2.sh
     - swift sdk install

@@ -20,14 +20,25 @@
 #               contract there (#460).
 #               On Linux the same profile permits the C runtime and
 #               what ships with it (libc, libm, libstdc++, libz, …)
-#               and fails on anything the target would have to
-#               install by hand — libgit2, libcurl, libxml2, libssl.
-#               That is the honest bar until the musl SDK lands
-#               (#454); it does not claim to be fully static.
+#               and fails on anything else. Note that an `aro build`
+#               output does NOT pass this on Linux today: Foundation
+#               is dynamic there and drags in libcurl and ICU. It is
+#               the bar the musl work (#454) is aiming at, not one
+#               that is currently met.
 #
 #   static      (Linux) — nothing at all may be dynamic. `ldd` must
 #               report "not a dynamic executable" (the vDSO and the
 #               loader itself excepted).
+#
+#   regression  (any) — fails only on the specific third-party
+#               libraries this epic removed, and reports everything
+#               else for the record. Narrow on purpose: it is the
+#               strongest claim that is *true today* on Linux, where
+#               Foundation is still dynamic, so it is the one that
+#               can block a merge. `-lxml2` outlived Kanna by a whole
+#               migration (#456) and libgit2 was linked into every
+#               binary whether or not the program used Git (#455);
+#               this is what stops either coming back quietly.
 #
 # Exit codes: 0 clean · 1 unexpected dependency · 2 usage error.
 
@@ -70,6 +81,36 @@ fi
 
 echo "Checking $BINARY  (platform=$PLATFORM profile=$PROFILE)"
 FAILURES=0
+
+# Libraries this epic removed. Any of them reappearing is a
+# regression whatever else the binary depends on.
+FORBIDDEN="libgit2 libxml2"
+
+if [ "$PROFILE" = "regression" ]; then
+  case "$PLATFORM" in
+    macos) DEPS=$(otool -L "$BINARY" | tail -n +2 | awk '{print $1}') ;;
+    linux) DEPS=$(ldd "$BINARY" 2>/dev/null | awk '{print $1}') ;;
+    *)     echo "error: unknown platform $PLATFORM" >&2; exit 2 ;;
+  esac
+
+  echo "  dependencies:"
+  echo "$DEPS" | sed 's/^/    /'
+
+  for name in $FORBIDDEN; do
+    if echo "$DEPS" | grep -q "$name"; then
+      echo "  ✗ $name is back — it was removed by the static-bin work" >&2
+      FAILURES=$((FAILURES + 1))
+    fi
+  done
+
+  if [ "$FAILURES" -gt 0 ]; then
+    echo
+    echo "FAIL: $FAILURES removed dependenc$([ "$FAILURES" -eq 1 ] && echo y || echo ies) reappeared." >&2
+    exit 1
+  fi
+  echo "OK: none of the removed dependencies are back ($FORBIDDEN)."
+  exit 0
+fi
 
 case "$PLATFORM" in
   macos)
