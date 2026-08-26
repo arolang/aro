@@ -170,13 +170,27 @@ struct StaticLinuxSDKTests {
         #expect(StaticLinuxSDK.systemLibraries.contains(flag))
     }
 
-    @Test("The install command names a real artifact bundle")
+    @Test("The install command is one a user can actually run")
     func installCommandShape() {
-        // It is printed for the user to paste, so its shape matters
-        // more than most strings.
+        // It is printed for the user to paste, so its shape matters more
+        // than most strings — and the first version could not work.
+        // `swift sdk install` rejects a remote URL without `--checksum`,
+        // and that checksum changes every release, so the command has to
+        // download first and install from the file.
         let command = StaticLinuxSDK.installCommand(swiftVersion: "6.3.2")
-        #expect(command.hasPrefix("swift sdk install https://download.swift.org/"))
         #expect(command.contains("6.3.2"))
-        #expect(command.hasSuffix(".artifactbundle.tar.gz"))
+        #expect(command.contains(".artifactbundle.tar.gz"))
+        #expect(command.contains("swift sdk install"))
+
+        // Downloading has to come before installing, or the second line
+        // has no file to point at.
+        let download = try? #require(command.range(of: "curl -LO"))
+        let install = try? #require(command.range(of: "swift sdk install"))
+        if let download, let install {
+            #expect(download.lowerBound < install.lowerBound)
+        }
+
+        // `swift sdk install <url>` on its own is the form that fails.
+        #expect(!command.contains("swift sdk install https://"))
     }
 }

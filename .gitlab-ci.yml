@@ -369,9 +369,18 @@ static:musl:
     - export PATH="/usr/lib/llvm-20/bin:$PATH"
     - chmod +x Scripts/build-static-libgit2.sh Scripts/check-dynamic-deps.sh
     - ./Scripts/build-static-libgit2.sh
-    - swift sdk install
-        "https://download.swift.org/swift-6.3.2-release/static-sdk/swift-6.3.2-RELEASE/swift-6.3.2-RELEASE_static-linux-0.0.1.artifactbundle.tar.gz"
-        || echo "SDK install failed — the build step will report it"
+    # Download first, then install from the local file. `swift sdk install`
+    # refuses a remote URL without `--checksum`, and the checksum is
+    # per-release: hard-coding one here means this job breaks silently on
+    # the next Swift bump. A local bundle needs no checksum.
+    - |
+      SDK_URL="https://download.swift.org/swift-6.3.2-release/static-sdk/swift-6.3.2-RELEASE/swift-6.3.2-RELEASE_static-linux-0.0.1.artifactbundle.tar.gz"
+      if wget -q -O /tmp/static-sdk.tar.gz "$SDK_URL"; then
+        swift sdk install /tmp/static-sdk.tar.gz || echo "SDK install failed — the build step will report it"
+      else
+        echo "SDK download failed ($SDK_URL) — the build step will report the missing SDK"
+      fi
+      swift sdk list || true
   script:
     - ./aro-dist/aro build Examples/HelloWorld --target linux-musl
     - ./Scripts/check-dynamic-deps.sh Examples/HelloWorld/HelloWorld --platform linux --profile static

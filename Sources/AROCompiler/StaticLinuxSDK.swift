@@ -89,13 +89,28 @@ public enum StaticLinuxSDK {
     /// Where `swift sdk install` puts artifact bundles.
     public static let installedBundleRoot = "~/.swiftpm/swift-sdks"
 
-    /// The command that installs one, quoted verbatim in errors so the
+    /// The commands that install one, quoted verbatim in errors so the
     /// fix is copy-pasteable rather than described.
+    ///
+    /// Download first, install from the file. `swift sdk install` refuses
+    /// a remote URL without `--checksum`:
+    ///
+    ///     Error: Bundles installed from remote URLs require their
+    ///     checksum passed via `--checksum` option.
+    ///
+    /// and that checksum is per-release, so a single copy-pasteable line
+    /// naming a URL cannot be right for long. The first version of this
+    /// message printed exactly that line — a documented form that does
+    /// not work, which is the failure this project keeps finding in its
+    /// own docs. A local bundle needs no checksum.
     public static func installCommand(swiftVersion: String) -> String {
-        "swift sdk install "
-        + "https://download.swift.org/swift-\(swiftVersion)-release/static-sdk/"
-        + "swift-\(swiftVersion)-RELEASE/"
-        + "swift-\(swiftVersion)-RELEASE_static-linux-0.0.1.artifactbundle.tar.gz"
+        let url = "https://download.swift.org/swift-\(swiftVersion)-release/static-sdk/"
+                + "swift-\(swiftVersion)-RELEASE/"
+                + "swift-\(swiftVersion)-RELEASE_static-linux-0.0.1.artifactbundle.tar.gz"
+        return """
+        curl -LO \(url)
+          swift sdk install swift-\(swiftVersion)-RELEASE_static-linux-0.0.1.artifactbundle.tar.gz
+        """
     }
 
     /// Find an SDK for `triple`.

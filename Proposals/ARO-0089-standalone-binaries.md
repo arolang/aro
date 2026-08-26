@@ -157,10 +157,17 @@ Verification is CI's, because it cannot be anywhere else — the path
 needs a Linux host and a 2 GB SDK. `static:musl` builds and checks;
 `static:musl:alpine` runs the result in a container with no Swift,
 no glibc and nothing installed, which is #450's acceptance criterion
-stated exactly. Both run `allow_failure` until the Foundation
-removal beneath them lands (#452, #453): the SDK ships
-`FoundationEssentials` archives, and the runtime still reaches for
-parts of full Foundation that are not in them.
+stated exactly. Both run `allow_failure`.
+
+They are expected to fail on the Foundation removal (#452, #453) —
+the SDK ships `FoundationEssentials` archives and the runtime still
+reaches for parts of full Foundation that are not in them — but
+that has not been demonstrated yet, and it is worth not claiming it
+had been. The first CI run never got that far: `swift sdk install`
+rejects a remote URL without `--checksum`, so no SDK was installed
+and the build stopped at the missing-SDK error instead. The job now
+downloads the bundle and installs from the file, which needs no
+checksum and does not rot on the next Swift release.
 
 ## Plugins
 
