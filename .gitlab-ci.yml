@@ -304,7 +304,17 @@ static:deps:app:
     # of a libgit2 .so (#455). Building it here is the point: if the
     # script breaks, this job fails rather than silently falling back
     # to the shared library and passing for the wrong reason.
-    - apt-get update -qq && apt-get install -y -qq cmake libssl-dev curl ca-certificates >/dev/null
+    # libgit2 and LLVM are runtime dependencies of the `aro` binary
+    # itself, not just of what it builds. Without them the toolchain
+    # cannot start: "error while loading shared libraries:
+    # libgit2.so.1.1". `integration:linux` installs the same set for the
+    # same reason.
+    - apt-get update -qq
+    - apt-get install -y -qq cmake libssl-dev curl ca-certificates wget gnupg libgit2-dev >/dev/null
+    - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+    - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
+    - apt-get update -qq && apt-get install -y -qq libllvm20 >/dev/null
+    - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
     - chmod +x Scripts/build-static-libgit2.sh Scripts/check-dynamic-deps.sh
     - ./Scripts/build-static-libgit2.sh
   script:
@@ -338,7 +348,17 @@ static:musl:
     - job: build:linux
       artifacts: true
   before_script:
-    - apt-get update -qq && apt-get install -y -qq cmake libssl-dev curl ca-certificates >/dev/null
+    # libgit2 and LLVM are runtime dependencies of the `aro` binary
+    # itself, not just of what it builds. Without them the toolchain
+    # cannot start: "error while loading shared libraries:
+    # libgit2.so.1.1". `integration:linux` installs the same set for the
+    # same reason.
+    - apt-get update -qq
+    - apt-get install -y -qq cmake libssl-dev curl ca-certificates wget gnupg libgit2-dev >/dev/null
+    - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+    - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
+    - apt-get update -qq && apt-get install -y -qq libllvm20 >/dev/null
+    - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
     - chmod +x Scripts/build-static-libgit2.sh Scripts/check-dynamic-deps.sh
     - ./Scripts/build-static-libgit2.sh
     - swift sdk install
