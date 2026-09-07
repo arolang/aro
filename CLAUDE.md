@@ -36,8 +36,11 @@ aro diff --graph main..my-branch          # Feature-set/statement diff between r
 aro diff --graph main..my-branch --html report.html   # Same comparison as a standalone report
 aro build ./MyApp     # Compile to native binary (LLVM IR + object file)
 aro build ./MyApp --verbose --optimize  # Verbose build with optimizations
-aro build ./MyApp --static   # Default. Static Swift runtime; single file. (Linux: Foundation still dynamic.)
-aro build ./MyApp --dynamic  # Bundle libswift*.so / libFoundation*.so next to the binary; rpath=$ORIGIN.
+aro build ./MyApp --static   # Default. Static Swift runtime + libgit2; single file.
+                             # (Linux: Foundation still dynamic — see --target linux-musl.)
+aro build ./MyApp --dynamic  # Smaller binary; resolves Swift/libgit2 from the host.
+                             # Linux also copies libswift*.so next to it; rpath=$ORIGIN.
+                             # Mutually exclusive with --static and with --target linux-musl.
 echo 'Log "Hi" to the <console>.' | aro   # Evaluate piped source on stdin
 
 aro repl                 # Start the interactive ARO REPL

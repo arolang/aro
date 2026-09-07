@@ -79,6 +79,72 @@ removed, for a flag that was already being accepted and quietly
 ignored. `WindowsCRT.requiresSwiftRuntimeDLLs` states the remaining
 gap in code so this claim and the linker cannot drift apart.
 
+## The other flag: `--dynamic`
+
+Static is the default because a single file that runs anywhere is
+the point of the command. `--dynamic` is the trade in the other
+direction, and it is a real trade rather than a courtesy: the
+binary resolves the Swift runtime and libgit2 from the host at load
+time, which makes it substantially smaller and faster to ship. That
+suits a container built on an image that already carries those
+libraries, or a fleet where the runtime is installed once and the
+application is deployed twenty times a day.
+
+Measured on macOS (arm64, a one-feature-set application):
+
+| Mode | Size | Non-system dependencies |
+|---|---:|---|
+| default (static) | 38 944 712 B | none |
+| `--dynamic` | 29 817 016 B | `/opt/homebrew/opt/libgit2/lib/libgit2.1.9.dylib` |
+
+What the flag changes differs per platform, because what is
+available to link against differs:
+
+- **macOS — libgit2, and only libgit2.** The Swift runtime is
+  Apple's, lives in `/usr/lib/swift`, and is dynamic in both modes;
+  macOS ships no static Swift to choose instead. So the entire
+  observable difference is which file the autolinked `-lgit2`
+  resolves to: 8.7 MB of archive, and one line in `otool -L`.
+- **Linux — the Swift runtime as well.** `--dynamic` links
+  `libswiftCore.so` and its siblings rather than the
+  `swift_static/linux` archives, embeds `rpath=$ORIGIN`, and copies
+  the runtime `.so`s next to the executable. The output is a
+  directory rather than a single file, and libgit2 comes from the
+  distribution's `libgit2.so`.
+- **Windows — the DLL CRT** rather than the static one (#461).
+
+`--dynamic` is refused alongside `--static`, and alongside
+`--target linux-musl`: the Static Linux SDK ships archives and no
+shared objects, so the SDK would win the argument silently and hand
+back the opposite of the flag that was passed. Both refusals name
+what the user typed. Everything else — no flag at all — is static.
+
+When the host has no shared libgit2 to link against, `--dynamic`
+falls back to the archive and says so on stderr. There is nothing
+to link *to* on such a machine, and `library not found for -lgit2`
+teaches less than a build that succeeds and names the library it
+used.
+
+### Two ways this was previously untrue
+
+**`--dynamic` did nothing on macOS.** The locator preferred the
+vendored archive unconditionally, and since libgit2 is the only
+library the mode can act on there, `--dynamic` and the default
+produced binaries of identical size — the flag parsed, warned about
+nothing, and changed nothing. The mode is now part of the locator's
+question.
+
+**The default was not static for a Homebrew install.** `-lgit2`
+resolves by `-L` order, and the link line put the *runtime
+library's* directory first — which for anyone who installed ARO
+with Homebrew is `/opt/homebrew/lib`, holding the `libgit2.dylib`
+the formula depends on. The vendored archive's `-L` came second and
+lost: the dylib reappeared in `otool -L` with the archive still on
+the command line and nothing reporting a problem. The libgit2
+search path is now emitted before every other `-L`. Search order
+and link order are separate concerns; the archive itself still
+trails the objects that reference `git_*`.
+
 ## What "no unexpected dependencies" is worth
 
 A contract nobody checks decays the first time somebody adds a

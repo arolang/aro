@@ -207,21 +207,27 @@ struct CompilationStrategy: Sendable {
 
         AROLogger.debug("CCompiler created", subsystem: "build")
 
-        // --static and --dynamic are mutually exclusive; --dynamic wins if both
-        // are set (caller asked for dynamic explicitly). Default is static.
-        if request.staticLink && request.dynamicLink {
-            print("Error: --static and --dynamic are mutually exclusive.")
+        // Static by default; `--dynamic` opts out. The decision itself
+        // lives in `CCompiler.LinkMode.resolve` so it can be tested
+        // without running a link (GitLab #450).
+        let effectiveLinkMode: CCompiler.LinkMode
+        do {
+            effectiveLinkMode = try CCompiler.LinkMode.resolve(
+                staticRequested: request.staticLink,
+                dynamicRequested: request.dynamicLink,
+                target: request.buildTarget)
+        } catch let conflict as LinkModeConflict {
+            print("Error: \(conflict.description)")
             throw ExitCode.failure
         }
-        let effectiveLinkMode: CCompiler.LinkMode = request.dynamicLink ? .dynamicLink : .staticLink
 
-        // `--target linux-musl` is a fully-static build by definition;
-        // pairing it with `--dynamic` asks for two contradictory things
-        // and the SDK would silently win. Say so instead (GitLab #454).
-        if request.buildTarget.isMusl && request.dynamicLink {
-            print("Error: --target linux-musl produces a fully static binary; "
-                + "it cannot be combined with --dynamic.")
-            throw ExitCode.failure
+        if request.verbose {
+            switch effectiveLinkMode {
+            case .staticLink:
+                print("  Link mode: static (one self-contained file)")
+            case .dynamicLink:
+                print("  Link mode: dynamic (resolves shared libraries from the host)")
+            }
         }
 
         let linkOptions = CCompiler.LinkOptions(
@@ -229,7 +235,7 @@ struct CompilationStrategy: Sendable {
             optimizeForSize: effectiveSize,
             strip: effectiveStrip,
             deadStrip: effectiveStrip || effectiveSize,  // Enable dead stripping when stripping or optimizing for size
-            linkMode: request.buildTarget.isMusl ? .staticLink : effectiveLinkMode,
+            linkMode: effectiveLinkMode,
             buildTarget: request.buildTarget
         )
 

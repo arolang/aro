@@ -94,10 +94,24 @@ public enum Libgit2Locator {
 
     /// Decide how libgit2 gets linked.
     ///
-    /// Order: explicit override, then the vendored build, then the
-    /// dylib. A Homebrew `libgit2.a` is deliberately *not* consulted —
-    /// see the file comment; it is not self-contained and preferring
-    /// it would swap one third-party dylib for another.
+    /// Under the default `.staticLink`, the order is: explicit
+    /// override, then the vendored build, then the dylib. A Homebrew
+    /// `libgit2.a` is deliberately *not* consulted — see the file
+    /// comment; it is not self-contained and preferring it would swap
+    /// one third-party dylib for another.
+    ///
+    /// Under `.dynamicLink` the order inverts, and that is what makes
+    /// `--dynamic` mean something on macOS. libgit2 is the *only*
+    /// third-party library in the link there — the Swift runtime is
+    /// Apple's and comes from `/usr/lib/swift` either way — so a
+    /// locator that always preferred the archive left `--dynamic`
+    /// producing a byte-identical binary to the default. The flag was
+    /// accepted, printed no warning, and did nothing.
+    ///
+    /// The archive is still the fallback when the host has no shared
+    /// libgit2: on such a machine there is nothing to link *to*, and a
+    /// build that fails with `library not found for -lgit2` teaches the
+    /// user less than one that succeeds and says which library it used.
     ///
     /// `searchRoots` must be derived from the toolchain, not the
     /// working directory. `aro build` runs in the *application's*
@@ -106,10 +120,15 @@ public enum Libgit2Locator {
     /// invocation and silently fell back to the dylib, which is exactly
     /// the failure this locator exists to prevent.
     public static func resolve(
+        linkMode: CCompiler.LinkMode = .staticLink,
         searchRoots: [String] = [],
         environment: [String: String] = ProcessInfo.processInfo.environment,
         fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
     ) -> Libgit2Linkage {
+        if linkMode == .dynamicLink, let shared = dynamicSearchPath(fileExists: fileExists) {
+            return .dynamicLibrary(searchPath: shared)
+        }
+
         if let override = environment[overrideEnvVar], !override.isEmpty, fileExists(override) {
             return staticLinkage(forArchive: override)
         }
@@ -181,13 +200,22 @@ public enum Libgit2Locator {
         return roots.filter { seen.insert($0).inserted }
     }
 
-    /// Directory holding a libgit2 shared library, when it is not on
-    /// the default search path.
+    /// Directory holding a libgit2 shared library.
+    ///
+    /// The distribution directories are listed too, even though the
+    /// linker would find `libgit2.so` there without a `-L`: under
+    /// `--dynamic` the answer decides whether a shared library exists
+    /// on this host at all, and "the default path would have found it"
+    /// is not something the caller can observe.
     static func dynamicSearchPath(fileExists: (String) -> Bool) -> String? {
         let candidates = [
-            "/opt/homebrew/lib",       // Apple Silicon Homebrew
-            "/usr/local/lib",          // Intel Homebrew / manual install
-            "/opt/local/lib",          // MacPorts
+            "/opt/homebrew/lib",           // Apple Silicon Homebrew
+            "/usr/local/lib",              // Intel Homebrew / manual install
+            "/opt/local/lib",              // MacPorts
+            "/usr/lib/x86_64-linux-gnu",   // Debian / Ubuntu multiarch
+            "/usr/lib/aarch64-linux-gnu",  // Debian / Ubuntu multiarch, arm64
+            "/usr/lib64",                  // Fedora / RHEL
+            "/usr/lib",                    // everything else
         ]
         for dir in candidates {
             if fileExists("\(dir)/libgit2.dylib") || fileExists("\(dir)/libgit2.so") {
@@ -197,13 +225,34 @@ public enum Libgit2Locator {
         return nil
     }
 
-    /// The arguments this linkage contributes, in order.
+    /// Where the autolinked `-lgit2` should look, and nothing else.
     ///
-    /// The archive is passed by full path *and* its directory added
-    /// with `-L`: the path pulls the objects, the `-L` is what the
-    /// autolinked `-lgit2` resolves against. Without the second, the
-    /// directive finds the Homebrew dylib and the binary ends up
-    /// depending on both.
+    /// This is separate from `linkerArguments` because the two halves
+    /// belong in different places on the command line. `-L` order
+    /// decides *which file* `-lgit2` resolves to, so this has to
+    /// precede every other `-L` the linker adds — in particular the
+    /// runtime library's own directory, which on a Homebrew install is
+    /// `/opt/homebrew/lib` and holds a libgit2 dylib. The archive
+    /// itself must stay after the objects that reference `git_*`,
+    /// which is a different constraint entirely.
+    public static func searchPathArguments(for linkage: Libgit2Linkage) -> [String] {
+        switch linkage {
+        case let .staticArchive(searchPath, _, _, _):
+            return ["-L\(searchPath)"]
+        case let .dynamicLibrary(searchPath):
+            guard let searchPath else { return [] }
+            return ["-L\(searchPath)"]
+        }
+    }
+
+    /// The arguments this linkage contributes at the point libgit2 is
+    /// linked, in order.
+    ///
+    /// The archive is passed by full path — the path is what pulls the
+    /// objects in. The matching `-L` comes from `searchPathArguments`
+    /// and is emitted earlier; without it the autolinked directive
+    /// finds a dylib somewhere else on the search path and the binary
+    /// ends up depending on both.
     public static func linkerArguments(for linkage: Libgit2Linkage) -> [String] {
         switch linkage {
         case let .staticArchive(searchPath, archive, frameworks, systemLibraries):

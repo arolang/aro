@@ -297,7 +297,8 @@ aro build ./MyApp --optimize
 <span class="code-comment"># Release build (optimize + size + strip)</span>
 aro build ./MyApp --release
 
-<span class="code-comment"># Dynamic linking: bundle libswift*.so next to the binary (rpath=$ORIGIN)</span>
+<span class="code-comment"># Dynamic linking: smaller binary, resolves Swift/libgit2 from the host</span>
+<span class="code-comment"># (Linux also copies libswift*.so next to the binary; rpath=$ORIGIN)</span>
 aro build ./MyApp --dynamic
 
 <span class="code-comment"># Emit LLVM IR for inspection</span>

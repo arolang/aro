@@ -443,6 +443,26 @@ public final class CCompiler {
         FileHandle.standardError.write(Data("[LINKER] 4. Processing runtime library...\n".utf8))
         #endif
 
+        // The libgit2 search path goes in *before* any other `-L`, and the
+        // reason is a bug that only shows up in an installed ARO.
+        //
+        // `-lgit2` is autolinked, so it resolves against `-L` order. The
+        // next block adds the runtime library's own directory — and for
+        // anyone who installed ARO with Homebrew that directory *is*
+        // `/opt/homebrew/lib`, which holds `libgit2.dylib` because the
+        // formula depends on it. The vendored archive's `-L` came later
+        // and lost: a Homebrew-installed `aro build` put the Homebrew
+        // dylib back into `otool -L`, silently, with the archive still on
+        // the link line and nothing reporting a problem.
+        //
+        // Search order is not link order: the archive itself stays where
+        // it was, after the objects that reference `git_*`, because that
+        // part does matter.
+        #if !os(Windows)
+        let libgit2Linkage = resolveLibgit2(linkMode: options.linkMode)
+        args.append(contentsOf: Libgit2Locator.searchPathArguments(for: libgit2Linkage))
+        #endif
+
         // Runtime library (ARORuntime contains C-callable bridge via @_cdecl)
         if let runtimePath = runtimeLibraryPath {
             #if os(Windows)
@@ -502,7 +522,13 @@ public final class CCompiler {
         // makes the same directive pull the archive, which is the
         // difference between meeting the ARO-0089 standalone contract and
         // shipping one Homebrew path in `otool -L`.
-        args.append(contentsOf: Libgit2Locator.linkerArguments(for: resolveLibgit2()))
+        //
+        // Which is exactly what `--dynamic` asks for. libgit2 is the
+        // only third-party library in a macOS link — the Swift runtime
+        // is Apple's — so the link mode has nothing else to act on
+        // here, and passing it on is what stops `--dynamic` from being
+        // a flag that changes nothing.
+        args.append(contentsOf: Libgit2Locator.linkerArguments(for: libgit2Linkage))
         args.append("-lgit2")
 
         // Dead code stripping (macOS specific)
@@ -649,8 +675,10 @@ public final class CCompiler {
         // never called — the opposite of what --static is for.
         // Same reasoning as the macOS branch (GitLab #455): the autolink
         // directive names `-lgit2` regardless, so the search path decides
-        // whether it resolves to an archive or a shared object.
-        args.append(contentsOf: Libgit2Locator.linkerArguments(for: resolveLibgit2()))
+        // whether it resolves to an archive or a shared object — and
+        // under `--dynamic` the shared object is the answer the user
+        // asked for.
+        args.append(contentsOf: Libgit2Locator.linkerArguments(for: libgit2Linkage))
         args.append("-lgit2")    // libgit2 for Git actions
 
         // Export symbols to dynamic symbol table for dlsym lookup.
@@ -1030,15 +1058,27 @@ public final class CCompiler {
         args.append("-lFoundationEssentials")
     }
 
-    private func resolveLibgit2() -> Libgit2Linkage {
+    private func resolveLibgit2(linkMode: LinkMode) -> Libgit2Linkage {
         let linkage = Libgit2Locator.resolve(
+            linkMode: linkMode,
             searchRoots: Libgit2Locator.toolchainRoots(runtimeLibraryPath: runtimeLibraryPath))
-        if case .dynamicLibrary = linkage {
+        switch (linkMode, linkage) {
+        case (.dynamicLink, .dynamicLibrary):
+            debugLog("[LINKER] libgit2: linking the shared library (--dynamic). "
+                   + "The binary will need libgit2 installed on the host.")
+        case (.dynamicLink, .staticArchive):
+            // Asked for dynamic, got static. Say so at normal verbosity:
+            // the user picked the flag to get a smaller binary that
+            // resolves libgit2 from the host, and this one will not.
+            let warning = "[aro build] --dynamic: no libgit2 shared library on this host; "
+                        + "linking the static archive instead.\n"
+            FileHandle.standardError.write(Data(warning.utf8))
+        case (.staticLink, .dynamicLibrary):
             debugLog("[LINKER] libgit2: no static archive found; linking the shared library. "
                    + "The binary will carry a libgit2 dynamic dependency. "
                    + "Run Scripts/build-static-libgit2.sh, or set "
                    + "\(Libgit2Locator.overrideEnvVar)=/path/to/libgit2.a")
-        } else {
+        case (.staticLink, .staticArchive):
             debugLog("[LINKER] libgit2: linking the static archive")
         }
         return linkage
