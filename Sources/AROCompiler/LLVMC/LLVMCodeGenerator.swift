@@ -105,6 +105,16 @@ public final class LLVMCodeGenerator {
     /// Stack of break target blocks for nested loops (top = innermost loop)
     private var breakBlockStack: [BasicBlock] = []
 
+    /// Every `aro_fs_*` function emitted for this module, in emission order.
+    ///
+    /// GitLab #616 — these are the compiled feature sets, and nothing in the
+    /// binary calls most of them: HTTP route dispatch resolves them by name
+    /// with `dlsym` (`ServiceBridge.swift`, `aro_fs_<operationId>`). To a
+    /// linker doing dead-code elimination they are therefore unreachable, and
+    /// `-dead_strip` / `--gc-sections` delete them — turning every route into
+    /// a 501. They get anchored in `llvm.used` at the end of `generate()`.
+    private var featureSetFunctionNames: [String] = []
+
     // MARK: - Initialization
 
     public init() {}
@@ -140,6 +150,7 @@ public final class LLVMCodeGenerator {
         self.entryFilename = sourceFilename ?? "aro_program.aro"
 
         // Initialize components
+        featureSetFunctionNames = []
         ctx = LLVMCodeGenContext(moduleName: "aro_program")
         types = LLVMTypeMapper(context: ctx)
         externals = LLVMExternalDeclEmitter(context: ctx, types: types)
@@ -182,6 +193,10 @@ public final class LLVMCodeGenerator {
 
         // Generate main function
         generateMainFunction(program: program, openAPISpecJSON: openAPISpecJSON, templatesJSON: templatesJSON, embeddedPlugins: embeddedPlugins, staticPlugins: staticPlugins, pythonPlugins: pythonPlugins, pythonBundle: pythonBundle)
+
+        // GitLab #616 — keep the linker from deleting feature sets that only
+        // `dlsym` ever names. Must run after every feature set exists.
+        anchorFeatureSetFunctions()
 
         // Fail explicitly if any errors were recorded during generation
         if ctx.hasErrors {
@@ -277,6 +292,9 @@ public final class LLVMCodeGenerator {
         let funcType = types.featureSetFunctionType
         let function = ctx.module.declareFunction(funcName, funcType)
         ctx.currentFunction = function
+        // GitLab #616 — remember it so `anchorFeatureSetFunctions()` can keep
+        // the linker from dead-stripping an entry point only `dlsym` names.
+        featureSetFunctionNames.append(funcName)
 
         // Issue #231 — attach a DISubprogram so lldb can map this
         // function back to its `.aro` source location. Use the real
@@ -380,6 +398,33 @@ public final class LLVMCodeGenerator {
         _ = ctx.module.insertCall(externals.contextDrainDeferred, on: [ctxParam], at: ctx.insertionPoint)
         _ = ctx.module.insertCall(externals.contextPrintError, on: [ctxParam], at: ctx.insertionPoint)
         ctx.module.insertReturn(ctx.ptrType.null, at: ctx.insertionPoint)
+    }
+
+    /// Anchors every compiled feature set in `llvm.used` (GitLab #616).
+    ///
+    /// A compiled binary calls `aro_fs_application_start_*` from `main` and
+    /// nothing else: HTTP routes arrive at `ServiceBridge`'s
+    /// `dlsym(dlopen(nil), "aro_fs_<operationId>")`, which is a lookup no
+    /// linker can see. With link-time dead-code elimination on, `-dead_strip`
+    /// deleted three of the four feature sets in `Examples/HTTPServer` and the
+    /// server answered 501 for every route it had been asked to serve.
+    ///
+    /// `llvm.used` is the portable way to say "a symbol is reachable by a
+    /// mechanism the compiler cannot model": it lowers to `.no_dead_strip` on
+    /// Mach-O and to `SHF_GNU_RETAIN` on ELF, so `-dead_strip` and
+    /// `--gc-sections` both leave these functions alone while still collecting
+    /// the runtime code around them.
+    private func anchorFeatureSetFunctions() {
+        let anchored: [IRValue] = featureSetFunctionNames.compactMap { ctx.module.function(named: $0) }
+        guard !anchored.isEmpty else { return }
+
+        let arrayType = types.pointerArrayType(count: anchored.count)
+        let used = ctx.module.addGlobalVariable("llvm.used", arrayType)
+        ctx.module.setLinkage(.appending, for: used)
+        ctx.module.setInitializer(
+            ArrayConstant(of: ctx.ptrType, containing: anchored, in: &ctx.module),
+            for: used
+        )
     }
 
     private func featureSetFunctionName(_ name: String) -> String {

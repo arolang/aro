@@ -595,6 +595,27 @@ The final executable contains:
 | AROCRuntime | ~1-5 MB |
 | Swift runtime overhead | ~20-50 MB (dynamic linking) |
 
+Every build dead-strips and folds: `-dead_strip -deduplicate` on macOS,
+`--gc-sections` on Linux, with `-function-sections -data-sections` on the
+emitted object so there is something to collect. Removing code the program
+cannot reach is not a speed/size trade the way `-Os` is, so it is not gated
+behind `--strip` or `--release` — a one-feature-set application dropped from
+39 184 088 to 34 126 088 bytes on macOS arm64 when it stopped being.
+
+This is only safe because the compiled feature sets are anchored. Nothing in
+the binary *calls* a route handler: HTTP dispatch resolves
+`aro_fs_<operationId>` with `dlsym`, which no linker can see. The code
+generator therefore lists every feature-set function in `llvm.used`, which
+lowers to `.no_dead_strip` on Mach-O and `SHF_GNU_RETAIN` on ELF. Without it
+the linker deletes exactly the functions the server needs and every route
+answers `501 Not Implemented`.
+
+`-rdynamic` stays on the Linux link for the same reason: `dlsym` on the
+executable's own symbols needs them in `.dynsym`, and on ELF only `-rdynamic`
+puts them there. It comes off when — and not before — dispatch stops going
+through `dlsym`. (Under `--target linux-musl` there is no dynamic symbol
+table at all, which is why that target already drops the flag.)
+
 ---
 
 ## 8. Test Feature Set Exclusion

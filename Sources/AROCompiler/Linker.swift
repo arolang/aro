@@ -83,6 +83,15 @@ public final class LLVMEmitter {
         // x86_64 gets R_X86_64_32 relocations that are incompatible with PIE
         args.append("-relocation-model=pic")
 
+        // GitLab #616: one section per function/datum, so the linker's
+        // `--gc-sections` has something to drop. It is also what makes the
+        // `llvm.used` anchor on the feature-set entry points lower to
+        // SHF_GNU_RETAIN (`.text.aro_fs_x,"axR"`) — with a single monolithic
+        // `.text` there is no per-function section to mark, and "retained"
+        // degenerates to "all of it".
+        args.append("-function-sections")
+        args.append("-data-sections")
+
         args.append("-filetype=obj")
         args.append(optimize.rawValue)
         args.append("-o")
@@ -534,6 +543,14 @@ public final class CCompiler {
         // Dead code stripping (macOS specific)
         if options.deadStrip {
             args.append("-Wl,-dead_strip")
+            // GitLab #616: identical-code folding. clang hands ld64
+            // `-no_deduplicate` whenever it is driven without `-O`, which is
+            // exactly how `aro build` drives it, so ICF never ran. Asking for
+            // it back is worth more than the dead-strip itself: 3 453 880 B of
+            // 39 184 088 on Examples/HelloWorld, against 1 815 112 B for
+            // `-dead_strip` alone. Folding merges bodies, not names, so every
+            // `aro_fs_*` symbol HTTP dispatch resolves by dlsym survives.
+            args.append("-Wl,-deduplicate")
         }
         #elseif os(Linux)
         // GitLab #454: the musl target is a different link entirely —

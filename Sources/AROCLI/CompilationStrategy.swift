@@ -234,7 +234,14 @@ struct CompilationStrategy: Sendable {
             optimize: effectiveOptimize,
             optimizeForSize: effectiveSize,
             strip: effectiveStrip,
-            deadStrip: effectiveStrip || effectiveSize,  // Enable dead stripping when stripping or optimizing for size
+            // GitLab #616: always. Dead-stripping and folding remove code the
+            // program cannot reach — they are not a size/speed trade the way
+            // `-Os` is, and gating them behind `--strip`/`--size` meant the
+            // default build carried 5 057 992 B of unreachable and duplicated
+            // runtime for no one's benefit (39 184 088 -> 34 126 088 on
+            // Examples/HelloWorld). It stays separate from `strip:`, which
+            // deletes the symbol table and with it source-level debugging.
+            deadStrip: true,
             linkMode: effectiveLinkMode,
             buildTarget: request.buildTarget
         )

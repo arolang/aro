@@ -327,6 +327,19 @@ static:deps:app:
     # The binary has to run, not merely link. A dependency-free binary
     # that segfaults on startup passes every dependency check there is.
     - ./Examples/HelloWorld/HelloWorld
+    # GitLab #616: record the size as a metric so the MR widget shows the
+    # delta against the target branch. Size regressed to 38.9 MB for a
+    # one-feature-set application without anyone noticing, because nothing
+    # ever wrote the number down. This is deliberately not a threshold —
+    # a hard limit invites raising the limit; a visible delta invites
+    # asking what grew.
+    - echo "aro_build_binary_bytes{example=\"HelloWorld\",profile=\"static\"} $(stat -c %s Examples/HelloWorld/HelloWorld)" > binary-size.txt
+    - cat binary-size.txt
+  artifacts:
+    when: always
+    expire_in: 1 week
+    reports:
+      metrics: binary-size.txt
 
 # =============================================================================
 # Fully static via musl (GitLab #454, #457, #458)
