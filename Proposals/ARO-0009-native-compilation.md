@@ -580,12 +580,20 @@ The final executable contains:
 
 ### Dependencies at Runtime
 
-| Dependency | Bundled | Notes |
-|------------|---------|-------|
-| ARO Code | Yes | Compiled into binary |
-| AROCRuntime | Yes | Statically linked |
-| Swift Runtime | Dynamic | Required on target system |
-| System Libraries | Dynamic | Standard on all platforms |
+What a built binary depends on is the subject of **ARO-0093**, which has the
+per-platform contract, the verification script and the reasons. In summary:
+
+| Dependency | `--static` (default) | `--dynamic` | `--target linux-musl` |
+|------------|----------------------|-------------|------------------------|
+| ARO code | compiled in | compiled in | compiled in |
+| ARORuntime | statically linked | statically linked | statically linked |
+| Swift runtime | statically linked on Linux; on macOS it is `/usr/lib/swift`, part of the OS — Apple ships no static one | resolved from the host, `.so` files copied beside the binary on Linux | statically linked |
+| Foundation | statically linked from `swift_static/linux` | dynamic | statically linked (`FoundationEssentials`) |
+| libgit2 | statically linked | resolved from the host | statically linked |
+| System libraries | dynamic (libc, libm, libstdc++, libz, libcurl) | dynamic | **none** |
+
+`--static` is the default. `--dynamic` is the smaller binary that resolves the
+runtime from the machine it runs on, and the two are mutually exclusive.
 
 ### Binary Size Considerations
 
@@ -593,7 +601,7 @@ The final executable contains:
 |-----------|------------------|
 | Compiled ARO code | ~10-100 KB |
 | AROCRuntime | ~1-5 MB |
-| Swift runtime overhead | ~20-50 MB (dynamic linking) |
+| Swift runtime overhead | ~20-50 MB when linked in (`--static`); none under `--dynamic`, which resolves it from the host |
 
 Every build dead-strips and folds: `-dead_strip -deduplicate` on macOS,
 `--gc-sections` on Linux, with `-function-sections -data-sections` on the

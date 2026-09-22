@@ -21,7 +21,7 @@
 // equivalent the way Linux does — so the `.exe` still needs
 // swiftCore.dll and its siblings on PATH whichever CRT is linked.
 // That half is a toolchain limitation, not a flag we have failed
-// to pass, and ARO-0089 says so rather than implying `--static`
+// to pass, and ARO-0093 says so rather than implying `--static`
 // means on Windows what it means on Linux.
 //
 // The CRT half is still worth taking: it removes one real class of
@@ -75,7 +75,7 @@ public enum WindowsCRT {
     /// Whether a `.exe` still needs the Swift runtime DLLs on PATH.
     ///
     /// Always true today, on both link modes. Stated as a function
-    /// rather than a comment so ARO-0089's claim and the code agree,
+    /// rather than a comment so ARO-0093's claim and the code agree,
     /// and so the day the toolchain ships static Swift archives for
     /// Windows there is one place to change.
     public static var requiresSwiftRuntimeDLLs: Bool { true }

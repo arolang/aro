@@ -36,10 +36,10 @@ struct BuildCommand: AsyncParsableCommand {
     @Flag(name: .long, help: "Release build (optimize + size + strip)")
     var release: Bool = false
 
-    @Flag(name: .customLong("static"), help: "Statically link the Swift runtime into the binary (default; one self-contained file)")
+    @Flag(name: .customLong("static"), help: "Link the Swift runtime, Foundation and libgit2 into the binary (default). On macOS the Swift runtime comes from /usr/lib/swift — Apple ships no static one.")
     var staticLink: Bool = false
 
-    @Flag(name: .customLong("dynamic"), help: "Dynamically link the Swift runtime and copy required .so files next to the binary (rpath=$ORIGIN)")
+    @Flag(name: .customLong("dynamic"), help: "Resolve the Swift runtime and libgit2 from the host. On Linux the required .so files are copied next to the binary (rpath=$ORIGIN); on macOS nothing is copied, because the runtime is part of the OS.")
     var dynamicLink: Bool = false
 
     @Option(
@@ -69,8 +69,11 @@ struct BuildCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Code signing identity (e.g. 'Apple Development: Name (TEAMID)' or '-' for ad-hoc)")
     var sign: String?
 
-    @Flag(name: .long, help: "Enable hardened runtime (required for notarization)")
+    @Flag(name: .long, help: "Enable hardened runtime (implied by --sign; required for notarization)")
     var hardenedRuntime: Bool = false
+
+    @Option(name: .long, help: "Notarize the signed binary with this `xcrun notarytool` keychain profile. Requires --sign.")
+    var notarize: String?
     #endif
 
 
@@ -339,7 +342,13 @@ struct BuildCommand: AsyncParsableCommand {
         )
         #if os(macOS)
         request.sign = sign
-        request.hardenedRuntime = hardenedRuntime
+        // Hardened runtime is implied by signing (GitLab #617). Notarisation
+        // rejects a binary without it, and a Developer ID signature that
+        // cannot be notarised is a signature nobody can use — so the flag is
+        // only worth having as an opt-*in* for the ad-hoc case, where it is
+        // meaningless anyway.
+        request.hardenedRuntime = hardenedRuntime || sign != nil
+        request.notarizeProfile = notarize
         #endif
 
         switch try strategy.execute(request) {

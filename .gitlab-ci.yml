@@ -252,7 +252,7 @@ build:linux:
 # =============================================================================
 # Dynamic-dependency gate (GitLab #462)
 # =============================================================================
-# The standalone-binary contract (ARO-0089) is only true for as long as nobody
+# The standalone-binary contract (ARO-0093) is only true for as long as nobody
 # adds a link flag. `-lxml2` outlived Kanna by an entire migration and made
 # every produced binary depend on a system library it never called — nothing
 # noticed, because nothing was looking. This looks.

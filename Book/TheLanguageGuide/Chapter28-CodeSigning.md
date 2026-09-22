@@ -107,11 +107,16 @@ The signing step happens after compilation and linking, and after symbol strippi
 
 The hardened runtime is a macOS security feature that restricts what a running process can do. It disables certain capabilities—like loading unsigned code or inheriting dangerous environment variables—unless the binary explicitly declares it needs them through entitlements.
 
-Apple requires the hardened runtime for notarization. If you intend to notarize your binary, enable it with `--hardened-runtime`:
+Apple requires the hardened runtime for notarization, so **`--sign` turns it on for you**:
 
 ```
-aro build ./MyApp --sign 'Developer ID Application: Your Name (TEAMID)' --hardened-runtime
+aro build ./MyApp --sign 'Developer ID Application: Your Name (TEAMID)'
 ```
+
+A Developer ID signature exists to be notarized, and a signature that cannot be
+notarized is one nobody can use — so signing without the hardened runtime is not
+a combination worth having to remember. `--hardened-runtime` still exists for the
+ad-hoc case (`--sign -`), where it changes nothing anyway.
 
 Most ARO applications work correctly with the hardened runtime enabled. If your application loads plugins (Swift, C, or Rust dynamic libraries), you may need to add a `com.apple.security.cs.disable-library-validation` entitlement to allow loading unsigned plugin libraries. This is handled separately from `aro build` using standard Xcode or `codesign` tooling.
 
@@ -129,35 +134,70 @@ aro build ./MyApp --release --sign 'Developer ID Application: Your Name (TEAMID)
 
 This produces a release-optimized, stripped, signed binary in one step. The `--release` flag handles optimization and stripping; `--sign` handles the security certificate.
 
-For notarization-ready release builds:
+For a notarized release build, in one command:
 
 ```
-aro build ./MyApp --release --sign 'Developer ID Application: Your Name (TEAMID)' --hardened-runtime
+aro build ./MyApp --release \
+  --sign 'Developer ID Application: Your Name (TEAMID)' \
+  --notarize my-notary-profile
 ```
 
 ---
 
 ## 28.6 Notarization
 
-Notarization is a separate step that happens after signing. It uploads your binary to Apple's servers, which scan it for malware and return a notarization ticket. You then staple the ticket to the binary so Gatekeeper can verify it offline.
+Notarization happens after signing. It uploads your binary to Apple's servers, which scan it for malware and return a notarization ticket.
 
-Once you have a signed binary, submit it for notarization using Apple's `notarytool`:
+`aro build` can do it for you. Store your credentials once, in the keychain:
 
 ```
-xcrun notarytool submit MyApp \
+xcrun notarytool store-credentials my-notary-profile \
+  --apple-id your@email.com --team-id YOURTEAMID --password '<app-specific>'
+```
+
+Then:
+
+```
+aro build ./MyApp --sign 'Developer ID Application: Your Name (TEAMID)' \
+                  --notarize my-notary-profile
+```
+
+That zips the signed binary, submits it with `--wait`, and reports the verdict.
+ARO never sees your Apple ID or password — only the profile name.
+
+### You cannot staple a bare binary
+
+A notarization ticket has to live somewhere, and a Mach-O executable has nowhere
+to put one. `xcrun stapler staple MyApp` on a bare binary fails with *"The
+executable does not have the correct code signature"* or *"could not validate"* —
+stapling works on a `.app` bundle, a `.dmg` or a `.pkg`.
+
+So **the artefact you distribute is the archive**, which is why `--notarize`
+leaves `MyApp.zip` beside the binary. For a binary that is downloaded rather than
+stapled, Gatekeeper asks Apple about it the first time it runs — which needs a
+network, and is why stapling is worth doing when you have a bundle to staple to.
+
+Doing it by hand, if you would rather:
+
+```
+xcrun notarytool submit MyApp.zip \
   --apple-id your@email.com \
   --team-id YOURTEAMID \
   --password '@keychain:AC_PASSWORD' \
   --wait
 ```
 
-After notarization succeeds, staple the ticket:
+Note the argument is `MyApp.zip`, not `MyApp`: `notarytool` takes an archive.
+
+If you wrap the binary in a `.dmg` or a `.pkg`, staple the ticket to *that*:
 
 ```
-xcrun stapler staple MyApp
+xcrun stapler staple MyApp.dmg
 ```
 
-A stapled binary carries its notarization ticket embedded in the file. Gatekeeper can verify a stapled binary without any network request, which matters in environments where machines are offline or have restricted internet access.
+A stapled container carries its ticket in the file, so Gatekeeper can verify it
+with no network request — which matters where machines are offline or have
+restricted internet access.
 
 ---
 

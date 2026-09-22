@@ -28,6 +28,7 @@ For newcomers to ARO, read the proposals in order:
 | 46 | [Typed Event Extraction](ARO-0046-typed-event-extraction.md) | Schema-validated event extraction |
 | 88 | [Concurrency Model](ARO-0088-concurrency-model.md) | What runs concurrently, ordering guarantees, `parallel for each` |
 | 90 | [Streaming I/O and Materialization](ARO-0090-streaming-io-and-materialization.md) | Request bodies that stream vs. bodies that become values, `x-aro-max-body` |
+| 93 | [Standalone Binary Contract](ARO-0093-standalone-binaries.md) | What `aro build` output may depend on, per platform; `--static` / `--dynamic` / `--target` |
 
 ## Quick Reference
 
@@ -88,7 +89,8 @@ Proposals/
 ├── ARO-0034-language-server-protocol.md
 ├── ARO-0046-typed-event-extraction.md
 ├── ARO-0088-concurrency-model.md
-└── ARO-0090-streaming-io-and-materialization.md
+├── ARO-0090-streaming-io-and-materialization.md
+└── ARO-0093-standalone-binaries.md
 ```
 
 ---

@@ -88,7 +88,7 @@ aro build ./MyApp --dynamic    # smaller binary; resolves Swift/libgit2 from the
 ./MyApp
 ```
 
-`--static` is the default because a single file that runs on a machine with nothing installed is the point. `--dynamic` is the other trade: the Swift runtime and libgit2 stay outside the binary and are resolved from the host at load time, which on macOS/arm64 takes a small application from 38.9 MB to 29.8 MB. Use it when the host already carries those libraries — a container built on the ARO runtime image, or a fleet where you deploy far more often than you install the toolchain. On Linux `--dynamic` also embeds `rpath=$ORIGIN` and copies the Swift `.so`s next to the binary, so the deployment unit is a directory rather than a file. The two flags are mutually exclusive, and `--dynamic` cannot be combined with `--target linux-musl`. See [Guide-Linux-Deployment](https://git.ausdertechnik.de/arolang/aro/-/wikis/Guide-Linux-Deployment) and `Proposals/ARO-0089-standalone-binaries.md`.
+`--static` is the default because a single file that runs on a machine with nothing installed is the point. `--dynamic` is the other trade: the Swift runtime and libgit2 stay outside the binary and are resolved from the host at load time, which on macOS/arm64 takes a small application from 38.9 MB to 29.8 MB. Use it when the host already carries those libraries — a container built on the ARO runtime image, or a fleet where you deploy far more often than you install the toolchain. On Linux `--dynamic` also embeds `rpath=$ORIGIN` and copies the Swift `.so`s next to the binary, so the deployment unit is a directory rather than a file. The two flags are mutually exclusive, and `--dynamic` cannot be combined with `--target linux-musl`. See [Guide-Linux-Deployment](https://git.ausdertechnik.de/arolang/aro/-/wikis/Guide-Linux-Deployment) and `Proposals/ARO-0093-standalone-binaries.md`.
 
 ### Built in Services
 
@@ -226,8 +226,8 @@ ARO runs on macOS, Linux, and Windows. Most features work across all platforms.
 ⁷ macOS Apple Silicon runs the model natively via MLX (no Python, no subprocess)
 ⁸ FlyingFox hands the body over whole, so Windows enforces the declared `Content-Length` and the size after reading, but cannot stream a body to a sink or bound a chunked one incrementally (ARO-0090 §9)
 ⁹ `Log` output is captured; stray `print`s from plugins are not (no `pipe`/`dup2`)
-¹⁰ Standalone, not fully static: `/usr/lib` and `/System/Library` only, which Apple does not allow linking statically (ARO-0089)
-¹¹ Swift links statically, Foundation does not — a `--static` Linux binary still needs Foundation on the host; `--target linux-musl` is the fully static path
+¹⁰ Standalone, not static: `/usr/lib` and `/System/Library` only. Apple ships no static Swift runtime for macOS, so the Swift libraries come from `/usr/lib/swift` — part of the OS. The contract is "system-only dependencies, minimum macOS 15.0", stamped into `LC_BUILD_VERSION` (ARO-0093 §macOS)
+¹¹ Swift **and Foundation** link statically from `swift_static/linux`; what stays dynamic is the C runtime plus libcurl and libz. `--target linux-musl` is the fully static path, with no dynamic dependencies at all (ARO-0093 §Linux)
 ¹² Resolves libgit2 from the host; the Swift runtime is Apple's and dynamic in both modes
 ¹³ Cross-compiling to ELF from macOS is not supported — the object files come out of LLVM configured for the host
 

@@ -17,7 +17,7 @@
 //
 // So the host asks first, and says the real thing.
 //
-// The contract (ARO-0089):
+// The contract (ARO-0093):
 //   • plugins present at build time  → baked in statically, always
 //   • plugins installed afterwards   → need a build that can dlopen
 //

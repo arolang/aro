@@ -4,7 +4,7 @@
 // ============================================================
 //
 // libgit2 was the only third-party dynamic dependency in a binary
-// `aro build` produced, and the single reason the ARO-0089
+// `aro build` produced, and the single reason the ARO-0093
 // standalone gate ran `allow_failure: true`.
 //
 // Two things here are easy to get wrong and expensive to notice:
@@ -64,7 +64,7 @@ struct Libgit2LocatorTests {
     func macOSStaticLinkageCarriesFrameworks() {
         // A SecureTransport-backed libgit2.a needs CoreFoundation and
         // Security, and libiconv for HFS+ path decomposition. All three
-        // are system, so they cost the ARO-0089 contract nothing — but a
+        // are system, so they cost the ARO-0093 contract nothing — but a
         // static archive brings no dependencies of its own, so they have
         // to be named or the link fails on `_iconv`.
         let linkage = Libgit2Locator.resolve(

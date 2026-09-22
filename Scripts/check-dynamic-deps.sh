@@ -15,16 +15,19 @@
 # Profiles:
 #   standalone  (macOS default) — system dylibs from /usr/lib and
 #               /System/Library are expected and permitted; ANY
-#               third-party dylib is a failure. macOS cannot link
-#               libSystem statically, so this is the honest
-#               contract there (#460).
+#               third-party dylib is a failure. macOS ships no static
+#               Swift runtime at all, so the Swift libraries are part
+#               of the OS and this is the honest contract there
+#               (#460, #601). The minimum OS version is the other
+#               half of it, and is printed above the check.
 #               On Linux the same profile permits the C runtime and
 #               what ships with it (libc, libm, libstdc++, libz, …)
-#               and fails on anything else. Note that an `aro build`
-#               output does NOT pass this on Linux today: Foundation
-#               is dynamic there and drags in libcurl and ICU. It is
-#               the bar the musl work (#454) is aiming at, not one
-#               that is currently met.
+#               and fails on anything else. A glibc `aro build` output
+#               is expected to meet it once the Foundation archives
+#               are linked statically (#600) — libcurl and ICU come in
+#               through Foundation, and `swift_static/linux` ships
+#               those archives despite the comment that long said it
+#               did not.
 #
 #   static      (Linux) — nothing at all may be dynamic. `ldd` must
 #               report "not a dynamic executable" (the vDSO and the
@@ -80,6 +83,17 @@ if [ -z "$PROFILE" ]; then
 fi
 
 echo "Checking $BINARY  (platform=$PLATFORM profile=$PROFILE)"
+
+# The macOS contract is "system-only dependencies, minimum macOS N"
+# (ARO-0093 §macOS, GitLab #601). The minimum OS is half of that, so
+# record it: a binary whose LC_BUILD_VERSION drifted from the runtime
+# archive's target promises to run somewhere it cannot.
+if [ "$PLATFORM" = "macos" ] && command -v vtool >/dev/null 2>&1; then
+  echo "  build version:"
+  vtool -show-build "$BINARY" 2>/dev/null \
+    | grep -E 'platform|minos|sdk' | sed 's/^/    /' || true
+fi
+
 FAILURES=0
 
 # Libraries this epic removed. Any of them reappearing is a

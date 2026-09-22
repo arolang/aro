@@ -153,7 +153,7 @@ struct LinkModeTests {
     @Test("The default mode still ignores a present dylib")
     func staticStillPrefersTheArchive() {
         // The other direction of the same preference, and the claim
-        // ARO-0089 makes about a default `aro build` on macOS: no
+        // ARO-0093 makes about a default `aro build` on macOS: no
         // Homebrew path in `otool -L`.
         let linkage = Libgit2Locator.resolve(
             linkMode: .staticLink,

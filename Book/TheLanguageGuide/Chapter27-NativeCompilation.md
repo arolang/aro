@@ -78,12 +78,13 @@ The two flags are mutually exclusive, and `--dynamic` cannot be combined with `-
 What the flag actually changes depends on the platform, because what is available to link against depends on the platform:
 
 - **macOS**: libgit2, and nothing else. The Swift runtime is Apple's, ships in `/usr/lib/swift`, and is dynamic in both modes — there is no static Swift on macOS to choose instead. So the whole difference is which libgit2 you get, and `otool -L` shows it: nothing outside `/usr/lib` and `/System` by default, one Homebrew path under `--dynamic`.
-- **Linux**: the Swift runtime as well. `--dynamic` links `libswiftCore.so` and its siblings, embeds `rpath=$ORIGIN`, and copies the runtime `.so` files next to the executable — so the output is a *directory* you `tar`, not a single file. libgit2 comes from the distribution's package.
+- **Linux**: the Swift runtime and Foundation as well. `--static` links them from the toolchain's `swift_static/linux` archives, so a default build runs on a machine with no Swift installed — what stays dynamic is the C runtime plus libcurl and libz, which `debian:bookworm-slim` has. `--dynamic` links `libswiftCore.so` and its siblings instead, embeds `rpath=$ORIGIN`, and copies the runtime `.so` files next to the executable — so that output is a *directory* you `tar`, not a single file. libgit2 comes from the distribution's package.
+- **Linux, `--target linux-musl`**: everything, including libc. `ldd` reports "not a dynamic executable" and the binary runs on `scratch`. This is the target the `FoundationEssentials` migration exists for: full Foundation reaches ICU, libcurl and libxml, which the Static Linux SDK does not carry.
 - **Windows**: the C runtime. `--static` links the static CRT so the `.exe` does not need the Visual C++ redistributable. The Swift runtime is DLLs either way; the toolchain ships no static alternative.
 
 If you ask for `--dynamic` on a host that has no shared libgit2 at all, the build says so and links the archive instead — there is nothing to link against, and a binary that builds and tells you what it did beats a linker error.
 
-The full per-platform contract, including what "static" can and cannot mean on each, is written down in `Proposals/ARO-0089-standalone-binaries.md`.
+The full per-platform contract, including what "static" can and cannot mean on each, is written down in `Proposals/ARO-0093-standalone-binaries.md`.
 ---
 
 ## 27.5 Binary Size and Performance

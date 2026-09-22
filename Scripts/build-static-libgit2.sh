@@ -6,7 +6,7 @@
 # libgit2 is the last third-party dynamic dependency in a binary
 # `aro build` produces, and on macOS it is the only one — the single
 # Homebrew path that makes an otherwise system-only binary fail the
-# ARO-0089 standalone contract.
+# ARO-0093 standalone contract.
 #
 # The distro archives do not solve it. Homebrew ships a libgit2.a,
 # but built against llhttp, libssh2 and OpenSSL, and ships no
@@ -28,7 +28,7 @@
 # Pinning the backend makes the archive the same everywhere.
 #
 # On macOS that leaves CoreFoundation and Security, both in
-# /System, both always present. ARO-0089 permits system frameworks
+# /System, both always present. ARO-0093 permits system frameworks
 # and nothing else, so this lands inside the contract.
 #
 # Usage:

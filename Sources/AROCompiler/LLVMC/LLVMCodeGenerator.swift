@@ -225,12 +225,15 @@ public final class LLVMCodeGenerator {
 
     private func setupModuleTarget() {
         // Set target triple based on platform
+        // The version comes from `MacOSDeploymentTarget`, not a literal: it
+        // has to match the runtime archive this object is linked against, and
+        // `14.0.0` did not (GitLab #601). See ARO-0093 §macOS.
         #if arch(arm64) && os(macOS)
-        if let target = try? Target(triple: "arm64-apple-macosx14.0.0") {
+        if let target = try? Target(triple: MacOSDeploymentTarget.triple(arch: "arm64")) {
             ctx.module.target = target
         }
         #elseif arch(x86_64) && os(macOS)
-        if let target = try? Target(triple: "x86_64-apple-macosx14.0.0") {
+        if let target = try? Target(triple: MacOSDeploymentTarget.triple(arch: "x86_64")) {
             ctx.module.target = target
         }
         #elseif os(Linux) && arch(x86_64)

@@ -9,7 +9,7 @@
 //
 //     /opt/homebrew/opt/libgit2/lib/libgit2.1.9.dylib
 //
-// That one line is the difference between the ARO-0089 standalone
+// That one line is the difference between the ARO-0093 standalone
 // contract holding and not holding, which is why the #462 gate has
 // been running `allow_failure: true` since it was written.
 //
@@ -50,7 +50,7 @@ public enum Libgit2Linkage: Sendable, Equatable {
     /// autolinked `-lgit2` resolves to the archive.
     ///
     /// `systemLibraries` are the pieces the archive still needs from the
-    /// platform. They cost the ARO-0089 contract nothing — every one
+    /// platform. They cost the ARO-0093 contract nothing — every one
     /// lives in `/usr/lib` or `/System` and is present on any machine
     /// that can run the binary at all.
     case staticArchive(
@@ -61,7 +61,7 @@ public enum Libgit2Linkage: Sendable, Equatable {
     )
 
     /// No usable archive; link the shared library as before. The binary
-    /// will carry a libgit2 dynamic dependency and fail the ARO-0089
+    /// will carry a libgit2 dynamic dependency and fail the ARO-0093
     /// standalone check — reported, not silently accepted.
     case dynamicLibrary(searchPath: String?)
 }
@@ -78,7 +78,7 @@ public enum Libgit2Locator {
 
     /// Frameworks a SecureTransport-backed static libgit2 needs on
     /// macOS. Both live in `/System`, so they cost the contract
-    /// nothing — ARO-0089 permits system frameworks and only system
+    /// nothing — ARO-0093 permits system frameworks and only system
     /// frameworks.
     public static let macOSFrameworks = ["CoreFoundation", "Security"]
 

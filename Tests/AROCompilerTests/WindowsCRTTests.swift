@@ -73,7 +73,7 @@ struct WindowsCRTTests {
         // The honest half of #461. The Swift toolchain on Windows
         // ships its runtime as DLLs with no `swift_static` equivalent,
         // so `--static` there does not mean what it means on Linux.
-        // ARO-0089 says so; this keeps the claim and the code
+        // ARO-0093 says so; this keeps the claim and the code
         // together, and gives the eventual fix one place to land.
         #expect(WindowsCRT.requiresSwiftRuntimeDLLs)
     }

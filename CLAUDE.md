@@ -36,11 +36,18 @@ aro diff --graph main..my-branch          # Feature-set/statement diff between r
 aro diff --graph main..my-branch --html report.html   # Same comparison as a standalone report
 aro build ./MyApp     # Compile to native binary (LLVM IR + object file)
 aro build ./MyApp --verbose --optimize  # Verbose build with optimizations
-aro build ./MyApp --static   # Default. Static Swift runtime + libgit2; single file.
-                             # (Linux: Foundation still dynamic — see --target linux-musl.)
+aro build ./MyApp --static   # Default. Swift runtime, Foundation and libgit2 linked in.
+                             # Linux: the C runtime, libcurl and libz stay dynamic —
+                             #   `--target linux-musl` has no dynamic dependencies at all.
+                             # macOS: the Swift runtime is /usr/lib/swift, part of the OS;
+                             #   Apple ships no static one. See ARO-0093 §macOS.
 aro build ./MyApp --dynamic  # Smaller binary; resolves Swift/libgit2 from the host.
                              # Linux also copies libswift*.so next to it; rpath=$ORIGIN.
                              # Mutually exclusive with --static and with --target linux-musl.
+aro build ./MyApp --sign "Developer ID Application: You (TEAMID)" --notarize <profile>
+                             # macOS distribution: --sign implies the hardened runtime,
+                             # --notarize submits the zip and waits. A bare executable
+                             # cannot be stapled, so ship that zip (ARO-0093, GitLab #617).
 echo 'Log "Hi" to the <console>.' | aro   # Evaluate piped source on stdin
 
 aro repl                 # Start the interactive ARO REPL
@@ -813,7 +820,8 @@ Proposals/              # Language specifications
 ├── ARO-0087-plugin-sdk.md
 ├── ARO-0088-concurrency-model.md
 ├── ARO-0090-streaming-io-and-materialization.md
-└── ARO-0091-jupyter-kernel.md
+├── ARO-0091-jupyter-kernel.md
+└── ARO-0093-standalone-binaries.md
 ```
 
 ## Language Proposals
@@ -869,6 +877,7 @@ The `Proposals/` directory contains language specifications:
 | **0088 Concurrency Model** | What runs concurrently, ordering guarantees, `parallel for each`, event dispatch |
 | **0090 Streaming I/O** | Request bodies that stream vs. bodies that become values, `x-aro-max-body`, anchoring |
 | **0091 Jupyter Kernel** | `aro repl --json` protocol, notebook cell semantics, output capture |
+| **0093 Standalone Binaries** | What `aro build` output may depend on, per platform; `--static` / `--dynamic` / `--target` |
 
 Proposal identifiers are unique and every `ARO-NNNN` reference must resolve —
 enforced by `Scripts/check-proposals.py`, which runs in CI. When citing a GitLab

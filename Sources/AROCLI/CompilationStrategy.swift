@@ -80,6 +80,9 @@ struct CompilationStrategy: Sendable {
         #if os(macOS)
         var sign: String? = nil
         var hardenedRuntime: Bool = false
+        /// `xcrun notarytool` keychain profile to submit the signed binary
+        /// under (ARO-0093 §Distributing a macOS binary, GitLab #617).
+        var notarizeProfile: String? = nil
         #endif
     }
 
@@ -302,7 +305,13 @@ struct CompilationStrategy: Sendable {
         }
         #endif
 
-        // Code signing (macOS only)
+        // Code signing (macOS only).
+        //
+        // This is the LAST step that touches the binary, and has to stay that
+        // way: a signature covers the bytes as they were when it was made, so
+        // anything that rewrites them afterwards — `install_name_tool`, `strip`,
+        // the `--dynamic` bundling pass — invalidates it, and Gatekeeper
+        // reports the result as damaged rather than unsigned (GitLab #617).
         #if os(macOS)
         if let signIdentity = request.sign {
             if request.verbose {
@@ -313,9 +322,14 @@ struct CompilationStrategy: Sendable {
                 if request.verbose {
                     print("  Binary signed successfully")
                 }
+                if let profile = request.notarizeProfile {
+                    try notarize(binary: request.binaryPath, profile: profile, verbose: request.verbose)
+                }
             } catch {
                 print("Warning: Code signing failed: \(error)")
             }
+        } else if request.notarizeProfile != nil {
+            print("Warning: --notarize needs --sign; an unsigned binary cannot be notarised.")
         }
         #endif
 
@@ -573,6 +587,62 @@ struct CompilationStrategy: Sendable {
         process.waitUntilExit()
         if process.terminationStatus != 0 {
             throw CodesignError.failed(status: process.terminationStatus)
+        }
+    }
+
+    /// Submit a signed binary to Apple's notary service and wait for the
+    /// verdict (ARO-0093 §Distributing a macOS binary, GitLab #617).
+    ///
+    /// The submission is a zip, because `notarytool` takes an archive and
+    /// because **a bare executable cannot be stapled**: the ticket has nowhere
+    /// to live in a Mach-O. So the zip this writes is the artefact to
+    /// distribute — Gatekeeper on the download side fetches the ticket from
+    /// Apple, which is what makes it run without a quarantine prompt.
+    ///
+    /// Credentials come from a keychain profile the user created once with
+    /// `xcrun notarytool store-credentials`; ARO never sees an Apple ID or an
+    /// app-specific password.
+    private func notarize(binary: URL, profile: String, verbose: Bool) throws {
+        let archive = binary.appendingPathExtension("zip")
+        try? FileManager.default.removeItem(at: archive)
+
+        guard let ditto = ToolResolver.findTool("ditto", fallbackPaths: ["/usr/bin/ditto"]) else {
+            print("Warning: ditto not found; cannot build the notarisation archive.")
+            return
+        }
+        let zip = Process()
+        zip.executableURL = URL(fileURLWithPath: ditto)
+        zip.arguments = ["-c", "-k", "--keepParent", binary.path, archive.path]
+        try zip.run()
+        zip.waitUntilExit()
+        guard zip.terminationStatus == 0 else {
+            print("Warning: could not archive \(binary.lastPathComponent) for notarisation.")
+            return
+        }
+
+        guard let xcrun = ToolResolver.findTool("xcrun", fallbackPaths: ["/usr/bin/xcrun"]) else {
+            print("Warning: xcrun not found; skipping notarisation.")
+            return
+        }
+        if verbose {
+            print("Submitting \(archive.lastPathComponent) to the notary service...")
+        }
+        let submit = Process()
+        submit.executableURL = URL(fileURLWithPath: xcrun)
+        submit.arguments = [
+            "notarytool", "submit", archive.path,
+            "--keychain-profile", profile,
+            "--wait"
+        ]
+        try submit.run()
+        submit.waitUntilExit()
+        if submit.terminationStatus == 0 {
+            print("Notarised. Distribute \(archive.lastPathComponent) — a bare")
+            print("executable cannot be stapled, so the archive is the artefact")
+            print("whose ticket Gatekeeper can find.")
+        } else {
+            print("Warning: notarisation failed (notarytool exited \(submit.terminationStatus)).")
+            print("  `xcrun notarytool log <submission-id> --keychain-profile \(profile)` has the reason.")
         }
     }
 

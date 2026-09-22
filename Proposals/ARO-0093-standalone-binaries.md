@@ -1,4 +1,4 @@
-# ARO-0089: Standalone Binary Contract
+# ARO-0093: Standalone Binary Contract
 
 **Status:** Draft
 **Tracking:** GitLab #450 (epic), #460 (this document), #462 (CI gate)
@@ -22,19 +22,49 @@ build happened to work on the machine that ran it.
 
 ## Per-platform contract
 
-### Linux — *fully static*
+### Linux — *two bars, and both are met*
 
-`aro build --static` produces a binary with **no dynamic
-dependencies at all**. `ldd` prints `not a dynamic executable`.
-It runs on `debian:bookworm-slim` and `alpine` with nothing
-installed.
-
-Achieved through the Swift Static Linux SDK (musl): static libc,
-static Swift runtime, and static archives for the remaining C
-libraries. Full Foundation is not musl-static-safe, which is why
-the runtime moved to `FoundationEssentials` (#450 children 1–3).
+**`--target linux-musl` — fully static.** No dynamic dependencies
+at all; `ldd` prints `not a dynamic executable`, and the binary
+runs on `alpine` or `scratch` with nothing installed. Achieved
+through the Swift Static Linux SDK: static libc, static Swift
+runtime, and static archives for the remaining C libraries. Full
+Foundation is not musl-static-safe, which is why the runtime moved
+to `FoundationEssentials` (#450 children 1–3).
 
 Verification: `Scripts/check-dynamic-deps.sh <binary> --profile static`.
+
+**`--static` on glibc — the C runtime and two libraries.** Swift
+and Foundation are linked in; what remains dynamic is libc, libm,
+libpthread, libdl, libstdc++, libgcc_s, libz and libcurl. It runs
+on `debian:bookworm-slim` with `libcurl4` and `ca-certificates`,
+which is what `docker/runtime/Dockerfile` now is.
+
+This section used to say Foundation could not be part of that,
+and it was wrong (GitLab #600). The claim — repeated into the
+README, `check-dynamic-deps.sh` and two CI jobs — was that
+"Foundation on Linux is dynamic-only … not shipped in
+swift_static". The toolchain ARO builds against ships it:
+
+```
+$ docker run --rm swift:6.3-jammy ls /usr/lib/swift_static/linux
+libFoundation.a  libFoundationEssentials.a  libFoundationInternationalization.a
+libFoundationNetworking.a  libFoundationXML.a  lib_FoundationICU.a
+lib_FoundationCShims.a  lib_FoundationCollections.a  libCoreFoundation.a  libdispatch.a
+```
+
+and the ARO toolchain is itself built `--static-swift-stdlib` while
+importing Foundation everywhere, which is direct proof the archives
+link. The flags were emitted *after* `-Wl,-Bdynamic`; they are
+inside the bracket now, and a `--static` link carries no rpath into
+the build machine's toolchain.
+
+The consequence is that the FoundationEssentials migration is a
+prerequisite for **musl**, not for a standalone glibc build.
+
+Verification: `Scripts/check-dynamic-deps.sh <binary> --profile standalone`,
+and running the output in `debian:bookworm-slim` with no Swift
+installed.
 
 ### macOS — *standalone, not static*
 
@@ -47,13 +77,77 @@ Verification: `Scripts/check-dynamic-deps.sh <binary> --profile static`.
 - **Nothing else.** No Homebrew dylibs, no bundled `@rpath`
   libraries, no third-party dynamic dependencies.
 
-That is the whole contract, and it's the strongest one available.
-The Swift runtime links statically; system frameworks cannot.
+That is the whole contract, and it is the strongest one available.
+
+It used to be stated as "the Swift runtime links statically; system
+frameworks cannot". **The Swift runtime does not link statically on
+macOS, and cannot** (GitLab #601): `swift_static/macosx` in the
+Xcode 26 toolchain holds two `.swiftmodule` files and no archives —
+Apple ships no static Swift runtime for the platform. A built binary
+names eight `/usr/lib/swift/*.dylib` plus a dozen weak overlays, and
+always will.
+
+That is not a weaker contract than it sounds, because on macOS the
+Swift runtime **is** part of the OS. It lives in `/usr/lib/swift`,
+it is present on every installation of a supported version, and
+depending on it is no more of a deployment requirement than
+depending on `libSystem`.
+
+Which makes the other half of the contract load-bearing:
+
+> **system-only dependencies, minimum macOS N.**
+
+The minimum matters because `/usr/lib/swift` differs between
+releases. `aro build` stamps it into `LC_BUILD_VERSION`
+(`-mmacosx-version-min`), derived from the same constant as the
+runtime archive's own deployment target so the two cannot drift —
+an object claiming 14.0 linked against an archive built for 15.0
+advertises a system it may not run on, which is what it did until
+`MacOSDeploymentTarget` replaced the hard-coded triple.
 
 Verification: `Scripts/check-dynamic-deps.sh <binary> --profile standalone`,
-which permits `/usr/lib` and `/System/Library` and fails on
-anything else — including `@rpath` entries, since a relative
-dependency is a file the user has to receive alongside the binary.
+which permits `/usr/lib` and `/System/Library`, fails on anything
+else — including `@rpath` entries, since a relative dependency is a
+file the user has to receive alongside the binary — and prints
+`vtool -show-build` so the minimum OS is part of the record rather
+than only of the prose.
+
+#### Distributing a macOS binary
+
+A binary that reaches a user over the network is quarantined, and
+Gatekeeper refuses it unless it is signed with a Developer ID *and*
+notarised. `aro build` output is ad-hoc signed by the linker
+(`codesign -dv` reports `linker-signed`), which is enough to run
+locally and not enough to ship (GitLab #617).
+
+```bash
+# once, per machine
+xcrun notarytool store-credentials aro-notary \
+    --apple-id you@example.com --team-id TEAMID --password <app-specific>
+
+aro build ./MyApp --sign "Developer ID Application: You (TEAMID)" \
+                  --notarize aro-notary
+```
+
+- `--sign` **implies the hardened runtime.** Notarisation rejects a
+  binary without it, so a Developer ID signature that cannot be
+  notarised is a signature nobody can use. `--hardened-runtime`
+  remains as an opt-in for the ad-hoc case, where it means nothing.
+- `--notarize <profile>` zips the signed binary, submits it with
+  `xcrun notarytool submit --wait`, and reports the verdict.
+  Credentials come from a keychain profile; ARO never sees an Apple
+  ID or an app-specific password.
+- **A bare executable cannot be stapled.** A Mach-O has nowhere to
+  put the ticket, so the artefact to distribute is the `.zip` the
+  submission produced (or a `.dmg`/`.pkg` you build around it) —
+  Gatekeeper fetches the ticket from Apple for a notarised binary
+  it has never seen, and a stapled archive additionally works
+  offline.
+- Signing is the **last** step that touches the binary, and has to
+  stay that way: a signature covers the bytes as they were, so a
+  later `install_name_tool`, `strip`, or `--dynamic` bundling pass
+  invalidates it — and Gatekeeper reports an invalidated signature
+  as *damaged*, which is a worse diagnostic than *unsigned*.
 
 ### Windows — *static CRT, dynamic Swift runtime*
 
