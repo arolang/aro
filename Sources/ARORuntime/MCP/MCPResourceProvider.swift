@@ -54,7 +54,7 @@ public actor MCPResourceProvider {
         }
 
         // Current directory (for development)
-        candidates.append(FileManager.default.currentDirectoryPath)
+        candidates.append(AROWorkingDirectory.base)
 
         for candidate in candidates {
             let proposalsPath = (candidate as NSString).appendingPathComponent("Proposals")
@@ -351,6 +351,7 @@ public actor MCPResourceProvider {
 
         let relevantFiles = files.filter {
             $0.hasSuffix(".aro") || $0 == "openapi.yaml" || $0 == "aro.yaml"
+                || $0.hasSuffix(".aroproject")
         }
 
         var combinedText = "# Example: \(name)\n\n"

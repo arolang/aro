@@ -27,6 +27,13 @@
 //     error-collecting diagnostics bag.
 //   - Subsequent analyzers never throw; they refine the
 //     diagnostics in the same bag.
+//   - The static convenience has two forms (GitLab #543):
+//     `Parser.parse(source, diagnostics:)` recovers, as above;
+//     `Parser.parse(source)` throws instead, because a caller with
+//     no collector cannot otherwise tell a file that failed to
+//     parse from a file with no feature sets — both are a Program
+//     with zero feature sets, and reading a broken file as empty is
+//     how a graph diff once reported 144 feature sets rewritten.
 //
 // ------------------------------------------------------------
 // TokenKind dispatch map (#337)
@@ -56,7 +63,7 @@
 //   - `parseActionVerb`        verb-shaped token → Action
 //   - `isExpressionStart` / `isSinkSyntaxStart` / `isLiteralToken`
 //                              token → Bool predicates
-//   - `parseWhereClause`       token → WhereOperator
+//   - `parseWherePredicate`    token → WhereOperator
 //   - `parseLiteralValue`      literal token → LiteralValue
 //   - `parseAggregationIfPresent` name → AggregationType
 //   - `parseRequireStatement`  source name → RequireSource
@@ -77,7 +84,13 @@ public final class Parser {
     private let tokens: [Token]
     private var current: Int = 0
     private let diagnostics: DiagnosticCollector
-    
+
+    /// True while a where-condition is being parsed, where a trailing
+    /// `default` belongs to the query modifier (ARO-0018) rather than to the
+    /// expression-level defaulting operator (GitLab #547).
+    fileprivate var defaultOperatorSuppressed = false
+
+
     // MARK: - Initialization
     
     public init(tokens: [Token], diagnostics: DiagnosticCollector = DiagnosticCollector()) {
@@ -206,7 +219,32 @@ public final class Parser {
         // `parseIdentifierSequence` collapses the header to "Action takes<field>" or
         // "Action takes<field:Type>" — the angle-bracket suffix logic concatenates
         // tokens between `<` and `>` without spaces. Recover the structured form here.
-        let (activity, userActionTakesField, userActionTakesType) = Self.splitUserActionHeader(rawActivity)
+        var (activity, userActionTakesField, userActionTakesType) = Self.splitUserActionHeader(rawActivity)
+
+        // ARO-0047: `Application-Start` uses the same `takes` spelling to declare
+        // the positional command-line arguments it reads (GitLab #857). One
+        // header form, two meanings, because the declaration is the same thing
+        // in both: the inputs this unit is called with.
+        var positionalParameters: [String] = []
+        if name == "Application-Start" {
+            let (bare, positionals) = Self.splitTakesHeader(rawActivity)
+            positionalParameters = positionals.map(\.name)
+            // The clause is a declaration, not part of the activity's name.
+            if !positionals.isEmpty { activity = bare }
+        } else if activity != "Action" {
+            // A `takes` clause anywhere else is a header the runtime will not
+            // read. Saying so is better than binding nothing at run time.
+            let (_, stray) = Self.splitTakesHeader(rawActivity)
+            if !stray.isEmpty {
+                diagnostics.error(
+                    "`takes` is not read on '\(name): \(activity)'",
+                    at: startToken.span.start,
+                    hints: ["`takes` declares the inputs of an `Action` (ARO-0081) or the "
+                            + "positional command-line arguments of `Application-Start` "
+                            + "(ARO-0047); nothing else reads it"]
+                )
+            }
+        }
 
         try expect(.rightParen, message: "')'")
 
@@ -247,6 +285,7 @@ public final class Parser {
             whenCondition: whenCondition,
             userActionTakesField: userActionTakesField,
             userActionTakesType: userActionTakesType,
+            positionalParameters: positionalParameters,
             span: startToken.span.merged(with: endToken.span)
         )
     }
@@ -258,18 +297,47 @@ public final class Parser {
     /// form and rejects malformed `takes` clauses without affecting non-Action
     /// activities (which pass through unchanged).
     static func splitUserActionHeader(_ raw: String) -> (activity: String, takes: String?, type: String?) {
-        let prefix = "Action takes<"
-        if raw.hasPrefix(prefix), raw.hasSuffix(">") {
-            let inner = String(raw.dropFirst(prefix.count).dropLast())
-            if let colonIdx = inner.firstIndex(of: ":") {
-                let field = String(inner[..<colonIdx]).trimmingCharacters(in: .whitespaces)
-                let typeName = String(inner[inner.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
-                return ("Action", field.isEmpty ? nil : field, typeName.isEmpty ? nil : typeName)
-            }
-            let field = inner.trimmingCharacters(in: .whitespaces)
-            return ("Action", field.isEmpty ? nil : field, nil)
+        let (activity, fields) = splitTakesHeader(raw)
+        guard activity == "Action", let first = fields.first else {
+            return (raw, nil, nil)
         }
-        return (raw, nil, nil)
+        // ARO-0081 gives an Action exactly one positional; the multi-field
+        // spelling belongs to `Application-Start` (ARO-0047). Take the first
+        // and leave the rest to the header check in `parseFeatureSet`.
+        return ("Action", first.name, first.type)
+    }
+
+    /// A `takes` field: its name, and the optional `: Type` annotation.
+    struct TakesField: Equatable {
+        let name: String
+        let type: String?
+    }
+
+    /// Split a collapsed header into its activity and its `takes` fields.
+    ///
+    /// `parseIdentifierSequence` collapses `Crawler takes <url> <depth: Integer>`
+    /// to `"Crawler takes<url>,<depth:Integer>"` — angle groups lose their
+    /// spaces and are joined with commas. This restores the structured form.
+    /// A header with no `takes` clause passes through with an empty field list.
+    static func splitTakesHeader(_ raw: String) -> (activity: String, fields: [TakesField]) {
+        guard let range = raw.range(of: " takes<"), raw.hasSuffix(">") else {
+            return (raw, [])
+        }
+        let activity = String(raw[raw.startIndex..<range.lowerBound])
+        let inner = String(raw[range.upperBound...].dropLast())
+        let fields: [TakesField] = inner.components(separatedBy: ">,<").compactMap { part in
+            let trimmed = part.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { return nil }
+            guard let colonIdx = trimmed.firstIndex(of: ":") else {
+                return TakesField(name: trimmed, type: nil)
+            }
+            let field = String(trimmed[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+            let typeName = String(trimmed[trimmed.index(after: colonIdx)...])
+                .trimmingCharacters(in: .whitespaces)
+            guard !field.isEmpty else { return nil }
+            return TakesField(name: field, type: typeName.isEmpty ? nil : typeName)
+        }
+        return (activity, fields)
     }
     
     // MARK: - Statement Parsing
@@ -297,6 +365,7 @@ public final class Parser {
     /// keyword or `.preposition(.for)`.
     private static let statementDispatch: [(match: TokenKind, parse: StatementParselet)] = [
         (.match,             { try $0.parseMatchStatement() }),               // ARO-0004
+        (.when,              { try $0.parseWhenBlock() }),                     // GitLab #516
         (.for,               { try $0.parseForOrRangeLoop() }),               // ARO-0005 / ARO-0072
         (.preposition(.for), { try $0.parseForOrRangeLoop() }),
         (.parallel,          { try $0.parseParallelForEachLoop() }),
@@ -643,14 +712,12 @@ public final class Parser {
         if shouldParseExpression && !isObjectPattern() {
             let expression = try parseExpression()
 
-            // Time-unit suffix for duration literals
-            let timeUnits: Set<String> = [
-                "second", "seconds", "s",
-                "minute", "minutes", "min",
-                "hour", "hours", "h",
-                "millisecond", "milliseconds", "ms"
-            ]
-            if (prep == .with || prep == .for), case .identifier(let unit) = peek().kind, timeUnits.contains(unit) {
+            // Time-unit suffix for duration literals (GitLab #502).
+            // The vocabulary lives in DurationUnitCatalog so the
+            // parser, SleepAction and the check-time lint cannot
+            // drift apart. `300ms` lexes as `300` + `ms`, so the
+            // spaced and unspaced spellings arrive here identically.
+            if (prep == .with || prep == .for), case .identifier(let unit) = peek().kind, DurationUnitCatalog.isUnit(unit) {
                 advance()
                 return (QualifiedNoun(base: unit, specifiers: [], span: previous().span), expression)
             }
@@ -692,9 +759,11 @@ public final class Parser {
         var withExpression: (any Expression)? = nil
         var toExpression: (any Expression)? = nil
         var againstExpression: (any Expression)? = nil
-        var whereClause: WhereClause? = nil
+        var whereCondition: WhereCondition? = nil
         var byClause: ByClause? = nil
         var defaultValue: (any Expression)? = nil
+        var matchingPattern: (any Expression)? = nil
+        var recursive = false
         var whenCondition: (any Expression)? = nil
 
         // `Map the <names> from the <users> with name.` — the field
@@ -756,7 +825,7 @@ public final class Parser {
         // where clause (ARO-0018)
         if check(.where) {
             advance()
-            whereClause = try parseWhereClause()
+            whereCondition = try parseWhereCondition()
         }
 
         // by clause (ARO-0037)
@@ -772,10 +841,21 @@ public final class Parser {
                 // `by <var>` — the pattern is whatever string the variable
                 // resolves to at runtime; lets data files drive Split/Group.
                 advance()
-                guard case .identifier(let name) = peek().kind else {
+                guard case .identifier(var name) = peek().kind else {
                     throw ParserError.unexpectedToken(expected: "identifier inside <…> after 'by'", got: peek())
                 }
                 advance()
+                // Hyphenated names — `by <field-name>` (GitLab #491); the
+                // single-identifier parse rejected what every other <…>
+                // position accepts.
+                while check(.hyphen) {
+                    advance()
+                    guard case .identifier(let segment) = peek().kind else {
+                        throw ParserError.unexpectedToken(expected: "identifier after '-' in 'by <…>'", got: peek())
+                    }
+                    advance()
+                    name += "-" + segment
+                }
                 try expect(.rightAngle, message: "Expected '>' after variable name in 'by <…>'")
                 byClause = ByClause(
                     pattern: "",
@@ -786,6 +866,48 @@ public final class Parser {
             } else {
                 throw ParserError.unexpectedToken(expected: "regex literal, string literal, or <var> after 'by'", got: peek())
             }
+
+            // Trailing sort order — `by <score> descending` (ARO-0002
+            // §Ordering, GitLab #491). Only these two words are consumed;
+            // anything else stays for the clauses that follow.
+            if case .identifier(let word) = peek().kind,
+               let order = SortOrder(rawValue: word),
+               let clause = byClause {
+                advance()
+                byClause = ByClause(
+                    pattern: clause.pattern,
+                    flags: clause.flags,
+                    span: clause.span.merged(with: previous().span),
+                    isFieldName: clause.isFieldName,
+                    variableName: clause.variableName,
+                    order: order
+                )
+            }
+        }
+
+        // matching clause (ARO-0036 §6.2, GitLab #518) — the glob filter on a
+        // directory listing: `List the <exports> from the <directory: out>
+        // matching "*.csv".`  `matching` is not a reserved word, so it is
+        // recognised positionally, exactly like `default` below; a variable
+        // (`matching <pattern>`) works because the glob is parsed as an
+        // expression rather than a bare literal.
+        if case .identifier(let kw) = peek().kind, kw == "matching" {
+            advance()
+            guard isExpressionStart(peek()) else {
+                throw ParserError.unexpectedToken(
+                    expected: "glob pattern after 'matching' — a string like \"*.csv\" or a <variable>",
+                    got: peek())
+            }
+            matchingPattern = try parseExpression()
+        }
+
+        // trailing `recursively` (ARO-0036 §6.3) — the spelling the proposal
+        // documents next to `matching`, and the one people write after it:
+        // `… matching "*_test.aro" recursively.`  The older qualifier form
+        // (`List the <all: recursively> from …`) still works.
+        if case .identifier(let kw) = peek().kind, kw == "recursively" {
+            advance()
+            recursive = true
         }
 
         // default clause (ARO-0072)
@@ -802,10 +924,12 @@ public final class Parser {
 
         return AROClauses(
             queryModifiers: QueryModifiers(
-                whereClause: whereClause,
+                whereCondition: whereCondition,
                 aggregation: aggregation,
                 byClause: byClause,
-                defaultValue: defaultValue
+                defaultValue: defaultValue,
+                matchingPattern: matchingPattern,
+                recursive: recursive
             ),
             rangeModifiers: RangeModifiers(
                 toClause: toExpression,
@@ -846,16 +970,16 @@ public final class Parser {
     }
 
     /// Check if the current token starts sink syntax
-    /// Sink syntax: <Log> "message" or <Log> <data> (without preceding article)
+    /// Sink syntax: `Log "message"` or `Log <data>` (without preceding article)
     private func isSinkSyntaxStart(_ token: Token) -> Bool {
         // Sink syntax starts with:
-        // 1. String literal: <Log> "message"
-        // 2. Numeric literal: <Log> 42
+        // 1. String literal: `Log "message"`
+        // 2. Numeric/boolean/nil literal: `Log 42`, `Log true` (GitLab #512)
         // 3. Object/array literal: <Log> { key: value } or <Log> [1, 2, 3]
         // 4. Variable reference (without article): <Log> <data>
         //    Note: Standard syntax has article: <Log> the <result>
         switch token.kind {
-        case .stringLiteral, .intLiteral, .floatLiteral:
+        case .stringLiteral, .intLiteral, .floatLiteral, .true, .false, .nil, .null:
             return true
         case .leftBrace, .leftBracket:
             return true
@@ -887,11 +1011,111 @@ public final class Parser {
             // Look ahead: < identifier : ... > means system object
             if case .identifier = peekAt(1)?.kind,
                case .colon = peekAt(2)?.kind {
+                // GitLab #496: unless the reference is the first operand of an
+                // expression. `from <item: qty> * <item: price>` used to capture
+                // `<item: qty>` as the object noun and then die on the operator
+                // ("Expected '.', but got *") — forcing an Extract per operand.
+                // The expression grammar already parses qualified nouns (it is
+                // what string interpolation uses), so when the token after the
+                // reference's closing '>' is a binary operator, route there.
+                if qualifiedRefStartsExpression() {
+                    return false
+                }
                 return true
             }
         }
         // Case 4: <...> without article and no colon = expression (not object)
         return false
+    }
+
+    /// GitLab #496: decides whether a qualified variable reference in object
+    /// position (`<item: qty>`) is really the first operand of an expression.
+    ///
+    /// Scans from the current `<` to its matching `>` (angle depth tracks
+    /// generic type parameters like `List<User>` inside the qualifier) and
+    /// inspects the token that follows. A binary operator there means the
+    /// statement is `... from <a: x> * <b: y> ...` — an expression — rather
+    /// than a system-object noun. Angle-bracket comparisons (`<`, `>`) are
+    /// deliberately absent from the operator set: they are ambiguous with
+    /// variable references, matching how bare-identifier operands already
+    /// behave (`infixPrecedence` refuses them before an identifier too).
+    ///
+    /// The scan is bounded: qualifier contents are short (identifiers, dots,
+    /// chains, string literals, generic parameters). An unclosed reference
+    /// falls back to the object interpretation — the standard path then
+    /// reports its usual, well-tested error.
+    private func qualifiedRefStartsExpression() -> Bool {
+        guard check(.leftAngle) else { return false }
+        var depth = 0
+        var index = current
+        let limit = min(tokens.count, current + 64)
+        while index < limit {
+            switch tokens[index].kind {
+            case .leftAngle, .lessThan:
+                depth += 1
+            case .rightAngle, .greaterThan:
+                depth -= 1
+                if depth == 0 {
+                    guard index + 1 < tokens.count else { return false }
+                    switch tokens[index + 1].kind {
+                    case .plus, .minus, .hyphen, .star, .slash, .percent,
+                         .plusPlus, .equalEqual, .bangEqual, .lessEqual,
+                         .greaterEqual, .and, .or, .contains, .matches:
+                        return true
+                    // `<params: count> default 3` is an expression, not an
+                    // object with a query modifier (GitLab #547): read as an
+                    // object it bound the whole record and dropped the
+                    // fallback, which is the misbehaviour #547 reported.
+                    // Inside a where-condition `default` still belongs to the
+                    // query (ARO-0018), and there the operator is suppressed.
+                    //
+                    // Framework objects stay objects. `<file: "notes.md">` is
+                    // an *address* an action resolves, not a value an
+                    // expression can read, so routing `Read the <c> from the
+                    // <file: "x"> default "y".` through the expression grammar
+                    // would find no variable called `file` and hand back the
+                    // default every time — a silent wrong answer, the very
+                    // thing #547 is about. `parameter` and `env` are the
+                    // exceptions: both evaluators resolve them, so a missing
+                    // `--port` really is an absent value.
+                    case .identifier("default"):
+                        guard !defaultOperatorSuppressed else { return false }
+                        let base = qualifiedRefBase().lowercased()
+                        return !SystemObjectCatalog.isSystemObject(base)
+                            || SystemObjectCatalog.isValueBearing(base)
+                    default:
+                        return false
+                    }
+                }
+            default:
+                break
+            }
+            index += 1
+        }
+        return false
+    }
+
+    /// The base name of the `<base: qualifier>` reference at the current `<`,
+    /// hyphenated segments joined (`user-repository`), or "" when the tokens
+    /// do not form one. Used to ask `SystemObjectCatalog` what kind of thing
+    /// the reference names.
+    private func qualifiedRefBase() -> String {
+        guard check(.leftAngle) else { return "" }
+        var index = current + 1
+        var base = ""
+        while index < tokens.count {
+            if case .identifier(let part) = tokens[index].kind {
+                base += part
+                index += 1
+                if index < tokens.count, case .hyphen = tokens[index].kind {
+                    base += "-"
+                    index += 1
+                    continue
+                }
+            }
+            break
+        }
+        return base
     }
 
     /// Check if the token is a literal value
@@ -920,6 +1144,8 @@ public final class Parser {
         case "avg": aggType = .avg
         case "min": aggType = .min
         case "max": aggType = .max
+        case "first": aggType = .first
+        case "last": aggType = .last
         default: aggType = nil
         }
 
@@ -946,14 +1172,100 @@ public final class Parser {
         return AggregationClause(type: type, field: field, span: startSpan.merged(with: endSpan))
     }
 
-    /// Parses where clause: <field> is "value" or <field> > 1000
-    private func parseWhereClause() throws -> WhereClause {
+    /// Parses a where condition per ARO-0018 §7 (GitLab #498):
+    ///
+    ///     predicate     = predicate_or ;
+    ///     predicate_or  = predicate_and , { "or" , predicate_and } ;
+    ///     predicate_and = predicate_atom , { "and" , predicate_atom } ;
+    ///     predicate_atom = comparison | "(" , predicate , ")" ;
+    ///
+    /// `and` binds tighter than `or`, so `a or b and c` reads as
+    /// `a or (b and c)` — same precedence as the expression grammar.
+    private func parseWhereCondition() throws -> WhereCondition {
+        // A `default` after a where-condition is the query modifier
+        // (`… where <id> is 5 default "none".`), never the expression-level
+        // defaulting operator — otherwise the predicate's value would swallow
+        // it and `_default_value_` would never be bound (GitLab #547).
+        let previouslySuppressed = defaultOperatorSuppressed
+        defaultOperatorSuppressed = true
+        defer { defaultOperatorSuppressed = previouslySuppressed }
+
+        var left = try parseWhereAndCondition()
+        while check(.or) {
+            advance()
+            let right = try parseWhereAndCondition()
+            left = .or(left, right)
+        }
+        return left
+    }
+
+    private func parseWhereAndCondition() throws -> WhereCondition {
+        var left = try parseWhereAtom()
+        while check(.and) {
+            advance()
+            let right = try parseWhereAtom()
+            left = .and(left, right)
+        }
+        return left
+    }
+
+    private func parseWhereAtom() throws -> WhereCondition {
+        // Parenthesized group: where (<a> is 1 or <b> is 2) and <c> is 3
+        if check(.leftParen) {
+            advance()
+            let grouped = try parseWhereCondition()
+            try expect(.rightParen, message: "')' to close the parenthesized where condition")
+            return grouped
+        }
+        return try parseWherePredicate()
+    }
+
+    /// Parses one comparison: <field> is "value" or <field> > 1000.
+    ///
+    /// The value expression is parsed *above* the logical operators
+    /// (`parsePrecedence(.and)`), so a following `and`/`or` starts the
+    /// next predicate instead of being swallowed into the value — that
+    /// swallowing is exactly what turned
+    /// `where <status> == "paid" and <qty> > 2` into a runtime
+    /// "Undefined variable: qty" (GitLab #498). A value that really is
+    /// a logical expression can still be written in parentheses.
+    ///
+    /// `between lo and hi` (ARO-0018 §2.1) desugars right here into
+    /// `field >= lo and field <= hi` — the runtime never sees it.
+    ///
+    /// The field may be written `<status>` or bare `status` (ARO-0018
+    /// §7, GitLab #545). Every proposal has printed the bare spelling
+    /// for years — ARO-0019 §2.1, ARO-0003, ARO-0006's whole worked
+    /// example — while the parser demanded the brackets, so the
+    /// documented examples did not parse. A where clause's left-hand
+    /// side is a field of the row being tested and nothing else, so
+    /// there is nothing for a bare name to be confused with here.
+    private func parseWherePredicate() throws -> WhereCondition {
         let startSpan = peek().span
 
-        // Parse field: <field>
-        try expect(.leftAngle, message: "'<'")
-        let field = try parseCompoundIdentifier()
-        try expect(.rightAngle, message: "'>'")
+        // Parse field: <field> or bare field (GitLab #545)
+        let field = try parseWhereFieldReference()
+
+        // between: desugared into two predicates on the same field
+        if case .identifier(let word) = peek().kind, word.lowercased() == "between" {
+            advance()
+            let low = try parsePrecedence(.and)
+            guard check(.and) else {
+                throw ParserError.unexpectedToken(
+                    expected: "'and' between the lower and upper bound of 'between'",
+                    got: peek()
+                )
+            }
+            advance()
+            let high = try parsePrecedence(.and)
+            let lowClause = WhereClause(
+                field: field, op: .greaterEqual, value: low,
+                span: startSpan.merged(with: low.span))
+            let highClause = WhereClause(
+                field: field, op: .lessEqual, value: high,
+                span: startSpan.merged(with: high.span))
+            return .and(.predicate(lowClause), .predicate(highClause))
+        }
 
         // Parse operator
         let op: WhereOperator
@@ -1004,6 +1316,12 @@ public final class Parser {
         case .in:
             advance()
             op = .in
+        case .identifier(let word) where word.lowercased() == "starts"
+                                      || word.lowercased() == "ends":
+            let isStarts = word.lowercased() == "starts"
+            advance()
+            try expectPreposition(.with, message: "'with' after '\(word)'")
+            op = isStarts ? .startsWith : .endsWith
         case .not:
             advance()
             // Must be followed by 'in' for "not in"
@@ -1014,13 +1332,50 @@ public final class Parser {
                 throw ParserError.unexpectedToken(expected: "'in' after 'not' in where clause", got: peek())
             }
         default:
-            throw ParserError.unexpectedToken(expected: "comparison operator (is, =, <, >, <=, >=, !=, contains, matches, in, not in)", got: peek())
+            throw ParserError.unexpectedToken(expected: "comparison operator (is, =, <, >, <=, >=, !=, contains, matches, starts with, ends with, in, not in, between) after <\(field)> in where clause", got: peek())
         }
 
-        // Parse value expression
-        let value = try parseExpression()
+        // Parse value expression — stops before and/or (see doc comment)
+        let value = try parsePrecedence(.and)
 
-        return WhereClause(field: field, op: op, value: value, span: startSpan.merged(with: value.span))
+        return .predicate(WhereClause(field: field, op: op, value: value, span: startSpan.merged(with: value.span)))
+    }
+
+    /// Parses a where-clause field reference — ARO-0018 §7's
+    /// `field_reference`, in either spelling (GitLab #545):
+    ///
+    ///     field_reference = "<" , field_name , ">" | field_name ;
+    ///
+    /// `where <status> is "active"` and `where status is "active"` are
+    /// the same clause and produce the same `WhereClause`, so the
+    /// interpreter and the compiled binary — which bind the identical
+    /// tree through `ModifierBinder` — cannot disagree about them.
+    ///
+    /// Hyphenated names work bare too (`where customer-id = <id>`):
+    /// outside a number, `-` always lexes as `.hyphen`, so the same
+    /// `parseCompoundIdentifier` serves both spellings.
+    ///
+    /// This bare form is confined to the ARO-0018 where clause, whose
+    /// left-hand side can only ever be a field of the row under test.
+    /// The `where` that guards a `for each` header, a `match` case, or
+    /// a feature-set header is an ordinary boolean *expression*, where
+    /// a bare name would be a variable reference rather than a field —
+    /// those stay angle-only.
+    private func parseWhereFieldReference() throws -> String {
+        if check(.leftAngle) {
+            advance()
+            let field = try parseCompoundIdentifier()
+            try expect(.rightAngle, message: "'>'")
+            return field
+        }
+
+        guard peek().kind.isIdentifierLike else {
+            throw ParserError.unexpectedToken(
+                expected: "a field name in the where clause — `<status>` or `status`",
+                got: peek()
+            )
+        }
+        return try parseCompoundIdentifier()
     }
 
     /// Parses a literal value (string, number, boolean, null, regex)
@@ -1049,7 +1404,7 @@ public final class Parser {
             advance()
             return .null
         case .leftBracket:
-            return try parseArrayLiteral()
+            return try parseArrayLiteralValue()
         case .leftBrace:
             return try parseObjectLiteral()
         default:
@@ -1057,8 +1412,8 @@ public final class Parser {
         }
     }
 
-    /// Parses: "[" [ literal { "," literal } ] "]"
-    private func parseArrayLiteral() throws -> LiteralValue {
+    /// Parses: "[" [ literal { "," literal } ] "]" — the literal form.
+    private func parseArrayLiteralValue() throws -> LiteralValue {
         try expect(.leftBracket, message: "'['")
         var elements: [LiteralValue] = []
 
@@ -1116,6 +1471,27 @@ public final class Parser {
         return .object(fields)
     }
 
+    /// Continues a key that began with `first`, absorbing `-word` runs.
+    ///
+    /// `{ created-at: … }` is one key, not a subtraction (GitLab #579, #583),
+    /// and any word-shaped token may follow the hyphen — keywords included,
+    /// since a field named `order` or `from` is perfectly ordinary JSON. Both
+    /// the literal form (`parseObjectField`) and the expression form
+    /// (`parseMapEntry`) carried their own copy of this loop.
+    private func parseHyphenatedKey(startingWith first: String) throws -> String {
+        var key = first
+        while check(.hyphen) {
+            advance() // consume hyphen
+            key += "-"
+            if peek().isWordShaped {
+                key += advance().lexeme
+            } else {
+                throw ParserError.unexpectedToken(expected: "identifier after hyphen", got: peek())
+            }
+        }
+        return key
+    }
+
     /// Parses: key ":" value
     /// Key can be: identifier, identifier-identifier-..., or string literal
     private func parseObjectField() throws -> (String, LiteralValue) {
@@ -1126,18 +1502,7 @@ public final class Parser {
             key = s
         } else if case .identifier(let name) = peek().kind {
             advance()
-            key = name
-            // Handle hyphenated keys: customer-name, order-id, etc.
-            while check(.hyphen) {
-                advance() // consume hyphen
-                key += "-"
-                if case .identifier(let nextPart) = peek().kind {
-                    advance()
-                    key += nextPart
-                } else {
-                    throw ParserError.unexpectedToken(expected: "identifier after hyphen", got: peek())
-                }
-            }
+            key = try parseHyphenatedKey(startingWith: name)
         } else {
             throw ParserError.unexpectedToken(expected: "field name", got: peek())
         }
@@ -1160,12 +1525,21 @@ public final class Parser {
         try expect(.leftAngle, message: "'<'")
         let internalVariable = try parseCompoundIdentifier()
         try expect(.rightAngle, message: "'>'")
-        
+
+        // Trailing `when` guard, the same clause action statements take
+        // (GitLab #830 item 14).
+        var whenCondition: (any Expression)?
+        if check(.when) {
+            advance()
+            whenCondition = try parseExpression()
+        }
+
         let endToken = try expectStatementTerminator()
-        
+
         return PublishStatement(
             externalName: externalName,
             internalVariable: internalVariable,
+            statementGuard: StatementGuard(condition: whenCondition),
             span: startToken.span.merged(with: endToken.span)
         )
     }
@@ -1218,6 +1592,38 @@ public final class Parser {
     // MARK: - Match Statement Parsing (ARO-0004)
 
     /// Parses: "match" "<" subject ">" "{" { case_clause } [ otherwise_clause ] "}"
+    /// Parses: `when` condition `{` { statement } `}`
+    ///
+    /// The suffix form (`Log … when <x> is <y>.`) is parsed inside a
+    /// statement and is untouched; this is the block spelling the
+    /// Language Guide uses when several statements share a condition.
+    private func parseWhenBlock() throws -> Statement {
+        // `When the <len> from the <get-length>.` is ARO-0015's test
+        // statement, where `When` is the action verb — not a guarded
+        // block. An article can only follow the verb; a block's
+        // condition starts with `<`, an identifier, a literal, `(` or
+        // `not`. Checking that one token keeps both spellings, which
+        // is what the Given/When/Then suites depend on.
+        if case .article = peekAt(1)?.kind {
+            return try parseAROStatement()
+        }
+        let startToken = try expect(.when, message: "'when'")
+        let condition = try parseExpression()
+        try expect(.leftBrace, message: "'{' to open the when block")
+
+        var body: [Statement] = []
+        while !check(.rightBrace) && !isAtEnd {
+            body.append(try parseStatement())
+        }
+        let endToken = try expect(.rightBrace, message: "'}' to close the when block")
+
+        return WhenStatement(
+            condition: condition,
+            body: body,
+            span: startToken.span.merged(with: endToken.span)
+        )
+    }
+
     private func parseMatchStatement() throws -> MatchStatement {
         let startToken = try expect(.match, message: "'match'")
 
@@ -1367,11 +1773,31 @@ public final class Parser {
             try expect(.rightAngle, message: "'>'")
         }
 
-        // Parse collection: in <collection>
+        // Parse collection: `in <collection>` or `in <expression>` (GitLab #519).
+        //
+        // The noun form is tried first and kept whenever the header ends right
+        // after it, because only a name can carry specifiers (<team: members>)
+        // and reach the lazy-stream iteration path (ARO-0051). Anything else —
+        // a list literal, a parenthesised expression, `<a>.field`, `<a> + <b>` —
+        // rewinds and re-parses the whole slot as an expression, so a quick loop
+        // no longer needs a Create first.
         try expect(.in, message: "'in'")
-        try expect(.leftAngle, message: "'<'")
-        let collection = try parseQualifiedNoun()
-        try expect(.rightAngle, message: "'>'")
+        var collection: QualifiedNoun? = nil
+        var collectionExpression: (any Expression)? = nil
+        let collectionStart = current
+        if check(.leftAngle) {
+            advance()
+            let noun = try parseQualifiedNoun()
+            try expect(.rightAngle, message: "'>'")
+            if forEachHeaderEndsHere(isParallel: isParallel) {
+                collection = noun
+            } else {
+                current = collectionStart
+            }
+        }
+        if collection == nil {
+            collectionExpression = try parseExpression()
+        }
 
         // Parse optional concurrency limit (only for parallel): with <concurrency: N>
         var concurrency: Int? = nil
@@ -1408,16 +1834,41 @@ public final class Parser {
         }
         let endToken = try expect(.rightBrace, message: "'}'")
 
+        if let collection {
+            return ForEachLoop(
+                itemVariable: itemVariable,
+                indexVariable: indexVariable,
+                collection: collection,
+                filter: filter,
+                isParallel: isParallel,
+                concurrency: concurrency,
+                body: body,
+                span: startToken.span.merged(with: endToken.span)
+            )
+        }
         return ForEachLoop(
             itemVariable: itemVariable,
             indexVariable: indexVariable,
-            collection: collection,
+            // Safe: `collectionExpression` is assigned whenever `collection` is nil.
+            collectionExpression: collectionExpression!,
             filter: filter,
             isParallel: isParallel,
             concurrency: concurrency,
             body: body,
             span: startToken.span.merged(with: endToken.span)
         )
+    }
+
+    /// Whether the for-each header is complete at the current token — i.e. what
+    /// was just parsed as `<noun>` really was the whole collection slot.
+    ///
+    /// `with` only ends the header for a parallel loop, where it introduces the
+    /// concurrency clause; on a sequential loop it can only be an operator-ish
+    /// continuation, so the slot is re-read as an expression.
+    private func forEachHeaderEndsHere(isParallel: Bool) -> Bool {
+        if check(.leftBrace) || check(.where) { return true }
+        if isParallel && check(.preposition(.with)) { return true }
+        return false
     }
 
     // MARK: - While Loop Parsing (ARO-0002 extension, GitLab #131)
@@ -1721,15 +2172,49 @@ public final class Parser {
 
     /// Parses: identifier { "-" identifier }
     private func parseCompoundIdentifier() throws -> String {
-        var result = try expectIdentifier(message: "identifier").lexeme
-        
+        // A reserved word is a word again inside a hyphenated name.
+        //
+        // The segments were each required to be a plain identifier, so any
+        // segment that lexed as a keyword or preposition was a parse error
+        // wherever the name appeared: `<content-type>`, `<with-tax>`,
+        // `<tax-with>`, `<from-date>`, `<by-age>`, `{ created-at: … }`,
+        // `<request: headers.Content-Type>` (GitLab #579, #583). Meanwhile
+        // `taxed-price` and `user-email-address` were fine, so the rule was
+        // not discoverable by trying a few names.
+        //
+        // Nothing is ambiguous here. **After a hyphen** no clause can begin —
+        // only the rest of the name — so any word is taken verbatim. That is
+        // what makes `created-at`, `valid-from` and `Content-Type` reachable,
+        // and the header case has no workaround by renaming: the name is
+        // chosen by whoever produced the data.
+        var result = try parseNameSegment(isFirst: true, message: "identifier").lexeme
+
         while check(.hyphen) {
             advance()
             result += "-"
-            result += try expectIdentifier(message: "identifier after '-'").lexeme
+            result += try parseNameSegment(isFirst: false, message: "identifier after '-'").lexeme
         }
-        
+
         return result
+    }
+
+    /// One segment of a possibly-hyphenated name.
+    ///
+    /// After a hyphen, every word-shaped token is accepted — a keyword there
+    /// is part of the name, not the start of a clause.
+    ///
+    /// For the **first** segment a reserved word is accepted only when a
+    /// hyphen follows it, which is the one token of lookahead that tells
+    /// `<with-tax>` (a name) from `with` (a preposition opening a clause). So
+    /// `with` alone still lexes and parses exactly as it did.
+    private func parseNameSegment(isFirst: Bool, message: String) throws -> Token {
+        if !isFirst, peek().isWordShaped {
+            return advance()
+        }
+        if isFirst, peek().isWordShaped, peekAt(1)?.kind == .hyphen {
+            return advance()
+        }
+        return try expectIdentifier(message: message)
     }
     
     /// Parses space-separated compound identifiers as a single string
@@ -1753,10 +2238,21 @@ public final class Parser {
                 }
             }
 
-            // Handle angle bracket filter suffix (e.g., StateObserver<draft_to_placed>)
-            if check(.leftAngle) || check(.lessThan) {
+            // Handle angle bracket filter suffix (e.g., StateObserver<draft_to_placed>).
+            //
+            // Repeats, so a header may carry several: `Application-Start`
+            // declares its positional command-line arguments as
+            // `takes <url> <depth>` (ARO-0047, GitLab #857). Groups may be
+            // juxtaposed or comma-separated; both collapse to the same
+            // comma-joined spelling, which `splitTakesHeader` reads back.
+            var sawGroup = false
+            while check(.leftAngle) || check(.lessThan)
+                    || (sawGroup && check(.comma)
+                        && (peekAt(1)?.kind == .leftAngle || peekAt(1)?.kind == .lessThan)) {
+                if check(.comma) { advance() }
                 advance() // consume <
-                compound += "<"
+                compound += sawGroup ? ",<" : "<"
+                sawGroup = true
                 // Collect everything until >
                 while !check(.rightAngle) && !check(.greaterThan) && !isAtEnd {
                     compound += advance().lexeme
@@ -1857,8 +2353,17 @@ public final class Parser {
         // ARO-0015: Accept keywords that are also test action verbs
         // This allows <When>, <Then>, <Given>, <Assert> as action verbs
         // ARO-0036: Accept "exists" as action verb for file existence checks
+        // GitLab #548: `empty` is only a keyword after `is` (`<list> is empty`,
+        // handled before any type name is expected), so it stays a usable name:
+        // `<empty>`, `{ empty: 0 }` and `<x: empty>` are ordinary identifiers.
+        // GitLab #862: `concurrency` is a keyword only in a loop's
+        // `with <concurrency: N>` clause, which `expect(.concurrency)` reads by
+        // token kind. Everywhere else it is an ordinary name, and it has to be
+        // — `Configure the <application: concurrency> with 8.` names the
+        // application-wide ceiling (ARO-0088 §10a), and the setting and the
+        // clause are deliberately the same word.
         switch token.kind {
-        case .when, .then, .exists:
+        case .when, .then, .exists, .empty, .concurrency:
             return advance()
         default:
             break
@@ -1930,17 +2435,33 @@ public final class Parser {
 
 // MARK: - Expression Parsing (ARO-0002)
 
-/// Operator precedence levels for Pratt parsing
+/// Operator precedence levels for Pratt parsing.
+///
+/// The order is the one spelled out in ARO-0001 § Operator Precedence and it
+/// is the one every mainstream language uses: arithmetic binds tightest,
+/// then comparisons, then `not`, then `and`, then `or` (GitLab #520). Reading
+/// a rule aloud — "the order is at least fifteen, or the customer is a VIP" —
+/// must group the way the parser groups it.
+///
+/// `not` deliberately sits *below* the comparisons (as in Python, not C):
+/// `not <a> == <b>` is `not (<a> == <b>)`. Unary minus is the exception —
+/// it stays at `.unary`, above `*`, so `-<a> * <b>` is `(-<a>) * <b>`.
+///
+/// `default` (GitLab #547) sits between arithmetic and comparison, so
+/// `<a> default 1 + 2` defaults to the whole sum and `<a> default 3 > 2`
+/// compares the defaulted value instead of defaulting to a boolean.
 private enum Precedence: Int, Comparable {
     case none = 0
     case or = 1           // or
     case and = 2          // and
-    case equality = 3     // == != is is_not
-    case comparison = 4   // < > <= >=
-    case term = 5         // + - ++
-    case factor = 6       // * / %
-    case unary = 7        // - not
-    case postfix = 8      // . []
+    case not = 3          // not (prefix)
+    case equality = 4     // == != is is_not contains matches
+    case comparison = 5   // < > <= >=
+    case defaulting = 6   // default (GitLab #547)
+    case term = 7         // + - ++
+    case factor = 8       // * / %
+    case unary = 9        // unary -
+    case postfix = 10     // . []
 
     static func < (lhs: Precedence, rhs: Precedence) -> Bool {
         lhs.rawValue < rhs.rawValue
@@ -2017,7 +2538,7 @@ extension Parser {
 
         // Array literal: [...]
         case .leftBracket:
-            return try parseArrayLiteral()
+            return try parseArrayLiteralExpression()
 
         // Map literal: {...}
         case .leftBrace:
@@ -2035,9 +2556,12 @@ extension Parser {
             return UnaryExpression(op: .negate, operand: operand, span: span)
 
         // Unary not: not expr
+        // Binds looser than the comparisons, so `not <a> == <b>` negates the
+        // comparison instead of comparing a negated `<a>` (GitLab #520), and
+        // still stops before `and`/`or`: `not <a> and <b>` is `(not <a>) and <b>`.
         case .not:
             advance()
-            let operand = try parsePrecedence(.unary)
+            let operand = try parsePrecedence(.not)
             let span = token.span.merged(with: operand.span)
             return UnaryExpression(op: .not, operand: operand, span: span)
 
@@ -2092,11 +2616,22 @@ extension Parser {
     private static let binaryPrecedence: [BinaryOperator: Precedence] = [
         .or:           .or,
         .and:          .and,
+        .defaulting:   .defaulting,
         .equal:        .equality,
         .notEqual:     .equality,
         .is:           .equality,
         .isNot:        .equality,
         .contains:     .equality,
+        // Membership and affix tests read as comparisons (GitLab #830
+        // item 5, GitLab #864), so `when <p> starts with "/" and <m> is "GET"`
+        // groups the way it reads.
+        .subset:       .equality,
+        .notIn:        .equality,
+        .startsWith:   .equality,
+        .endsWith:     .equality,
+        // Temporal comparison sits with the other comparisons, so
+        // `when <a> before <b> and <c> after <d>` groups the way it
+        // reads (GitLab #516).
         .matches:      .equality,
         .lessThan:     .comparison,
         .greaterThan:  .comparison,
@@ -2112,6 +2647,51 @@ extension Parser {
 
     private func infixPrecedence(_ token: Token) -> Precedence? {
         switch token.kind {
+        // Context-sensitive: `before` / `after` are temporal comparisons
+        // in operator position and ordinary names everywhere else
+        // (GitLab #516). They are NOT lexer keywords, deliberately —
+        // `<after>`, `<before-tax>` are names people write, and
+        // reserving the words would break them the way #497 describes.
+        // Nothing else can follow a complete expression here, so the
+        // position tells them apart with no lookahead.
+        case .identifier(let name) where name == "before" || name == "after":
+            return .comparison
+
+        // `subset` is a set-containment predicate in operator position and an
+        // ordinary name everywhere else (GitLab #864) — the same
+        // context-sensitive treatment `before` and `after` get, and for the
+        // same reason: `<subset>` is a name people write.
+        case .identifier(let name) where name == "subset":
+            return .equality
+
+        // `in` is a membership comparison in operator position. It is a
+        // lexer keyword because `for each <x> in <xs>` needs it, but every
+        // place that uses it as a delimiter consumes it with `expect(.in)`
+        // before any expression parsing starts, so giving it a precedence
+        // here cannot swallow one of those (GitLab #558).
+        case .in:
+            return .comparison
+
+        // `starts with` / `ends with` — context-sensitive for the same
+        // reason `before`/`after` are: `<starts>` and `<ends>` are
+        // ordinary names, so neither word is a lexer keyword. Only a
+        // following `with` makes it an operator, which is the lookahead
+        // this case performs (GitLab #830 item 5).
+        case .identifier(let name) where name.lowercased() == "starts"
+                                      || name.lowercased() == "ends":
+            let nextIndex = current + 1
+            guard nextIndex < tokens.count,
+                  case .preposition(.with) = tokens[nextIndex].kind else { return nil }
+            return .comparison
+
+        // `not in`: `not` alone is the unary negation and must stay one,
+        // so only the pair is an infix operator.
+        case .not:
+            let nextIndex = current + 1
+            guard nextIndex < tokens.count,
+                  case .in = tokens[nextIndex].kind else { return nil }
+            return .comparison
+
         // Context-sensitive: `<` / `>` are comparison operators here only when
         // they are not starting a `<variable>` reference.
         case .leftAngle, .rightAngle:
@@ -2137,6 +2717,14 @@ extension Parser {
         // Subscript.
         case .leftBracket:
             return .postfix
+
+        // Context-sensitive: `default` is a value-returning fallback operator
+        // (GitLab #547), not a reserved word — a variable or field may still be
+        // called `default`. It is suppressed inside a where-condition, where
+        // `default` is the query modifier of ARO-0018 (`Extract … where <id> is
+        // 5 default "none".`), so the statement-level clause keeps its meaning.
+        case .identifier(let name) where name == "default":
+            return defaultOperatorSuppressed ? nil : .defaulting
 
         // Every other binary operator: precedence comes from the table.
         default:
@@ -2178,6 +2766,24 @@ extension Parser {
                 actualOp = .isNot
             }
 
+            // `subset of <b>` — the `of` is part of the operator and reads
+            // like English (GitLab #864). It is optional so that `<a> subset
+            // <b>` is not a parse error for something whose meaning is plain;
+            // ARO-0042 writes the `of`.
+            if actualOp == .subset, case .identifier("of") = peek().kind {
+                advance()
+            }
+
+            // The other two-word operators (GitLab #830 item 5).
+            // `infixPrecedence` already refused to reach here unless the
+            // second word is present, so these consume it unconditionally.
+            if op == .startsWith || op == .endsWith {
+                try expectPreposition(.with, message: "'with' after '\(token.lexeme)'")
+            }
+            if op == .notIn {
+                try expect(.in, message: "'in' after 'not'")
+            }
+
             // Handle "is true", "is false", "is nil/null" as equality comparisons
             if actualOp == .is || actualOp == .isNot {
                 // Check if next token is a boolean literal or nil
@@ -2207,6 +2813,23 @@ extension Parser {
                         span: span)
                 }
 
+                // Everything that is not a type name compares for
+                // equality: `is "paid"`, `is 5`, `is <expected>` are the
+                // spellings Filter's where-clause has always accepted, and
+                // loop where-clauses share this grammar (GitLab #500 —
+                // strings after `is` used to die on 'Expected type name').
+                // A bare identifier (with optional article) stays a type
+                // check: `is Float`, `is a String`.
+                switch peek().kind {
+                case .identifier, .article:
+                    break // type-check path below
+                default:
+                    let right = try parsePrefix()
+                    let span = left.span.merged(with: right.span)
+                    let compOp: BinaryOperator = (actualOp == .isNot) ? .notEqual : .equal
+                    return BinaryExpression(left: left, op: compOp, right: right, span: span)
+                }
+
                 // Handle type check: <expr> is [a/an] TypeName
                 // Skip optional article
                 var hasArticle = false
@@ -2228,28 +2851,25 @@ extension Parser {
                 return TypeCheckExpression(expression: left, typeName: typeToken.lexeme, hasArticle: hasArticle, span: span)
             }
 
-            // Parse right operand with higher precedence (left-associative)
+            // Parse right operand with higher precedence (left-associative).
+            //
+            // `and`/`or` used to rewrite their operands here: when the left
+            // side was a comparison and the right side was a bare value, the
+            // parser distributed the comparison's subject and operator across
+            // the connective, so `<x> == "a" or "b"` became
+            // `<x> == "a" or <x> == "b"`. That shorthand was never in
+            // ARO-0001, and it made precedence depend on the *shape* of the
+            // operands rather than on the operators — so
+            // `<n> >= 15 or <vip>` silently became `<n> >= 15 or <n> >= <vip>`
+            // and died on "Cannot convert Bool to number" (GitLab #520),
+            // while the same rule with `and` between two comparisons parsed
+            // fine. It had already produced a silent wrong *result* once
+            // (the crawler's `contains … and (…)`, patched by excluding
+            // grouped right-hand sides). The rewrite is gone: precedence is
+            // now exactly the table in ARO-0001, and nothing about an
+            // operand's shape can change the grouping.
             let right = try parsePrecedence(precedence)
             let span = left.span.merged(with: right.span)
-
-            // Short-hand logical: `<x> = "a" or "b"` → `<x> = "a" or <x> = "b"`
-            // When `or`/`and` joins a comparison on the left with a bare value on the right,
-            // distribute the left-hand comparison's subject and operator to the right side.
-            // Skip distribution when the right side is a GroupedExpression — the parens are
-            // an explicit signal from the user that this is a self-contained sub-expression
-            // (e.g. `<x> contains <y> and (<a> == 0 or <b> <= <a>)` must not become
-            // `<x> contains <y> and <x> contains (...)`, which silently evaluates to false).
-            if (actualOp == .or || actualOp == .and),
-               let leftBin = left as? BinaryExpression,
-               leftBin.op.isComparison,
-               !(right is GroupedExpression),
-               !((right as? BinaryExpression)?.op.isComparison ?? false),
-               !((right as? BinaryExpression)?.op.isLogical ?? false) {
-                let expandedRight = BinaryExpression(
-                    left: leftBin.left, op: leftBin.op, right: right, span: right.span
-                )
-                return BinaryExpression(left: left, op: actualOp, right: expandedRight, span: span)
-            }
 
             return BinaryExpression(left: left, op: actualOp, right: right, span: span)
         }
@@ -2271,8 +2891,16 @@ extension Parser {
         case .lessEqual: return .lessEqual
         case .greaterEqual: return .greaterEqual
         case .is: return .is
+        case .identifier(let name) where name == "before": return .before
+        case .identifier(let name) where name == "after": return .after
+        case .identifier(let name) where name == "subset": return .subset
+        case .identifier(let name) where name.lowercased() == "starts": return .startsWith
+        case .identifier(let name) where name.lowercased() == "ends": return .endsWith
+        case .in: return .in
+        case .not: return .notIn
         case .and: return .and
         case .or: return .or
+        case .identifier("default"): return .defaulting
         case .contains: return .contains
         case .matches: return .matches
         default: return nil
@@ -2289,8 +2917,8 @@ extension Parser {
         return VariableRefExpression(noun: noun, span: startToken.span.merged(with: endToken.span))
     }
 
-    /// Parses an array literal: [elem1, elem2, ...]
-    private func parseArrayLiteral() throws -> ArrayLiteralExpression {
+    /// Parses an array literal of expressions: [elem1, elem2, ...]
+    private func parseArrayLiteralExpression() throws -> ArrayLiteralExpression {
         let startToken = try expect(.leftBracket, message: "'['")
         var elements: [any Expression] = []
 
@@ -2335,18 +2963,7 @@ extension Parser {
         switch keyToken.kind {
         case .identifier(let s):
             advance()
-            key = s
-            // Handle hyphenated keys: customer-name, order-id, etc.
-            while check(.hyphen) {
-                advance() // consume hyphen
-                key += "-"
-                if case .identifier(let nextPart) = peek().kind {
-                    advance()
-                    key += nextPart
-                } else {
-                    throw ParserError.unexpectedToken(expected: "identifier after hyphen", got: peek())
-                }
-            }
+            key = try parseHyphenatedKey(startingWith: s)
         case .stringLiteral(let s):
             advance()
             key = s
@@ -2364,6 +2981,11 @@ extension Parser {
     /// Parses a grouped (parenthesized) expression: (expr)
     private func parseGroupedExpression() throws -> GroupedExpression {
         let startToken = try expect(.leftParen, message: "'('")
+        // Parentheses end the where-clause ambiguity: inside them a `default`
+        // can only be the operator, so it is available again (GitLab #547).
+        let previouslySuppressed = defaultOperatorSuppressed
+        defaultOperatorSuppressed = false
+        defer { defaultOperatorSuppressed = previouslySuppressed }
         let expr = try parseExpression()
         let endToken = try expect(.rightParen, message: "')'")
         return GroupedExpression(expression: expr, span: startToken.span.merged(with: endToken.span))
@@ -2420,9 +3042,41 @@ extension Parser {
 // MARK: - Convenience Extension
 
 extension Parser {
-    /// Creates a parser from source code and parses it
-    public static func parse(_ source: String, diagnostics: DiagnosticCollector = DiagnosticCollector()) throws -> Program {
-        let tokens = try Lexer.tokenize(source)
+    /// Parses source, reporting recovery errors to `diagnostics`.
+    ///
+    /// The parser recovers: a feature set it cannot read is reported
+    /// and skipped, and parsing continues. The returned `Program`
+    /// therefore holds what *did* parse — possibly nothing — and the
+    /// collector holds why. Callers on this overload must read the
+    /// collector; the CLI does exactly that, which is how `aro check`
+    /// reports several errors in one pass.
+    public static func parse(_ source: String,
+                             diagnostics: DiagnosticCollector) throws -> Program {
+        let tokens = try Lexer.tokenize(source, diagnostics: diagnostics)
         return try Parser(tokens: tokens, diagnostics: diagnostics).parse()
+    }
+
+    /// Parses source, throwing if anything failed to parse.
+    ///
+    /// Without a collector there is nowhere for recovery errors to
+    /// go, and a caller could not tell "this file has no feature
+    /// sets" from "this file did not parse" — a `Program` with zero
+    /// feature sets means both. That ambiguity is what made a graph
+    /// diff over an unchanged tree report 144 feature sets rewritten
+    /// (GitLab #543): every broken file read as empty.
+    ///
+    /// So this overload is strict. Recovery still happens internally
+    /// — the thrown `ParserError.recovered` carries every diagnostic,
+    /// not just the first — but an unread failure cannot pass for an
+    /// empty file. Pass a collector when you want the recovering
+    /// contract.
+    public static func parse(_ source: String) throws -> Program {
+        let diagnostics = DiagnosticCollector()
+        let program = try parse(source, diagnostics: diagnostics)
+        let errors = diagnostics.diagnostics.filter { $0.severity == .error }
+        guard errors.isEmpty else {
+            throw ParserError.recovered(errors: errors)
+        }
+        return program
     }
 }

@@ -88,13 +88,24 @@ public struct QualifierRegistration: Sendable {
     /// Accepted input types for this qualifier
     public let inputTypes: Set<QualifierInputType>
 
+    /// The qualifier's name exactly as the plugin declared it.
+    ///
+    /// `qualifier` above is lowercased, because ARO source resolves
+    /// `<x: Handle.Qualifier>` case-insensitively and the registry keys on it.
+    /// That key must not be what gets sent to the plugin: an SDK keys its own
+    /// registry by the declared name and looks it up exactly, so a qualifier
+    /// declared `toHtml` was asked for as `tohtml` and reported back as
+    /// unknown — a qualifier the author declared, told them did not exist
+    /// (GitLab #553). Every host receives this one instead.
+    public let declaredQualifier: String
+
     /// Name of the plugin providing this qualifier (used for unregistration)
     public let pluginName: String
 
     /// Description of what the qualifier does (optional)
     public let description: String?
 
-    /// Whether this qualifier accepts parameters via the `with` clause (ARO-0073)
+    /// Whether this qualifier accepts parameters via the `with` clause (ARO-0087)
     public let acceptsParameters: Bool
 
     /// The plugin host that can execute this qualifier
@@ -110,6 +121,7 @@ public struct QualifierRegistration: Sendable {
         pluginHost: any PluginQualifierHost
     ) {
         self.qualifier = qualifier.lowercased()
+        self.declaredQualifier = qualifier
         // Use provided namespace, fall back to plugin name for backward compatibility
         self.namespace = (namespace ?? pluginName).lowercased()
         self.inputTypes = inputTypes
@@ -141,7 +153,7 @@ public final class QualifierRegistry: @unchecked Sendable {
         registerBuiltIns()
     }
 
-    // MARK: - Built-in Qualifier Registration (ARO-0073)
+    // MARK: - Built-in Qualifier Registration (ARO-0087)
 
     /// Register built-in qualifiers so the registry is the single source of truth
     ///
@@ -175,7 +187,7 @@ public final class QualifierRegistry: @unchecked Sendable {
 
     // MARK: - Registration
 
-    /// Register a qualifier from a plugin (ARO-0073: with conflict detection)
+    /// Register a qualifier from a plugin (ARO-0087: with conflict detection)
     ///
     /// Qualifiers are registered exclusively under the namespaced form
     /// `handler.qualifier` (e.g., "collections.reverse"). This prevents
@@ -261,7 +273,7 @@ public final class QualifierRegistry: @unchecked Sendable {
 
     // MARK: - Resolution
 
-    /// Resolve a qualifier on a value (ARO-0073: with optional parameters)
+    /// Resolve a qualifier on a value (ARO-0087: with optional parameters)
     ///
     /// If the qualifier is registered by a plugin, validates the input type
     /// and executes the qualifier via the plugin host.
@@ -292,10 +304,11 @@ public final class QualifierRegistry: @unchecked Sendable {
             )
         }
 
-        // Execute via plugin host using the plain qualifier name (not the namespaced key)
+        // Execute via plugin host using the name the plugin declared — neither
+        // the namespaced key nor the lowercased form the registry keys on.
         do {
             return try registration.pluginHost.executeQualifier(
-                registration.qualifier,
+                registration.declaredQualifier,
                 input: value,
                 withParams: withParams
             )
@@ -309,7 +322,7 @@ public final class QualifierRegistry: @unchecked Sendable {
         }
     }
 
-    /// Resolve a chain of qualifiers on a value (ARO-0073: qualifier chaining)
+    /// Resolve a chain of qualifiers on a value (ARO-0087: qualifier chaining)
     ///
     /// Applies qualifiers left-to-right. Each qualifier's output becomes
     /// the next qualifier's input.
@@ -350,7 +363,7 @@ public final class QualifierRegistry: @unchecked Sendable {
     }
 }
 
-// MARK: - Built-in Qualifier Host (ARO-0073)
+// MARK: - Built-in Qualifier Host (ARO-0087)
 
 /// Stub host for built-in qualifiers registered in QualifierRegistry
 ///

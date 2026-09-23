@@ -15,6 +15,35 @@ stages:
 variables:
   SWIFT_VERSION: '6.3.2'
 
+  # Speak HTTP/1.1 to git remotes, everywhere, including the runner's own
+  # checkout.
+  #
+  # git defaults to HTTP/2 against github.com, and on this runner a
+  # multiplexed fetch is cut short often enough to break builds. What comes
+  # back cannot be read as a ref listing, so git falls back to asking for a
+  # password and reports the one thing that was never wrong:
+  #
+  #   fatal: could not read Username for 'https://github.com'
+  #   fatal: expected flush after ref listing
+  #
+  # It arrived wearing a different hat in every job — SwiftPM resolving the
+  # package graph, pip installing the plugin SDK from `git+https://`, kaniko
+  # running `git clone` inside a Dockerfile — and each was fixed separately
+  # while the next one waited its turn.
+  #
+  # `git config --global` cannot be a default: GitLab's `default.before_script`
+  # is REPLACED by any job that defines its own, which is most of them here,
+  # and it would not cover the checkout the runner performs before the script
+  # runs at all. These variables are read by git itself on every invocation
+  # (git >= 2.31), so they apply to every job, every tool that shells out to
+  # git, and the checkout — without a line in any job.
+  #
+  # Container builds are the exception and must set it themselves: a RUN step
+  # has its own environment. See docker/buildsystem/Dockerfile.
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: 'http.version'
+  GIT_CONFIG_VALUE_0: 'HTTP/1.1'
+
 # Only run pipelines for main, release branches, tags, merge requests, and schedules
 workflow:
   rules:
@@ -32,12 +61,157 @@ default:
   tags:
     - adt
 
+# Resolve SwiftPM dependencies, retrying the fetch.
+#
+# Package resolution clones ~15 repositories from github.com. This runner's
+# egress to GitHub is intermittently refused — git gets a reply it cannot
+# read as a ref listing and reports it as missing credentials:
+#
+#   fatal: could not read Username for 'https://github.com': terminal
+#   prompts disabled
+#
+# It is not a missing credential and not an upstream problem: every one of
+# those repositories is public and clones anonymously from elsewhere. It is
+# also not one bad dependency — three consecutive failures picked three
+# different packages (`swifty-llvm` twice, `swift-nio-ssl` once), which is
+# what an intermittent refusal across a long fetch looks like rather than a
+# broken URL.
+#
+# It looks like rate limiting, and the timings say so. In pipeline 21888
+# `test` cold-fetched the whole graph successfully at 10:14; `build:linux`
+# was refused on the very first repository at 10:23, on all four attempts,
+# from the same runner. Roughly thirty anonymous clones in ten minutes is
+# what sits between those two facts.
+#
+# Which makes the cache the real story. Every job misses it, every run:
+#
+#   Checking cache for swift-build-<hash>-non_protected...
+#   No URL provided, cache will not be downloaded from shared cache server.
+#   WARNING: Cache file does not exist
+#
+# There is no shared cache server, so a "local" cache on an ephemeral pod is
+# never there, and `test` and `build:linux` use different key prefixes over
+# the same paths — so each pipeline clones the graph at least twice from
+# scratch. A warm `.build/` would need no network at all.
+#
+# THE DURABLE FIX IS A SHARED CACHE SERVER (S3/MinIO on the runner), not
+# this retry. This only buys enough time for a rate-limit window to pass:
+# ~5 minutes across four attempts, since the first version's 15s/30s backoff
+# was far too short and burned its attempts inside the same window.
+#
+# Only the fetch is retried. Nothing here re-runs a build or a test, so a
+# genuine failure is still reported from a single honest attempt — the same
+# line integration:linux draws when it retries infrastructure classes and
+# refuses to retry script failures.
+.resolve-with-retry: &resolve-with-retry |
+  resolved=""
+  delays="30 90 180"
+  attempt=1
+  for delay in $delays x; do
+    if swift package resolve; then resolved=1; break; fi
+    [ "$delay" = x ] && break
+    echo "swift package resolve failed (attempt $attempt) — retrying in ${delay}s"
+    sleep "$delay"
+    attempt=$((attempt + 1))
+  done
+  if [ -z "$resolved" ]; then
+    echo "ERROR: could not resolve dependencies after 4 attempts over ~5 minutes."
+    echo "       This is the runner being refused by github.com, not a code failure."
+    echo "       See the .resolve-with-retry comment: the durable fix is a shared"
+    echo "       cache server, so these jobs stop re-cloning the graph every run."
+    exit 1
+  fi
+
 # =============================================================================
 # Proposal identifier hygiene (GitLab #481)
 # =============================================================================
 # Proposals/ is the project's top-priority source of truth, so a duplicated or
 # dangling ARO-NNNN identifier is a real defect. Cheap and dependency-free, so it
 # runs before the Swift build rather than after it.
+# =============================================================================
+# GitHub authentication (.pre — before every other job)
+# =============================================================================
+# Every Swift build resolves its package graph from github.com, and the plugin
+# SDKs are pip-installed from `git+https://`. Unauthenticated, those fetches
+# are rate-limited per runner IP; when the limit is hit git cannot read the
+# reply as a ref listing, so it asks for a password and reports the one thing
+# that was never wrong:
+#
+#   fatal: could not read Username for 'https://github.com'
+#   fatal: expected flush after ref listing
+#
+# The `http.version` pin in `variables:` removed one cause of that message
+# (HTTP/2 multiplexing being cut short). This removes the other. A GitHub App
+# installation token is minted once per pipeline and handed to the jobs that
+# talk to github.com through a dotenv artifact.
+#
+# Short-lived by construction: the JWT is valid for nine minutes and the
+# installation token GitHub returns expires in an hour, which is why the
+# artifact does too.
+github-token:
+  stage: .pre
+  # Only where the App is configured. Without this the job would fail on a
+  # fork, on a contributor's own namespace, and on this project in the window
+  # between merging the change and setting the variables — and because six
+  # jobs `needs:` it, that failure would redden the whole pipeline rather than
+  # falling back to the anonymous fetches that worked before.
+  #
+  # When it *does* run it still fails loudly on a missing or bad key: a silent
+  # fallback to anonymous is the rate-limited state this exists to escape, and
+  # it would look fixed while still failing intermittently.
+  rules:
+    - if: $GITHUB_APP_CLIENT_ID
+  image:
+    name: ausdertechnik/buildbot-margarete@sha256:9127b6b2a5cd54400727be4c54f41c9fcee312488315fe7327e8aa725589bdb4
+    entrypoint: [""]
+  script:
+    - |
+      set -e
+      for variable in GITHUB_APP_CLIENT_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_PRIVATE_KEY; do
+        if [ -z "$(eval "printf '%s' \"\${$variable:-}\"")" ]; then
+          echo "$variable is required to generate a GitHub token" >&2
+          exit 1
+        fi
+      done
+
+      command -v openssl >/dev/null || { echo "openssl is required to generate a GitHub App JWT" >&2; exit 1; }
+      command -v curl >/dev/null || { echo "curl is required to request a GitHub App installation token" >&2; exit 1; }
+
+      b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+
+      key_file="${GITHUB_APP_PRIVATE_KEY}"
+      if [ ! -f "$key_file" ]; then
+        key_file="$(mktemp)"
+        printf '%s\n' "$GITHUB_APP_PRIVATE_KEY" > "$key_file"
+        trap 'rm -f "$key_file"' EXIT
+      fi
+
+      now="$(date +%s)"
+      header="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)"
+      payload="$(printf '{"iat":%s,"exp":%s,"iss":"%s"}' \
+        "$((now - 60))" "$((now + 540))" "$GITHUB_APP_CLIENT_ID" | b64url)"
+      signature="$(printf '%s.%s' "$header" "$payload" \
+        | openssl dgst -sha256 -sign "$key_file" -binary | b64url)"
+      jwt="$header.$payload.$signature"
+
+      response="$(curl -fsS -X POST \
+        -H "Authorization: Bearer $jwt" \
+        -H "Accept: application/vnd.github+json" \
+        -H "X-GitHub-Api-Version: 2022-11-28" \
+        "https://api.github.com/app/installations/$GITHUB_APP_INSTALLATION_ID/access_tokens")"
+      GITHUB_TOKEN="$(printf '%s' "$response" | tr -d '\n' \
+        | sed -n 's/.*"token" *: *"\([^"]*\)".*/\1/p')"
+      if [ -z "$GITHUB_TOKEN" ]; then
+        echo "Failed to obtain GitHub App installation token" >&2
+        exit 1
+      fi
+      printf 'GITHUB_TOKEN=%s\n' "$GITHUB_TOKEN" > github-token.env
+      echo "GitHub token generated"
+  artifacts:
+    reports:
+      dotenv: github-token.env
+    expire_in: 1 hour
+
 proposals:
   stage: test
   image: python:3.12-slim
@@ -56,17 +230,166 @@ action-reference:
   script:
     - python3 Scripts/generate-action-reference.py --check
 
-# =============================================================================
-# Test Stage - Gate for all builds (main branch only)
-# =============================================================================
-test:
+# The Construction Studies' grammar appendix had the same problem in its
+# precedence, preposition and reserved-word tables — `not` was documented as
+# binding tighter than the comparisons, which is the opposite of what the
+# parser does. Those three tables are now derived from Parser.swift,
+# Token.swift and Lexer.swift, and this job fails when they stop matching.
+grammar-appendix:
   stage: test
-  image: swift:6.3-jammy
+  image: python:3.12-slim
+  script:
+    - python3 Book/TheConstructionStudies/generate-grammar-appendix.py --check
+
+# =============================================================================
+# Editor grammars are generated, not hand-maintained (GitLab #695)
+# =============================================================================
+# The VS Code and IntelliJ TextMate grammars listed 67 of 130 runtime verbs and
+# none of the Git verbs, while every other surface reads AROCatalog. They are
+# now derived from the same scrape as the action reference, with the IntelliJ
+# bundle a byte-identical copy of the canonical grammar. This job fails if the
+# committed grammars no longer match the registry.
+editor-grammars:
+  stage: test
+  image: python:3.12-slim
+  script:
+    - python3 Scripts/generate-editor-grammars.py --check
+
+# =============================================================================
+# The integration harness has logic of its own, and it is testable
+# =============================================================================
+# Unit tests for Tests/IntegrationTestsRunner/lib — pure Perl, no toolchain,
+# no examples, no build. They pin behaviour that used to be discovered only by
+# an example failing in the wrong executor (GitLab #837). Core Perl only, so
+# any perl image works and nothing needs installing.
+harness:unit:
+  stage: test
+  image: perl:5.38-slim
+  script:
+    - prove -I Tests/IntegrationTestsRunner/lib -r Tests/IntegrationTestsRunner/t
+
+# =============================================================================
+# The model promotion gate is a decision procedure, and it was never tested
+# =============================================================================
+# Train/script/release_gate.py decides whether a fine-tuned model may be
+# distributed (GitLab #796). The gate it replaces could not fail: it asked for a
+# 40% syntax pass rate from a model that measured 75.5%.
+#
+# This job is now just the demo. When this branch was written it also ran
+# test_release_gate/test_release_metadata/test_system_prompt, with a note
+# saying it could fold into train:unit once !591 landed. !591 has landed, and
+# `train:unit` below runs all of Train/script/tests — those three included — so
+# running them twice would only be two places to update.
+#
+# The demo stays either way: it exits non-zero unless the gate actually
+# demonstrates a refusal, which is the one thing a passing unit test cannot
+# tell you about a gate that is wired up wrong.
+train:release-gate:
+  stage: test
+  image: python:3.12-slim
+  needs:
+    - job: train:unit
+  script:
+    - python3 Train/script/release_gate.py --demo
+
+# =============================================================================
+# The training pipeline's own helpers are testable, and were untested in CI
+# =============================================================================
+# Train/script/tests/ has existed for a while and nothing ran it. The
+# evaluation statistics (GitLab #786), the fusion gate (#791) and the grounded
+# fact-checker (#801) are decision procedures — they decide whether a model is
+# promoted — so they need to stay correct without anyone remembering to run
+# them. Everything under Train/script/tests is stdlib-only by construction: no
+# mlx, no model, no aro binary (the tests that would need one skip), so a slim
+# python image and pytest are the whole environment.
+#
+# `git` is installed because config.build_artifact_metadata stamps every
+# generated corpus artifact with the ARO-Lang commit, and its test asserts that
+# the commit resolves. python:3.12-slim ships without a git binary, so
+# `_git_commit` returned None and the provenance test failed on a checkout that
+# is a perfectly good git repository. safe.directory is the usual companion:
+# the runner's build directory is not owned by the user the container runs as.
+train:unit:
+  stage: test
+  image: python:3.12-slim
+  before_script:
+    # The git-history miner and the artefact-metadata helper both shell out to
+    # git, which python:3.12-slim does not ship. Without this the suite fails
+    # on the image rather than on the code.
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends git
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+  script:
+    - pip install --no-cache-dir --quiet pytest PyYAML
+    - python3 -m pytest Train/script/tests -q
+    # Train/ is Apple-Silicon-only where it touches mlx, but everything that
+    # decides what the pipeline PRODUCES — the shared helpers, the
+    # hyper-parameter table, the stall watchdog, the sandbox, the run archive —
+    # is ordinary Python a Linux runner can prove (GitLab #803).
+    - python3 Train/script/check_hparams.py
+    - python3 Train/script/run_archive.py --dry-run --release ci || true
+    # Not applicable off Apple Silicon: exit 2 is the expected answer here, and
+    # asserting it keeps the preflight honest about saying so.
+    #
+    # Captured with `|| rc=$?` rather than `; test $? -eq 2`: the runner's
+    # shell has `set -e`, so the bare `;` form aborted the line the moment the
+    # preflight exited 2 — the very outcome being asserted — and the job failed
+    # with that same exit code, which read as the preflight being broken rather
+    # than the assertion never running. `|| …` is a condition context, where
+    # `set -e` does not fire.
+    - rc=0; python3 Train/script/mlx_preflight.py --no-record || rc=$?; test "$rc" -eq 2
+
+# =============================================================================
+# Fenced ARO blocks in the documentation must parse (GitLab #834)
+# =============================================================================
+# The proposals and the examples are the reference *and* the corpus `aro ask`
+# is trained on, so a block the parser rejects teaches syntax the language does
+# not have. #834 catalogued thirteen invented verbs presented as built-ins,
+# `if … then { }` where the language has `when`, and method-call syntax that
+# does not exist.
+#
+# It runs against a real `aro`, so it needs build:linux's artifact and sits in
+# the integration stage. It is baselined
+# (`Scripts/doc-examples-baseline.txt`): every failure that existed when the
+# check was introduced is listed there, and the job fails only on failures that
+# are not. The baseline is debt to burn down, not a set of exemptions — a block
+# that is deliberately not ARO belongs behind an `aro-check: skip` directive
+# where a reader of the document can see it.
+#
+# `Book/` is not in the default roots yet; its own sweep is #836, and
+# baselining a tree someone is actively editing fights that work, because the
+# baseline is keyed on line numbers. Add "Book" to DEFAULT_ROOTS once #836 has
+# landed.
+doc-examples:
+  stage: integration
+  image: $CI_REGISTRY_IMAGE/aro-ci:latest
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == "main"
     - if: $CI_COMMIT_BRANCH =~ /^release\/.*/
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: build:linux
+      artifacts: true
+  script:
+    - chmod +x aro-dist/aro
+    - ARO_BIN=aro-dist/aro python3 Scripts/check-doc-examples.py
+
+
+# =============================================================================
+# Test Stage - Gate for all builds (main branch only)
+# =============================================================================
+test:
+  stage: test
+  image: $CI_REGISTRY_IMAGE/aro-ci:latest
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_COMMIT_BRANCH =~ /^release\/.*/
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: github-token
+      artifacts: true
+      optional: true
   cache:
     key:
       files:
@@ -77,13 +400,12 @@ test:
       - .swiftpm/
     policy: pull-push
   before_script:
-    - apt-get update -qq
-    - apt-get install -y -qq wget gnupg software-properties-common libgit2-dev
     # Add LLVM APT repository for LLVM 20 (required for Swifty-LLVM)
-    - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-    - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
-    - apt-get update -qq
-    - apt-get install -y -qq llvm-20-dev libzstd-dev
+    # Authenticate to github.com so package resolution is not rate-limited
+    # (see the `github-token` job). Placed after the packages are installed:
+    # these images ship without git, so an earlier `git config` exits 127 and
+    # takes the job with it. A no-op when the token is unset.
+    - if [ -n "${GITHUB_TOKEN:-}" ]; then git config --global url."https://x-access-token:${GITHUB_TOKEN}@github.com/".insteadOf "https://github.com/"; fi
     # Create pkg-config file for LLVM
     - |
       cat > /usr/lib/pkgconfig/llvm.pc << 'PKGCONFIG'
@@ -102,6 +424,7 @@ test:
   # poll() syscalls and NIO event loops the constrained K8s pod can't service.
   # Same suite passes locally and on GitHub.
   script:
+    - *resolve-with-retry
     - swift test --parallel --num-workers 2 --skip "Socket"
 
 # Socket / WebSocket / Broadcast tests are NOT run on GitLab.
@@ -127,7 +450,7 @@ test:
 # =============================================================================
 build:linux:
   stage: build
-  image: swift:6.3-jammy
+  image: $CI_REGISTRY_IMAGE/aro-ci:latest
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == "main"
@@ -135,6 +458,9 @@ build:linux:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   needs:
     - job: test
+      optional: true
+    - job: github-token
+      artifacts: true
       optional: true
   cache:
     key:
@@ -146,13 +472,12 @@ build:linux:
       - .swiftpm/
     policy: pull-push
   before_script:
-    - apt-get update -qq
-    - apt-get install -y -qq git wget gnupg software-properties-common libgit2-dev
     # Add LLVM APT repository for LLVM 20 (required for Swifty-LLVM)
-    - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-    - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
-    - apt-get update -qq
-    - apt-get install -y -qq llvm-20-dev libzstd-dev
+    # Authenticate to github.com so package resolution is not rate-limited
+    # (see the `github-token` job). Placed after the packages are installed:
+    # these images ship without git, so an earlier `git config` exits 127 and
+    # takes the job with it. A no-op when the token is unset.
+    - if [ -n "${GITHUB_TOKEN:-}" ]; then git config --global url."https://x-access-token:${GITHUB_TOKEN}@github.com/".insteadOf "https://github.com/"; fi
     # Create pkg-config file for LLVM
     - |
       cat > /usr/lib/pkgconfig/llvm.pc << 'PKGCONFIG'
@@ -228,6 +553,17 @@ build:linux:
       echo "  Build Date: $BUILD_DATE"
 
     # Release build with static Swift stdlib
+    - *resolve-with-retry
+    # `ar` updates an archive in place: members not named by this build stay
+    # in it. `.build/` is cached on Package.resolved, which does not change
+    # when a source file is deleted — so a branch that splits or removes one
+    # produced a libARORuntime.a holding BOTH the old object and the new
+    # ones, and `aro build` then failed with ld.gold reporting every symbol
+    # twice (240 of them, ResponseActions.swift.o against LogAction.swift.o).
+    #
+    # Removing the archive first costs one re-archive and makes its contents
+    # a function of the sources that actually exist.
+    - rm -f .build/release/libARORuntime.a .build/*/release/libARORuntime.a
     - swift build -c release --static-swift-stdlib
     - swift build -c release --product ARORuntime
 
@@ -429,7 +765,7 @@ static:musl:alpine:
 # =============================================================================
 integration:linux:
   stage: integration
-  image: ubuntu:22.04
+  image: $CI_REGISTRY_IMAGE/aro-ci:latest
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == "main"
@@ -469,74 +805,64 @@ integration:linux:
   needs:
     - job: build:linux
       artifacts: true
+    - job: github-token
+      artifacts: true
+      optional: true
+  # Cache what this job recompiles every run: the five plugin packages'
+  # build directories. Together they are ~2177s of a ~3533s job, and they are
+  # a pure function of their resolved dependency graph (GitLab #595).
+  #
+  # The previous declaration cached `/usr/share/swift/` with `policy: pull`
+  # and did nothing at all. Two reasons, both visible in the job log:
+  # the path is outside $CI_PROJECT_DIR, which the runner cannot archive, and
+  # `pull` means nothing ever writes it — so every run reported
+  # "WARNING: Cache file does not exist / Failed to extract cache".
+  #
+  # Keyed on the plugins' own Package.resolved files, so a dependency bump
+  # invalidates it. That is the correct trigger: what is being avoided is
+  # dependency compilation, and swift-syntax is the bulk of it.
   cache:
-    key: swift-integration
-    paths:
-      - /usr/share/swift/
-    policy: pull
+    - key:
+        files:
+          - Examples/GreetingPlugin/Plugins/plugin-swift-hello/Package.resolved
+          - Examples/SQLiteExample/plugins/SQLitePlugin/Package.resolved
+        prefix: plugin-build
+      paths:
+        - Examples/*/[Pp]lugins/*/.build
+      policy: pull-push
   before_script:
-    # Install dependencies
-    - apt-get update -qq
-    - export DEBIAN_FRONTEND=noninteractive
-    - apt-get install -y -qq git ca-certificates wget curl perl llvm-14 clang-14 cpanminus libipc-run-perl libyaml-libyaml-perl libhttp-tiny-perl zlib1g-dev libsqlite3-dev libxml2-dev libgit2-dev gnupg software-properties-common python3 python3-dev python3-venv build-essential
-
-    # Python plugin SDK (GitLab #486 fallout, job 122170).
-    #
-    # Examples/QualifierPluginPython declares `stats.*` qualifiers from a
-    # python-plugin. The container had python3 but never the SDK the plugin
-    # imports, so the plugin registered nothing and every `stats.*` qualifier
-    # went unresolved. That used to be invisible: an unresolved qualifier
-    # returned its input unchanged, so the example printed empty values and
-    # still matched its occurrence-check expectations. #486 closed the
-    # qualifier namespace, the unresolved name became a hard error, and the
-    # example started failing — surfacing a plugin that had never actually
-    # run here.
-    #
-    # Installed rather than tolerated, per this job's own policy note below:
-    # fix it or quarantine it, never reinstate blanket tolerance. If the
-    # runner cannot reach the SDK the install fails loudly here, which is the
-    # honest signal — a green example that exercised no plugin was worth less
-    # than a red one that says why.
-    - apt-get install -y -qq python3-pip
+    # The image carries the packages, LLVM 20, perl modules and Rust that this
+    # job used to install for itself (GitLab #596). What remains is either
+    # job-specific or a fallback for running against an image that predates
+    # the addition — each check is a no-op once the image has the thing.
+    - if [ -n "${GITHUB_TOKEN:-}" ]; then git config --global url."https://x-access-token:${GITHUB_TOKEN}@github.com/".insteadOf "https://github.com/"; fi
     - pip3 install --quiet "git+https://github.com/arolang/aro-plugin-sdk-python.git@main"
     - python3 -c "import aro_plugin_sdk; print('aro-plugin-sdk ready')"
-
-    # Add LLVM APT repository for LLVM 20 (required for aro binary which links against libLLVM-20)
-    - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-    - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
-    - apt-get update -qq
-    - apt-get install -y -qq libllvm20 llvm-20 clang-20
-
-    # Setup LLVM 20 for both aro binary and llc/clang (V2 code generator produces LLVM 20 IR)
-    - ln -sf /usr/bin/llc-20 /usr/bin/llc
-    - ln -sf /usr/bin/clang-20 /usr/bin/clang
-    - ln -sf /usr/bin/llvm-objcopy-20 /usr/bin/llvm-objcopy
-    - export PATH="/usr/lib/llvm-20/bin:$PATH"
+    # NOT symlinked: /usr/bin/clang. On ubuntu:22.04 this job pointed it at
+    # clang-20 safely, because the Swift tarball it downloaded brought its own
+    # clang earlier on PATH. On this image /usr/bin/clang IS the Swift
+    # toolchain's clang, and the plugin pre-warm builds below run `swift
+    # build` — which passes -index-store-path and fails against upstream
+    # clang. `Linker.findCompiler` checks /usr/bin/clang first and a Swift
+    # clang links perfectly well, so `aro build` is unaffected; `llc` still
+    # resolves to llc-20 through the image's own symlink.
     - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
-
-    # Install Rust for plugin compilation
-    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-    - export PATH="$HOME/.cargo/bin:$PATH"
+    # Fallbacks, in case the image has not yet been rebuilt with these.
+    - command -v rustc >/dev/null || { curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y; export PATH="$HOME/.cargo/bin:$PATH"; }
     - rustc --version
-
-    # Install Swift for native compilation tests
-    - wget -q https://download.swift.org/swift-6.3.2-release/ubuntu2204/swift-6.3.2-RELEASE/swift-6.3.2-RELEASE-ubuntu22.04.tar.gz
-    - tar xzf swift-6.3.2-RELEASE-ubuntu22.04.tar.gz
-    - mv swift-6.3.2-RELEASE-ubuntu22.04 /usr/share/swift
-    - export PATH="/usr/share/swift/usr/bin:$PATH"
-
-    # Install Perl modules
-    - cpan -T Net::EmptyPort Term::ANSIColor 2>&1 || true
-
-    # Prepare ARO binary
+    - perl -MNet::EmptyPort -e1 2>/dev/null || cpan -T Net::EmptyPort Term::ANSIColor 2>&1 || true
+    - |
+      if ! command -v swift >/dev/null; then
+        wget -q https://download.swift.org/swift-6.3.2-release/ubuntu2204/swift-6.3.2-RELEASE/swift-6.3.2-RELEASE-ubuntu22.04.tar.gz
+        tar xzf swift-6.3.2-RELEASE-ubuntu22.04.tar.gz
+        mv swift-6.3.2-RELEASE-ubuntu22.04 /usr/share/swift
+        export PATH="/usr/share/swift/usr/bin:$PATH"
+      fi
+    - swift --version
     - chmod +x ./aro-dist/aro
     - export ARO_BIN="$CI_PROJECT_DIR/aro-dist/aro"
-
-    # Copy runtime library to system location
     - mkdir -p /usr/local/lib
     - cp ./aro-dist/libARORuntime.a /usr/local/lib/libARORuntime.a
-
-    # Verify installation
     - ./aro-dist/aro --version
   script:
     - export PATH="$HOME/.cargo/bin:/usr/share/swift/usr/bin:/usr/lib/llvm-20/bin:$PATH"
@@ -578,17 +904,67 @@ integration:linux:
     # metadata relocations when linking the plugin .so (PREL32/PC32
     # "recompile with -fPIC" errors).
     - |
+      # Pre-warm the Swift plugin packages before the harness runs.
+      #
+      # Each plugin depends on aro-plugin-sdk-swift, whose `@AROExport` macro
+      # pulls in swift-syntax — and swift-syntax is 421s of each 443s build.
+      # Five plugins meant ~35 minutes of compiling the identical macro graph
+      # five times, which was most of this job (GitLab #593).
+      #
+      # Two things avoid that work rather than merely overlapping it:
+      #
+      #   --enable-experimental-prebuilts  use the prebuilt swift-syntax
+      #     instead of compiling it. Default-on from Swift 6.4; probed here
+      #     because this job pins 6.3.2, and an unrecognised flag would fail
+      #     every plugin build.
+      #
+      #   --cache-path  one dependency cache for all five packages, so the
+      #     checkouts are fetched once. Measured as worth ~8s per build —
+      #     small, but it also means four fewer chances to hit github.com.
+      #
+      # A shared --scratch-path was measured and deliberately NOT used: a
+      # scratch directory does not accumulate compiled products across root
+      # packages, so alternating between plugins thrashes it. Re-building an
+      # unchanged package into a shared scratch still cost full build time.
+      # Put the Swift toolchain's own bin directory first for these builds.
+      #
+      # The exports above add /usr/lib/llvm-20/bin to PATH so `aro build` finds
+      # llc-20 and clang-20. But a plugin build is `swift build`, which
+      # compiles C targets and passes -index-store-path — a flag upstream
+      # LLVM's clang rejects. Deriving the directory from `command -v swift`
+      # keeps the toolchain ahead of LLVM 20 whether swift came from the CI
+      # image or from the tarball fallback, instead of relying on a hardcoded
+      # path that is empty on one of them (GitLab #596).
+      SWIFT_BIN="$(dirname "$(command -v swift)")"
+      PREBUILTS=""
+      if PATH="$SWIFT_BIN:$PATH" swift build --help 2>&1 | grep -q 'enable-experimental-prebuilts'; then
+        PREBUILTS="--enable-experimental-prebuilts"
+        echo "=== swift-syntax prebuilts: supported, enabled"
+      else
+        echo "=== swift-syntax prebuilts: not supported by this toolchain, building from source"
+      fi
+      PLUGIN_CACHE="$CI_PROJECT_DIR/.plugin-dep-cache"
+      mkdir -p "$PLUGIN_CACHE"
       for pkg in Examples/*/plugins/*/Package.swift Examples/*/Plugins/*/Package.swift; do
         [ -f "$pkg" ] || continue
         dir="$(dirname "$pkg")"
         echo "=== Pre-warming plugin build: $dir"
-        (cd "$dir" && PATH="/usr/share/swift/usr/bin:$PATH" swift build -c release) || { echo "ERROR: pre-warm build failed for $dir"; exit 1; }
+        (cd "$dir" && PATH="$SWIFT_BIN:$PATH" swift build -c release $PREBUILTS --cache-path "$PLUGIN_CACHE") || { echo "ERROR: pre-warm build failed for $dir"; exit 1; }
       done
 
     - chmod +x Tests/IntegrationTestsRunner/run-tests.pl
-    # K8s runner pod is small (~1–2 vCPUs); -j 2 gets a real speedup
-    # without thrashing the cooperative pool.
-    - perl Tests/IntegrationTestsRunner/run-tests.pl --verbose -j 2
+    # `auto` asks the cgroup how many CPUs this pod may actually use and
+    # clamps the answer to 2-4. The pod was assumed to be ~1-2 vCPUs, which
+    # is why this was pinned at -j 2; nobody had measured it, and `nproc`
+    # would not have answered the question -- inside a container it reports
+    # the node's processors. The run now prints what it found, so the number
+    # can be chosen from data rather than from the assumption (GitLab #597).
+    #
+    # The floor of 2 means this can never be slower than the pinned value it
+    # replaces. Raising the ceiling is only safe because the console
+    # executors now take ports from a worker-local lane like the HTTP one,
+    # closing the probe race that made higher concurrency flaky.
+    - perl Tests/IntegrationTestsRunner/run-tests.pl --verbose -j auto
   artifacts:
     when: on_failure
     name: test-failures-linux
@@ -600,7 +976,11 @@ integration:linux:
 
 integration:repl:
   stage: integration
-  image: ubuntu:22.04
+  # The CI image, like every other job that needs the toolchain. This was the
+  # last one adding the LLVM apt repository for itself: it installed perl,
+  # libgit2, libzmq, libcurl and libllvm20 on a bare ubuntu:22.04, which the
+  # image already carries (GitLab #596).
+  image: $CI_REGISTRY_IMAGE/aro-ci:latest
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == "main"
@@ -610,18 +990,8 @@ integration:repl:
     - job: build:linux
       artifacts: true
   before_script:
-    - apt-get update -qq
-    - export DEBIAN_FRONTEND=noninteractive
-    - apt-get install -y -qq wget gnupg software-properties-common perl libgit2-dev libcurl4
-    # Add LLVM APT repository for LLVM 20 (required for aro binary which links against libLLVM-20)
-    - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-    - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
-    - apt-get update -qq
-    - apt-get install -y -qq libllvm20
-    # Prepare ARO binary
     - chmod +x ./aro-dist/aro
     - export ARO_BIN="$CI_PROJECT_DIR/aro-dist/aro"
-    # Verify installation
     - ./aro-dist/aro --version
   script:
     - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
@@ -645,7 +1015,7 @@ integration:repl:
 # version (pyproject asks for >=3.9; jammy has 3.10).
 integration:jupyter:
   stage: integration
-  image: ubuntu:22.04
+  image: $CI_REGISTRY_IMAGE/aro-ci:latest
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == "main"
@@ -655,13 +1025,6 @@ integration:jupyter:
     - job: build:linux
       artifacts: true
   before_script:
-    - apt-get update -qq
-    - export DEBIAN_FRONTEND=noninteractive
-    - apt-get install -y -qq wget gnupg ca-certificates libgit2-dev libcurl4 python3 python3-pip
-    - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-    - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
-    - apt-get update -qq
-    - apt-get install -y -qq libllvm20
     - chmod +x ./aro-dist/aro
     - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
     - ./aro-dist/aro --version
@@ -739,7 +1102,7 @@ integration:jupyter:
 # genuinely does not work on Linux yet.
 repl:smoke:
   stage: integration
-  image: swift:6.3-jammy
+  image: $CI_REGISTRY_IMAGE/aro-ci:latest
   allow_failure: true
   rules:
     - if: $CI_COMMIT_TAG
@@ -749,11 +1112,6 @@ repl:smoke:
     - job: build:linux
       artifacts: true
   before_script:
-    - apt-get update -qq
-    - apt-get install -y -qq wget gnupg ca-certificates libgit2-dev >/dev/null
-    - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-    - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
-    - apt-get update -qq && apt-get install -y -qq libllvm20 gdb >/dev/null
     - chmod +x ./aro-dist/aro
   script:
     - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
@@ -787,6 +1145,78 @@ repl:smoke:
       echo "=== summary: startup=$rc_startup compute=$rc_compute ==="
       test "$rc_startup" -eq 0
       test "$rc_compute" -eq 0
+
+# =============================================================================
+# The training catalogs are generated from the runtime, not hand-maintained
+# (GitLab #779)
+# =============================================================================
+# Train/script/aro_action_catalog.json and its two siblings are the ground
+# truth the corpus is graded against: the verb-authority gate, the syntax-QA
+# answers and the hallucination metric all read them. They were extracted by
+# scanning Swift sources and had drifted a month behind — `Reverse` was
+# missing, so valid code counted as hallucinated, and `Store … in` was listed
+# as valid although `aro check` rejects it. They come from
+# `aro actions --format json` now, and this job fails when the committed JSON
+# no longer matches the binary that built alongside it.
+train:catalogs:
+  stage: integration
+  image: $CI_REGISTRY_IMAGE/aro-ci:latest
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_COMMIT_BRANCH =~ /^release\/.*/
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: build:linux
+      artifacts: true
+  before_script:
+    - chmod +x ./aro-dist/aro
+    - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
+    - export ARO_BIN="$CI_PROJECT_DIR/aro-dist/aro"
+    - "$ARO_BIN --version"
+  script:
+    - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
+    - export ARO_BIN="$CI_PROJECT_DIR/aro-dist/aro"
+    - python3 Train/script/extract_action_catalog.py --check
+    - python3 Train/script/extract_action_verbs.py --check
+    - python3 Train/script/extract_qualifier_catalog.py --check
+
+# =============================================================================
+# The corpus is re-validated when the language changes (GitLab #783)
+# =============================================================================
+# Training data was validated against the binary of the day it was generated
+# and then never asked again, so rows survived teaching a `where` form, a
+# qualifier and a `Compare` shape the language had since changed. This runs
+# the re-validator over the training data that lives in the repository —
+# Train/Material/curated.jsonl, the highest-weighted source in the mixture —
+# against the binary from this very pipeline. The generated corpora under
+# Train/data/ are not in the repository; the same command validates them on
+# the training host.
+train:corpus:
+  stage: integration
+  image: $CI_REGISTRY_IMAGE/aro-ci:latest
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_COMMIT_BRANCH =~ /^release\/.*/
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: build:linux
+      artifacts: true
+  before_script:
+    - chmod +x ./aro-dist/aro
+    - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
+    - export ARO_BIN="$CI_PROJECT_DIR/aro-dist/aro"
+    - "$ARO_BIN --version"
+  script:
+    - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
+    - export ARO_BIN="$CI_PROJECT_DIR/aro-dist/aro"
+    - python3 Train/script/revalidate_corpus.py Train/Material/curated.jsonl --jobs 4 --fail-under 100 --report corpus-validation.json
+  artifacts:
+    when: always
+    paths:
+      - corpus-validation.json
+    expire_in: 1 week
 
 # =============================================================================
 # Documentation Stage
@@ -1040,6 +1470,15 @@ docker:buildsystem:
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == "main"
+  needs:
+    - job: github-token
+      artifacts: true
+      optional: true
+    # `needs` replaces the implicit "wait for the previous stage", so the
+    # test-stage gate this job already had is named here rather than lost.
+    - job: test
+    - job: proposals
+    - job: action-reference
   variables:
     IMAGE_NAME: $CI_REGISTRY_IMAGE/aro-buildsystem
   before_script:
@@ -1061,11 +1500,63 @@ docker:buildsystem:
       --context=docker/buildsystem/
       --dockerfile=docker/buildsystem/Dockerfile
       --build-arg=ARO_VERSION=${CI_COMMIT_REF_NAME}
+      --build-arg=GITHUB_TOKEN=${GITHUB_TOKEN}
       --build-arg=SKIP_TESTS=true
       --cache=true
       --cache-repo=${CI_REGISTRY_IMAGE}/cache
       --cache-ttl=168h
       $DESTINATIONS
+
+# =============================================================================
+# CI toolchain image (GitLab #596)
+# =============================================================================
+# Publishes the image the CI jobs will run on, so they stop installing LLVM
+# and friends for themselves — about six minutes per job, five jobs per
+# pipeline, plus a call to apt.llvm.org each time that has already failed a
+# job in this project.
+#
+# This publishes the image only. The jobs are moved onto it in a follow-up,
+# because a job's `image:` must already exist in the registry when the job
+# starts: switching them in the same commit would mean the pipeline that
+# builds the image is also the first to require it, and every job would fail
+# pulling a tag that is not there yet.
+docker:ci:
+  stage: build
+  image:
+    name: gcr.io/kaniko-project/executor:v1.23.2-debug
+    entrypoint: [""]
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    # Build it on merge requests that change the image itself, so a broken
+    # Dockerfile is caught by the change that breaks it rather than on main.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - docker/ci/Dockerfile
+        - .gitlab-ci.yml
+  variables:
+    IMAGE_NAME: $CI_REGISTRY_IMAGE/aro-ci
+  before_script:
+    - mkdir -p /kaniko/.docker
+    - echo "{\"auths\":{\"$CI_REGISTRY\":{\"auth\":\"$(echo -n $CI_REGISTRY_USER:$CI_REGISTRY_PASSWORD | base64 -w 0)\"}}}" > /kaniko/.docker/config.json
+  script:
+    # On a merge request, build to validate but do not publish: `:latest` is
+    # what every job will pull, and an unmerged branch must not replace it.
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        DESTINATION="--no-push"
+      elif [ -n "$CI_COMMIT_TAG" ]; then
+        DESTINATION="--destination=$IMAGE_NAME:$CI_COMMIT_TAG --destination=$IMAGE_NAME:latest"
+      else
+        DESTINATION="--destination=$IMAGE_NAME:latest"
+      fi
+    - /kaniko/executor
+      --context=$CI_PROJECT_DIR
+      --dockerfile=docker/ci/Dockerfile
+      --cache=true
+      --cache-repo=${CI_REGISTRY_IMAGE}/cache
+      --cache-ttl=168h
+      $DESTINATION
 
 docker:runtime:
   stage: build

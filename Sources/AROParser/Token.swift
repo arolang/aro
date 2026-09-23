@@ -251,6 +251,31 @@ public struct Token: Sendable, Equatable, Locatable, CustomStringConvertible {
         self.lexeme = lexeme
     }
     
+    /// Whether this token is a *word* — spelled out of letters, whatever role
+    /// the lexer gave it.
+    ///
+    /// Used for the segments of a hyphenated name, where a reserved word is
+    /// just a word: `created-at`, `content-type`, `valid-from`,
+    /// `Content-Type` (GitLab #579, #583). Distinct from
+    /// `TokenKind.isIdentifierLike`, which answers "may this stand alone as a
+    /// name" — a much stronger claim, and one that must stay narrow.
+    ///
+    /// Decided on the lexeme rather than the kind, because ARO models each
+    /// keyword as its own `TokenKind` case; listing them would go stale the
+    /// next time one is added. Literals and punctuation are excluded
+    /// explicitly: a hyphen followed by `42`, `"x"` or `(` is not a longer
+    /// name.
+    public var isWordShaped: Bool {
+        switch kind {
+        case .stringLiteral, .intLiteral, .floatLiteral, .regexLiteral, .stringSegment:
+            return false
+        default:
+            break
+        }
+        guard let first = lexeme.first, first.isLetter || first == "_" else { return false }
+        return lexeme.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+    }
+
     public var description: String {
         "\(kind) at \(span)"
     }
@@ -265,6 +290,27 @@ extension TokenKind {
         return false
     }
 
+    /// True for reserved words — `when`, `while`, `and`, `is`, … — as opposed
+    /// to identifiers, literals, punctuation and articles.
+    ///
+    /// Diagnostics only (GitLab #548): a keyword's description is the bare
+    /// word, so "Expected identifier, but got while" read as if the parser had
+    /// disliked a perfectly ordinary name. Naming it a keyword tells the reader
+    /// what to change.
+    public var isKeyword: Bool {
+        switch self {
+        case .identifier, .stringLiteral, .intLiteral, .floatLiteral, .regexLiteral,
+             .stringSegment, .interpolationStart, .interpolationEnd,
+             .true, .false, .nil, .null,
+             .article, .preposition, .eof:
+            return false
+        default:
+            // Everything else is either punctuation (described by its symbol)
+            // or a reserved word (described by the word itself).
+            return description.first?.isLetter == true
+        }
+    }
+
     /// Checks if this token can be used as an identifier in contexts like business activity names.
     /// Includes actual identifiers plus keywords that are valid words (e.g., "Error").
     public var isIdentifierLike: Bool {
@@ -272,7 +318,14 @@ extension TokenKind {
         case .identifier:
             return true
         // Keywords that can appear in business activity names
-        case .error, .match, .case, .otherwise, .`if`, .`else`:
+        //
+        // `guard` is here because it is an ordinary domain noun — *Access
+        // Guard*, *Rate Guard*, *Schema Guard* — and the parser never consumes
+        // the token as a keyword anywhere: a guard clause is written `when` or
+        // `where`. So the reserved word existed only to *break* an identifier
+        // sequence, which made `(Application-Start: Guard)` report "Missing
+        // business activity" at the activity it had just read (GitLab #584).
+        case .error, .match, .case, .otherwise, .`if`, .`else`, .`guard`:
             return true
         default:
             return false

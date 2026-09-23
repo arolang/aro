@@ -56,15 +56,26 @@ struct DebugCommand: AsyncParsableCommand {
     @Option(name: .shortAndLong, help: "Override the entry point feature set")
     var entryPoint: String = "Application-Start"
 
-    @Option(name: .long, parsing: .upToNextOption, help: "Initial breakpoints (line numbers or verb names)")
+    // These three take one value per occurrence and are repeatable
+    // (`--breakpoint 5 --breakpoint Emit`). They must NOT be
+    // `.upToNextOption`: that spelling keeps consuming bare words until
+    // the next `-`-prefixed token, so a flag written *before* the path —
+    // `aro debug --breakpoint 5 ./MyApp` — ate the path as a second
+    // breakpoint and the command died with "Missing path", naming the
+    // argument it lost rather than the flag that took it (GitLab #550).
+    // Flag-before-path is the conventional spelling and the one every
+    // other `aro` subcommand accepts, and repeatable is what the
+    // debugging guide has always documented, so one value per
+    // occurrence is both the compatible and the expected reading.
+    @Option(name: .long, help: "Initial breakpoint (line number or verb name); repeatable")
     var breakpoint: [String] = []
 
-    @Option(name: .long, parsing: .upToNextOption,
-            help: "Conditional breakpoint(s) as \"LINE=EXPRESSION\" — pauses only when EXPRESSION is truthy (issue #259)")
+    @Option(name: .long,
+            help: "Conditional breakpoint as \"LINE=EXPRESSION\" — pauses only when EXPRESSION is truthy; repeatable (issue #259)")
     var breakCondition: [String] = []
 
-    @Option(name: .long, parsing: .upToNextOption,
-            help: "Logpoint(s) as \"LINE=MESSAGE\" — logs MESSAGE (with {var} interpolation) without pausing (issue #259)")
+    @Option(name: .long,
+            help: "Logpoint as \"LINE=MESSAGE\" — logs MESSAGE (with {var} interpolation) without pausing; repeatable (issue #259)")
     var logpoint: [String] = []
 
     @Flag(name: .long, help: "Speak Debug Adapter Protocol over stdio (issue #229 Phase 2)")
@@ -218,6 +229,12 @@ struct DebugCommand: AsyncParsableCommand {
         var allDiagnostics: [Diagnostic] = []
         var compiledPrograms: [AnalyzedProgram] = []
 
+        // Cross-file `Application.<Name>` resolution (#587).
+        let declaredActions = UserActionRegistry.declared(inFiles: appConfig.sourceFiles)
+
+        // Feature-set name → the file that declared it (GitLab #555).
+        var sourceFileIndex: [String: String] = [:]
+
         for sourceFile in appConfig.sourceFiles {
             let source: String
             do {
@@ -226,10 +243,17 @@ struct DebugCommand: AsyncParsableCommand {
                 print("Error reading \(sourceFile.lastPathComponent): \(error)")
                 throw ExitCode.failure
             }
-            let result = compiler.compile(source)
+            let result = compiler.compile(source, declaredUserActions: declaredActions)
             allDiagnostics.append(contentsOf: result.diagnostics)
             if result.isSuccess {
                 compiledPrograms.append(result.analyzedProgram)
+                // Remember which file each feature set came from, so a
+                // breakpoint can name a file other than the entry one
+                // (GitLab #555). This loop is the only place that knows;
+                // once the programs are merged the association is gone.
+                for featureSet in result.analyzedProgram.program.featureSets {
+                    sourceFileIndex[featureSet.name] = sourceFile.lastPathComponent
+                }
             }
         }
 
@@ -356,6 +380,11 @@ struct DebugCommand: AsyncParsableCommand {
         // file that declared it; finding the exact one would require walking
         // the AST. Phase 1 uses the rootPath basename as a stand-in so
         // breakpoints set by file name still show meaningful context.
+        // Fallback only: used for a feature set that is not in the index
+        // (a plugin's .aro files, say). Per-feature-set attribution comes
+        // from `sourceFileIndex` — this one value cannot describe a
+        // multi-file application, which is what made `b orders.aro:12`
+        // unmatchable and `b 12` pick up the wrong file (GitLab #555).
         let sourceFileHint = appConfig.sourceFiles.first?.path ?? ""
 
         if !dap {
@@ -375,7 +404,9 @@ struct DebugCommand: AsyncParsableCommand {
         do {
             try await Debug.$controller.withValue(controller) {
                 try await Debug.$currentSourceFile.withValue(sourceFileHint) {
-                    _ = try await application.run()
+                    try await Debug.$sourceFileIndex.withValue(sourceFileIndex) {
+                        _ = try await application.run()
+                    }
                 }
             }
             await controller.didEnd(error: nil)

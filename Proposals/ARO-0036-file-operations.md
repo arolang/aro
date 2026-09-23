@@ -20,11 +20,18 @@ Check if a file or directory exists.
 ```aro
 Exists the <result> for the <file: path>.
 Exists the <result> for the <directory: path>.
+Exists the <result> for "./path".
 ```
+
+The bare-string form takes the path directly, the same way Write and Read
+accept one. It checks plain existence; only the `<file: …>` / `<directory: …>`
+spellings additionally require the entry to be of that type.
 
 ### 1.2 Result
 
-Returns a boolean: `true` if exists, `false` otherwise.
+Returns a boolean: `true` if exists, `false` otherwise. All three spellings
+bind a real boolean — usable in `when` guards — and agree with each other
+(GitLab #494).
 
 ### 1.3 Examples
 
@@ -119,9 +126,21 @@ Copy files or directories.
 ### 4.1 Syntax
 
 ```aro
-Copy the <file: source> to the <destination: target>.
-Copy the <directory: source> to the <destination: target>.
+Copy the <name: source> to the <destination: target>.
 ```
+
+The result slot is a **binding whose name the author picks**, and `source` is
+read from its specifier. `file` and `directory` are the conventional names, not
+required ones:
+
+```aro
+Copy the <file: source> to the <destination: target>.        (* conventional *)
+Copy the <backup: source> to the <destination: target>.      (* binds `backup` *)
+```
+
+Requiring the literal word meant two copies in one feature set both rebound
+`file`, which immutability refuses — so the documented workaround was to split
+them across feature sets (GitLab #830). `Move` reads identically.
 
 ### 4.2 Behavior
 
@@ -143,6 +162,10 @@ Copy the <directory: "./src"> to the <destination: "./backup/src">.
 Create the <source-path> with "./data/input.json".
 Create the <dest-path> with "./archive/input.json".
 Copy the <file: source-path> to the <destination: dest-path>.
+
+(* Two copies in one feature set, each binding its own result *)
+Copy the <template-backup: "./template.txt"> to the <destination: "./bak/template.txt">.
+Copy the <config-backup: "./config.yaml"> to the <destination: "./bak/config.yaml">.
 ```
 
 ---
@@ -194,13 +217,47 @@ List the <result> from the <directory: path>.
 
 ```aro
 List the <result> from the <directory: path> matching "pattern".
+List the <result> from the <directory: path> matching <pattern-variable>.
 ```
+
+The pattern is a POSIX `fnmatch(3)` glob, evaluated with no flags:
+
+| Form | Matches |
+|------|---------|
+| `*` | any run of characters, including none |
+| `?` | exactly one character |
+| `[abc]`, `[a-z]` | one character from the set or range |
+| `[!abc]`, `[^abc]` | one character *not* in the set |
+| `\*`, `\?` | a literal `*` or `?` |
+
+Four properties the glob has, and the `Filter … contains` workaround it
+replaces does not:
+
+- **It is anchored.** The whole name must match, so `"*.csv"` keeps `a.csv`
+  and rejects `report.csvx` — the substring filter kept both.
+- **It matches the entry *name*, not the path.** Only the last component is
+  ever tested, so `"*.csv"` behaves the same at any depth under
+  `recursively`.
+- **It is case-sensitive** (POSIX default): `"*.md"` does not match
+  `README.MD`.
+- **It filters entries, so it filters directories too.** A glob is not a
+  file test; `"s*"` keeps a subdirectory named `sub`.
+
+A leading dot is not special (no `FNM_PERIOD`), so `"*.csv"` also keeps
+`.hidden.csv`. A pattern that matches nothing yields an empty listing —
+never the unfiltered directory.
+
+`matching` is a List clause. On any other verb it is a check-time error
+rather than a clause the action would quietly ignore.
 
 ### 6.3 Recursive Listing
 
 ```aro
 List the <result> from the <directory: path> recursively.
 ```
+
+The older qualifier spelling — `List the <all-files: recursively> from the
+<directory: path>.` — remains valid.
 
 ### 6.4 Examples
 
@@ -216,6 +273,10 @@ List the <all-files> from the <directory: "./project"> recursively.
 
 (* Combine pattern and recursion *)
 List the <all-tests> from the <directory: "."> matching "*_test.aro" recursively.
+
+(* The glob may come from a variable — a config file can drive it *)
+Extract the <glob> from the <config: pattern>.
+List the <exports> from the <directory: "./out"> matching <glob>.
 ```
 
 ### 6.5 Result Properties
@@ -238,24 +299,35 @@ Remove files and directories.
 ### 7.1 Syntax
 
 ```aro
-Delete the <file: path>.
-Delete the <directory: path>.
+Delete the <result> from the <file: path>.
+Delete the <result> from the <directory: path>.
+Delete the <result> from "./path".
 ```
+
+The bare-string form takes the path directly, the same way Write and Read
+accept one. A string variable in object position is also treated as a path.
 
 ### 7.2 Behavior
 
 - **Files**: Removes the file
 - **Directories**: Recursively removes directory and contents
-- No error if path doesn't exist
+- A missing path is an error, matching Copy and Move on a missing source
+  (ARO-0006: the runtime reports the failed statement). Deleting a file that
+  is already gone — for example on a rerun — fails loudly rather than
+  answering ok.
+- Deletion emits a `file.deleted` event on success
 
 ### 7.3 Examples
 
 ```aro
 (* Delete a file *)
-Delete the <file: "./temp/cache.json">.
+Delete the <cleared> from the <file: "./temp/cache.json">.
 
 (* Delete a directory *)
-Delete the <directory: "./build">.
+Delete the <removed> from the <directory: "./build">.
+
+(* Bare string path *)
+Delete the <gone> from "./scratch-probe.txt".
 ```
 
 ---
@@ -269,6 +341,7 @@ File operations follow ARO's error philosophy—errors are descriptive and autom
 | Stat | File not found | `Cannot stat the info for the file: "./missing.txt"` |
 | Copy | Source not found | `Cannot copy the file: "./missing.txt" to the destination` |
 | Move | Permission denied | `Cannot move the file: "./locked.txt" to the destination` |
+| Delete | Path not found | `Cannot delete the gone from "./missing.txt"` |
 
 ---
 
@@ -282,7 +355,12 @@ File operations follow ARO's error philosophy—errors are descriptive and autom
 | **Copy** | Copy file/dir | `Copy the <file: s> to the <destination: d>.` |
 | **Move** | Move/rename | `Move the <file: s> to the <destination: d>.` |
 | **List** | List directory | `List the <r> from the <directory: p>.` |
-| **Delete** | Remove file/dir | `Delete the <file: p>.` |
+| **Delete** | Remove file/dir | `Delete the <r> from the <file: p>.` |
+
+`Make` accepts `to`, `at` **and** `for` (`MakeAction.validPrepositions`), so the
+`at` spelling used throughout ARO-0008 §4 and the `to` spelling used here are
+both valid — they looked like a contradiction (GitLab #831) and are not. `to` is
+the spelling this proposal uses; either parses.
 
 ---
 

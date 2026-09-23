@@ -13,13 +13,13 @@ The Git actions are introduced in [ARO-0080](../../Proposals/ARO-0080-git-action
 
 ## The `<git>` System Object
 
-`<git>` represents a Git repository. With no qualifier, it points at the **current working directory**:
+`<git>` represents a Git repository. With no qualifier, it **discovers the enclosing repository** by walking upward from the current working directory — exactly like the `git` CLI, so it works from any subdirectory of a work tree (linked worktrees included):
 
 ```aro
 Retrieve the <status> from the <git>.
 ```
 
-To target a different repository, pass a path as a string qualifier:
+To target a different repository, pass a path as a string qualifier. An explicit path is opened as given — no upward discovery:
 
 ```aro
 Retrieve the <status> from the <git: "/srv/projects/my-repo">.
@@ -46,7 +46,7 @@ Extract the <clean> from the <status: clean>.
 Extract the <files> from the <status: files>.
 
 Log "On branch ${branch}" to the <console>.
-For each <change> in <files> {
+for each <change> in <files> {
     Extract the <path> from the <change: path>.
     Extract the <state> from the <change: status>.
     Log "${state} ${path}" to the <console>.
@@ -65,7 +65,7 @@ The `status` object exposes:
 
 ```aro
 Retrieve the <log> from the <git>.
-For each <entry> in <log> {
+for each <entry> in <log> {
     Extract the <hash>    from the <entry: short>.
     Extract the <message> from the <entry: message>.
     Extract the <author>  from the <entry: author>.
@@ -97,7 +97,7 @@ The `with` clause for `Stage` accepts:
 - A path string: `"src/main.aro"`
 - A list of paths: `["a.txt", "b.txt"]`
 
-`Commit` returns a commit object containing `hash`, `short`, `message`, and `author`. It also emits a `git.commit` event.
+`Commit` returns a commit object containing `hash`, `short`, `message`, and `author`. It also emits a `GitCommit` event.
 
 ## Push, Pull, Clone
 
@@ -149,16 +149,16 @@ Tag the <release> for the <git> with {
 |------------|---------|--------------|-------|
 | `Retrieve` | REQUEST | `from`       | `<status>`, `<log>`, `<branch>` |
 | `Stage`    | OWN     | `to`, `for`  | `with` accepts `"."`, path, or list |
-| `Commit`   | EXPORT  | `to`, `with` | Emits `git.commit`               |
-| `Pull`     | REQUEST | `from`       | Shells out; emits `git.pull`     |
-| `Push`     | EXPORT  | `to`, `with` | Shells out; emits `git.push`     |
-| `Clone`    | REQUEST | `from`, `with` | Shells out; emits `git.clone`  |
-| `Checkout` | OWN     | `from`, `to`, `with` | Emits `git.checkout`     |
-| `Tag`      | EXPORT  | `for`, `with` | Emits `git.tag`                  |
+| `Commit`   | EXPORT  | `to`, `with` | Emits `GitCommit`                |
+| `Pull`     | REQUEST | `from`       | Shells out; emits `GitPull`      |
+| `Push`     | EXPORT  | `to`, `with` | Shells out; emits `GitPush`      |
+| `Clone`    | REQUEST | `from`, `with` | Shells out; emits `GitClone`   |
+| `Checkout` | OWN     | `from`, `to`, `with` | Emits `GitCheckout`      |
+| `Tag`      | EXPORT  | `for`, `with` | Emits `GitTag`                   |
 
 ## Git Events
 
-Every mutating Git action emits a runtime event. You can write feature sets that listen for them like any other handler:
+Every mutating Git action emits an event, and a feature set subscribes to it the way it subscribes to any other — by naming it as its business activity. The read-only actions (`Retrieve` for status, log and branch) emit nothing; there is no state change to announce.
 
 | Event           | Trigger     | Payload                       |
 |-----------------|-------------|-------------------------------|
@@ -172,10 +172,25 @@ Every mutating Git action emits a runtime event. You can write feature sets that
 ```aro
 (Notify Release: GitTag Handler) {
     Extract the <name> from the <event: name>.
-    Send the <release-note> to the <slack-channel> with "Released ${name}".
+    Compute the <note> from "Released " ++ <name>.
+    Send the <note> to the <slack-channel> with { channel: "#releases" }.
     Return an <OK: status> for the <notification>.
 }
 ```
+
+**The name in the left column is the only spelling.** `aro actions` and the
+action reference also show an internal event type for each of these —
+`git.tag`, `git.commit` and so on — but a dot cannot appear in a business
+activity, so those are not handler names. Neither is the Swift type:
+`GitTagEvent`, `Tag` and `gittag` all name nothing. A handler whose activity
+matches no event is not an error; it simply never runs, so the symptom is
+silence rather than a message.
+
+**The payload is the fields in the table and nothing else.** A `GitCommit`
+handler can read `<event: hash>`, `<event: message>` and `<event: author>`;
+there is no commit object hiding behind the event. If a handler needs more
+than the event carries — a diff, a file list — it reads the repository itself
+with `Retrieve`.
 
 ## Worked Example
 
@@ -197,4 +212,4 @@ Use `Exec` only when the native action set really doesn't fit; native actions ar
 
 ---
 
-*Next: Appendix A — Action Reference*
+*Next: Chapter 49 — The Local Coding Assistant*

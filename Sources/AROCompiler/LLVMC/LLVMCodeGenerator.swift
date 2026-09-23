@@ -130,6 +130,9 @@ public final class LLVMCodeGenerator {
     ///   - staticPlugins: Optional array of statically-linked plugin metadata (native plugins)
     ///   - pythonPlugins: Optional array of embedded Python plugin metadata
     ///   - pythonBundle: Optional Python stdlib/deps bundle paths
+    ///   - linkMode: How the binary will be linked ("static" / "dynamic"),
+    ///     baked into `main` so the runtime can answer "may I dlopen a plugin?"
+    ///     from the build's decision rather than probing the loader (GitLab #618)
     /// - Returns: Code generation result with IR text
     /// - Throws: LLVMCodeGenError if generation fails
     public func generate(
@@ -140,6 +143,7 @@ public final class LLVMCodeGenerator {
         staticPlugins: [StaticPluginIRInfo]? = nil,
         pythonPlugins: [EmbeddedPythonPluginIRInfo]? = nil,
         pythonBundle: PythonBundleIRInfo? = nil,
+        linkMode: String? = nil,
         sourceFilename: String? = nil,
         sourceDirectory: String? = nil,
         sourceFileMap: [String: String]? = nil
@@ -192,7 +196,7 @@ public final class LLVMCodeGenerator {
         }
 
         // Generate main function
-        generateMainFunction(program: program, openAPISpecJSON: openAPISpecJSON, templatesJSON: templatesJSON, embeddedPlugins: embeddedPlugins, staticPlugins: staticPlugins, pythonPlugins: pythonPlugins, pythonBundle: pythonBundle)
+        generateMainFunction(program: program, openAPISpecJSON: openAPISpecJSON, templatesJSON: templatesJSON, embeddedPlugins: embeddedPlugins, staticPlugins: staticPlugins, pythonPlugins: pythonPlugins, pythonBundle: pythonBundle, linkMode: linkMode)
 
         // GitLab #616 — keep the linker from deleting feature sets that only
         // `dlsym` ever names. Must run after every feature set exists.
@@ -616,12 +620,22 @@ public final class LLVMCodeGenerator {
         // Build object descriptor
         let objectDesc = descriptors.buildObjectDescriptor(statement.object, prefix: prefix)
 
-        // Clear transient query modifiers before binding fresh ones (mirrors FeatureSetExecutor lines 248-256)
-        // Without this, where/by bindings from earlier Retrieve calls persist and contaminate
-        // subsequent Retrieve calls (e.g. "Retrieve all" after "Retrieve where key = X" would
-        // incorrectly still filter by key = X).
-        for transientKey in ["_where_field_", "_where_op_", "_where_value_", "_by_pattern_", "_by_flags_", "_by_field_",
-                             "_aggregation_type_", "_aggregation_field_", "_default_value_"] {
+        // Clear this statement's framework variables before binding fresh ones.
+        // Without this, a modifier from an earlier statement persists and
+        // contaminates the next one — "Retrieve all" after "Retrieve where key
+        // is X" would still filter by key = X, and a `join` with no `with`
+        // clause would reuse the previous `join`'s separator (GitLab #552).
+        // `_with_` carries the same risk for payloads: Store reads it to decide
+        // whether the statement named an inline record, so a leftover binding
+        // would make the next `Store the <x> into the <repo>.` store the wrong
+        // value (GitLab #515).
+        //
+        // The names come from `FrameworkVariables.transientKeys`, the same
+        // constant `FeatureSetExecutor.executeAROStatement` iterates. This list
+        // used to be written out here by hand and covered 14 of the
+        // interpreter's 21 names, so seven modifiers leaked in compiled mode
+        // only and the two modes printed different answers for one program.
+        for transientKey in FrameworkVariables.transientKeys {
             let keyStr = ctx.stringConstant(transientKey)
             _ = ctx.module.insertCall(externals.variableUnbind, on: [ctx.currentContextVar!, keyStr], at: ctx.insertionPoint)
         }
@@ -843,8 +857,39 @@ public final class LLVMCodeGenerator {
         // PublishStatement, RequireStatement, and BreakStatement don't bind new variables
     }
 
+    /// The name the compiled loop resolves its collection from, plus the
+    /// specifiers to walk after resolving it.
+    ///
+    /// A noun collection resolves its own name. An expression collection
+    /// (GitLab #519) has no name, so it is evaluated once — before the loop
+    /// blocks, matching the interpreter — and bound to a per-loop framework
+    /// variable the rest of the codegen then treats as an ordinary name.
+    /// The `_` prefix marks it as a framework variable, which is what makes
+    /// re-entering the loop (an outer loop, a re-triggered feature set) legal
+    /// under immutability.
+    private func bindForEachCollection(_ loop: ForEachLoop, index: Int) -> (base: String, specifiers: [String]) {
+        if let noun = loop.collection {
+            return (noun.base, noun.specifiers)
+        }
+        let temp = "_foreach\(index)_collection_"
+        if let expression = loop.collectionExpression {
+            let tempName = ctx.stringConstant(temp)
+            let exprJSON = ctx.stringConstant(serializer.serializeExpression(expression))
+            _ = ctx.module.insertCall(
+                externals.evaluateAndBind,
+                on: [ctx.currentContextVar!, tempName, exprJSON],
+                at: ctx.insertionPoint
+            )
+        }
+        return (temp, [])
+    }
+
     private func generateForEachLoop(_ loop: ForEachLoop, index: Int, errorBlock: BasicBlock) {
         let prefix = "foreach\(index)"
+
+        // Evaluate an expression collection into a temporary before any loop
+        // block exists, so it runs exactly once on entry.
+        let source = bindForEachCollection(loop, index: index)
 
         // Create loop blocks
         let condBlock = ctx.module.appendBlock(named: "\(prefix)_cond", to: ctx.currentFunction!)
@@ -861,10 +906,10 @@ public final class LLVMCodeGenerator {
         // `arrayEndBlock` that frees `collection` and then falls through to `endBlock`.
         // The stream path jumps directly to `endBlock` (no collection box to free).
         var arrayEndBlock: BasicBlock? = nil
-        if loop.collection.specifiers.isEmpty {
+        if source.specifiers.isEmpty {
             arrayEndBlock = ctx.module.appendBlock(named: "\(prefix)_aend", to: ctx.currentFunction!)
 
-            let collVarName = ctx.stringConstant(loop.collection.base)
+            let collVarName = ctx.stringConstant(source.base)
             let isStreamResult = ctx.module.insertCall(
                 externals.isStream,
                 on: [ctx.currentContextVar!, collVarName],
@@ -879,14 +924,14 @@ public final class LLVMCodeGenerator {
 
             // === Stream path ===
             ctx.setInsertionPoint(atEndOf: streamPath)
-            generateStreamForEachLoop(loop, index: index, endBlock: endBlock, errorBlock: errorBlock)
+            generateStreamForEachLoop(loop, collectionName: source.base, index: index, endBlock: endBlock, errorBlock: errorBlock)
 
             // === Array path (fall-through to existing logic) ===
             ctx.setInsertionPoint(atEndOf: arrayPath)
         }
 
         // Resolve collection (with optional specifier for nested properties like <team: members>)
-        let collectionName = ctx.stringConstant(loop.collection.base)
+        let collectionName = ctx.stringConstant(source.base)
         var collection = ctx.module.insertCall(
             externals.variableResolve,
             on: [ctx.currentContextVar!, collectionName],
@@ -896,7 +941,7 @@ public final class LLVMCodeGenerator {
         // Handle specifiers to access nested properties.
         // Each aro_dict_get call returns a NEW passRetained box wrapping the nested value,
         // making the previous box unreachable — free it before reassigning.
-        for spec in loop.collection.specifiers {
+        for spec in source.specifiers {
             let specName = ctx.stringConstant(spec)
             let prevCollection = collection
             collection = ctx.module.insertCall(
@@ -1077,6 +1122,7 @@ public final class LLVMCodeGenerator {
     /// which drives iteration from within a Task while blocking the calling thread.
     private func generateStreamForEachLoop(
         _ loop: ForEachLoop,
+        collectionName: String,
         index: Int,
         endBlock: BasicBlock,
         errorBlock: BasicBlock
@@ -1175,7 +1221,7 @@ public final class LLVMCodeGenerator {
         ctx.currentEarlyReturnBlock = outerEarlyReturn
 
         // --- Call aro_runtime_foreach_stream in the outer function ---
-        let collVarName = ctx.stringConstant(loop.collection.base)
+        let collVarName = ctx.stringConstant(collectionName)
         _ = ctx.module.insertCall(
             externals.foreachStream,
             on: [ctx.currentContextVar!, collVarName, bodyFunc],
@@ -1372,7 +1418,55 @@ public final class LLVMCodeGenerator {
 
     // MARK: - Publish Statement Generation
 
+    /// A bare `<name>` with no qualifier, for the statements whose descriptors
+    /// name a variable rather than a noun the author wrote.
+    ///
+    /// `Publish` and `Require` used to open-code both descriptor structs field
+    /// by field — alloca, base, specifiers, count — although `DescriptorBuilder`
+    /// does exactly that for every other statement. Handing it a synthetic noun
+    /// keeps the layout in one place.
+    private static func plainNoun(_ name: String) -> QualifiedNoun {
+        QualifiedNoun(base: name, span: .unknown)
+    }
+
     private func generatePublishStatement(_ statement: PublishStatement, index: Int, errorBlock: BasicBlock) {
+        // A `when` guard on Publish (GitLab #830 item 14), emitted the same
+        // way `generateAROStatement` emits one: branch past the whole
+        // publish when the condition is false. Interpreter and binary have
+        // to agree here — a publish that happens in one mode and not the
+        // other changes what every reader of that name sees.
+        var guardMergeBlock: BasicBlock?
+        if let condition = statement.statementGuard.condition {
+            let prefix = "pub\(index)"
+            let skipBlock = ctx.module.appendBlock(named: "\(prefix)_skip", to: ctx.currentFunction!)
+            let bodyBlock = ctx.module.appendBlock(named: "\(prefix)_body", to: ctx.currentFunction!)
+            let mergeBlock = ctx.module.appendBlock(named: "\(prefix)_merge", to: ctx.currentFunction!)
+            guardMergeBlock = mergeBlock
+
+            let conditionJSON = ctx.stringConstant(serializer.serializeExpression(condition))
+            let guardResult = ctx.module.insertCall(
+                externals.evaluateWhenGuard,
+                on: [ctx.currentContextVar!, conditionJSON],
+                at: ctx.insertionPoint
+            )
+            let guardPassed = ctx.module.insertIntegerComparison(
+                .ne, guardResult, ctx.i32Type.zero, at: ctx.insertionPoint
+            )
+            ctx.module.insertCondBr(if: guardPassed, then: bodyBlock, else: skipBlock,
+                                    at: ctx.insertionPoint)
+
+            ctx.setInsertionPoint(atEndOf: skipBlock)
+            ctx.module.insertBr(to: mergeBlock, at: ctx.insertionPoint)
+
+            ctx.setInsertionPoint(atEndOf: bodyBlock)
+        }
+        defer {
+            if let mergeBlock = guardMergeBlock {
+                ctx.module.insertBr(to: mergeBlock, at: ctx.insertionPoint)
+                ctx.setInsertionPoint(atEndOf: mergeBlock)
+            }
+        }
+
         let ip = ctx.insertionPoint
 
         // Bind the publish alias
@@ -1393,55 +1487,16 @@ public final class LLVMCodeGenerator {
             at: ip
         )
 
-        // Build result descriptor for the publish action
-        let descType = types.resultDescriptorType
-        let resultDesc = ctx.module.insertAlloca(descType, atEntryOf: ctx.currentFunction!)
-
-        let baseStr = ctx.stringConstant(statement.externalName)
-        let basePtr = ctx.module.insertGetStructElementPointer(
-            of: resultDesc, typed: descType, index: 0, at: ip
+        // Descriptors for the publish action: the alias is the result, the
+        // internal variable the object. Neither carries specifiers.
+        let prefix = "pub\(index)"
+        let resultDesc = descriptors.buildResultDescriptor(
+            Self.plainNoun(statement.externalName), prefix: prefix
         )
-        ctx.module.insertStore(baseStr, to: basePtr, at: ip)
-
-        // Specifiers = null
-        let specsPtr = ctx.module.insertGetStructElementPointer(
-            of: resultDesc, typed: descType, index: 1, at: ip
+        let objectDesc = descriptors.buildObjectDescriptor(
+            ObjectClause(preposition: .from, noun: Self.plainNoun(statement.internalVariable)),
+            prefix: prefix
         )
-        ctx.module.insertStore(ctx.ptrType.null, to: specsPtr, at: ip)
-
-        // Count = 0
-        let countPtr = ctx.module.insertGetStructElementPointer(
-            of: resultDesc, typed: descType, index: 2, at: ip
-        )
-        ctx.module.insertStore(ctx.i32Type.zero, to: countPtr, at: ip)
-
-        // Build object descriptor for the internal variable
-        let objDescType = types.objectDescriptorType
-        let objectDesc = ctx.module.insertAlloca(objDescType, atEntryOf: ctx.currentFunction!)
-
-        let objBaseStr = ctx.stringConstant(statement.internalVariable)
-        let objBasePtr = ctx.module.insertGetStructElementPointer(
-            of: objectDesc, typed: objDescType, index: 0, at: ip
-        )
-        ctx.module.insertStore(objBaseStr, to: objBasePtr, at: ip)
-
-        // Preposition = from (0)
-        let prepPtr = ctx.module.insertGetStructElementPointer(
-            of: objectDesc, typed: objDescType, index: 1, at: ip
-        )
-        ctx.module.insertStore(ctx.i32Type.zero, to: prepPtr, at: ip)
-
-        // Specifiers = null
-        let objSpecsPtr = ctx.module.insertGetStructElementPointer(
-            of: objectDesc, typed: objDescType, index: 2, at: ip
-        )
-        ctx.module.insertStore(ctx.ptrType.null, to: objSpecsPtr, at: ip)
-
-        // Count = 0
-        let objCountPtr = ctx.module.insertGetStructElementPointer(
-            of: objectDesc, typed: objDescType, index: 3, at: ip
-        )
-        ctx.module.insertStore(ctx.i32Type.zero, to: objCountPtr, at: ip)
 
         // Call publish action
         if let publishFunc = externals.actionFunction(for: "publish") {
@@ -1494,55 +1549,16 @@ public final class LLVMCodeGenerator {
             at: ip
         )
 
-        // Build result descriptor for the require action
-        let descType = types.resultDescriptorType
-        let resultDesc = ctx.module.insertAlloca(descType, atEntryOf: ctx.currentFunction!)
-
-        let baseStr = ctx.stringConstant(statement.variableName)
-        let basePtr = ctx.module.insertGetStructElementPointer(
-            of: resultDesc, typed: descType, index: 0, at: ip
+        // Descriptors for the require action: the required name is the result,
+        // the source the object. Neither carries specifiers.
+        let prefix = "req\(index)"
+        let resultDesc = descriptors.buildResultDescriptor(
+            Self.plainNoun(statement.variableName), prefix: prefix
         )
-        ctx.module.insertStore(baseStr, to: basePtr, at: ip)
-
-        // Specifiers = null
-        let specsPtr = ctx.module.insertGetStructElementPointer(
-            of: resultDesc, typed: descType, index: 1, at: ip
+        let objectDesc = descriptors.buildObjectDescriptor(
+            ObjectClause(preposition: .from, noun: Self.plainNoun(sourceValue)),
+            prefix: prefix
         )
-        ctx.module.insertStore(ctx.ptrType.null, to: specsPtr, at: ip)
-
-        // Count = 0
-        let countPtr = ctx.module.insertGetStructElementPointer(
-            of: resultDesc, typed: descType, index: 2, at: ip
-        )
-        ctx.module.insertStore(ctx.i32Type.zero, to: countPtr, at: ip)
-
-        // Build object descriptor for the source
-        let objDescType = types.objectDescriptorType
-        let objectDesc = ctx.module.insertAlloca(objDescType, atEntryOf: ctx.currentFunction!)
-
-        let objBaseStr = ctx.stringConstant(sourceValue)
-        let objBasePtr = ctx.module.insertGetStructElementPointer(
-            of: objectDesc, typed: objDescType, index: 0, at: ip
-        )
-        ctx.module.insertStore(objBaseStr, to: objBasePtr, at: ip)
-
-        // Preposition = from (0)
-        let prepPtr = ctx.module.insertGetStructElementPointer(
-            of: objectDesc, typed: objDescType, index: 1, at: ip
-        )
-        ctx.module.insertStore(ctx.i32Type.zero, to: prepPtr, at: ip)
-
-        // Specifiers = null
-        let objSpecsPtr = ctx.module.insertGetStructElementPointer(
-            of: objectDesc, typed: objDescType, index: 2, at: ip
-        )
-        ctx.module.insertStore(ctx.ptrType.null, to: objSpecsPtr, at: ip)
-
-        // Count = 0
-        let objCountPtr = ctx.module.insertGetStructElementPointer(
-            of: objectDesc, typed: objDescType, index: 3, at: ip
-        )
-        ctx.module.insertStore(ctx.i32Type.zero, to: objCountPtr, at: ip)
 
         // Call require action (extract)
         if let extractFunc = externals.actionFunction(for: "extract") {
@@ -1565,7 +1581,7 @@ public final class LLVMCodeGenerator {
     /// phase is a private `emit*` helper below; the emission order here is the
     /// contract — the helpers only move cohesive blocks of IR emission out of
     /// this method, they must never reorder it.
-    private func generateMainFunction(program: AnalyzedProgram, openAPISpecJSON: String?, templatesJSON: String? = nil, embeddedPlugins: [(name: String, yaml: String, base64Library: String)]? = nil, staticPlugins: [StaticPluginIRInfo]? = nil, pythonPlugins: [EmbeddedPythonPluginIRInfo]? = nil, pythonBundle: PythonBundleIRInfo? = nil) {
+    private func generateMainFunction(program: AnalyzedProgram, openAPISpecJSON: String?, templatesJSON: String? = nil, embeddedPlugins: [(name: String, yaml: String, base64Library: String)]? = nil, staticPlugins: [StaticPluginIRInfo]? = nil, pythonPlugins: [EmbeddedPythonPluginIRInfo]? = nil, pythonBundle: PythonBundleIRInfo? = nil, linkMode: String? = nil) {
         let mainFunc = ctx.module.declareFunction("main", types.mainFunctionType)
 
         let entryBlock = ctx.module.appendBlock(named: "entry", to: mainFunc)
@@ -1578,7 +1594,26 @@ public final class LLVMCodeGenerator {
         // Store runtime in global
         ctx.module.insertStore(runtime, to: globalRuntime!, at: ip)
 
+        // Phase 0: record how this binary was linked (GitLab #618). It has to
+        // run before any plugin is registered or loaded, because that is what
+        // consults it — and it is a fact only the build knows. The interpreter
+        // never reaches this code and keeps its own default.
+        if let linkMode {
+            let modeStr = ctx.stringConstant(linkMode)
+            _ = ctx.module.insertCall(externals.setBuildLinkMode, on: [modeStr], at: ip)
+        }
+
         // Parse command-line arguments (ARO-0047)
+        //
+        // The entry point's `takes` clause goes first: the AST is gone by run
+        // time, so the positional names have to be baked in here (GitLab #857).
+        let positionals = program.featureSets
+            .first { $0.featureSet.name == "Application-Start" }?
+            .featureSet.positionalParameters ?? []
+        if !positionals.isEmpty {
+            let namesStr = ctx.stringConstant(positionals.joined(separator: ","))
+            _ = ctx.module.insertCall(externals.declarePositionalParameters, on: [namesStr], at: ip)
+        }
         let argc = mainFunc.parameters[0]
         let argv = mainFunc.parameters[1]
         _ = ctx.module.insertCall(externals.parseArguments, on: [argc, argv], at: ip)
@@ -2075,12 +2110,13 @@ private final class StringConstantCollector {
     }
 
     func collect(from program: AnalyzedProgram, openAPISpecJSON: String?, templatesJSON: String? = nil, embeddedPlugins: [(name: String, yaml: String, base64Library: String)]? = nil, staticPlugins: [StaticPluginIRInfo]? = nil, pythonPlugins: [EmbeddedPythonPluginIRInfo]? = nil) {
-        // Register built-in variable names
-        let builtins = ["_literal_", "_expression_", "_result_expression_",
-                        "_aggregation_type_", "_aggregation_field_",
-                        "_where_field_", "_where_op_", "_where_value_", "_by_pattern_", "_by_flags_", "_by_field_",
-                        "_with_", "_to_", "_publish_alias_", "_publish_variable_",
-                        "_require_variable_", "_require_source_", "Application-Start"]
+        // Register built-in variable names. The framework variables come from
+        // `FrameworkVariables` — the same constant the statement generator
+        // sweeps — so a name added there is pre-registered here without a
+        // second list to remember (GitLab #552).
+        let builtins = FrameworkVariables.transientKeys
+            + FrameworkVariables.statementLocalKeys
+            + ["true", "Application-Start"]
         for name in builtins {
             _ = ctx.stringConstant(name)
         }
@@ -2166,7 +2202,11 @@ private final class StringConstantCollector {
             if let index = loop.indexVariable {
                 _ = ctx.stringConstant(index)
             }
-            _ = ctx.stringConstant(loop.collection.base)
+            // An expression collection has no name to intern; its temporary is
+            // interned on demand when the loop is generated (GitLab #519).
+            if let noun = loop.collection {
+                _ = ctx.stringConstant(noun.base)
+            }
             for stmt in loop.body {
                 collectFromStatement(stmt)
             }
@@ -2206,10 +2246,23 @@ private final class StringConstantCollector {
     private func collectFromQueryModifiers(_ modifiers: QueryModifiers) {
         guard !modifiers.isEmpty else { return }
 
-        if let whereClause = modifiers.whereClause {
-            _ = ctx.stringConstant(whereClause.field)
-            _ = ctx.stringConstant(whereClause.op.rawValue)
-            collectFromExpression(whereClause.value)
+        if let whereCondition = modifiers.whereCondition {
+            // Mirrors ModifierBinder.bindQueryModifiers (GitLab #498): a
+            // compound condition needs the numbered framework-variable
+            // names and the tree skeleton as constants too.
+            if whereCondition.singlePredicate == nil {
+                _ = ctx.stringConstant(whereCondition.treeSkeleton)
+                for index in whereCondition.predicates.indices {
+                    _ = ctx.stringConstant("_where_field_\(index)_")
+                    _ = ctx.stringConstant("_where_op_\(index)_")
+                    _ = ctx.stringConstant("_where_value_\(index)_")
+                }
+            }
+            for predicate in whereCondition.predicates {
+                _ = ctx.stringConstant(predicate.field)
+                _ = ctx.stringConstant(predicate.op.rawValue)
+                collectFromExpression(predicate.value)
+            }
         }
 
         if let aggregation = modifiers.aggregation {
@@ -2222,6 +2275,12 @@ private final class StringConstantCollector {
         if let byClause = modifiers.byClause {
             _ = ctx.stringConstant(byClause.pattern)
             _ = ctx.stringConstant(byClause.flags)
+        }
+
+        // ARO-0036 §6 (GitLab #518): the listing glob is serialized as an
+        // expression, so its string constants come from the expression walk.
+        if let matchingExpr = modifiers.matchingPattern {
+            collectFromExpression(matchingExpr)
         }
     }
 

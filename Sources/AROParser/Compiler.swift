@@ -40,7 +40,20 @@ public final class Compiler {
     // MARK: - Public Interface
     
     /// Compiles ARO source code
-    public func compile(_ source: String) -> CompilationResult {
+    ///
+    /// - Parameter externallyHandledEvents: event types handled elsewhere in
+    ///   the application, for callers compiling one file of it at a time.
+    /// - Parameter declaredUserActions: every user-defined action declared in
+    ///   the application, for the same callers — `Application.<Name>` resolves
+    ///   across files (GitLab #587). Collect it with
+    ///   `UserActionRegistry.declared(inFiles:)` before the compile loop.
+    ///   `nil` means "one file, no application context", and the unknown-action
+    ///   diagnostic then says so rather than claiming nothing is declared.
+    public func compile(
+        _ source: String,
+        externallyHandledEvents: Set<String> = [],
+        declaredUserActions: UserActionRegistry? = nil
+    ) -> CompilationResult {
         // Clear diagnostics from previous compilations
         diagnostics.clear()
 
@@ -54,14 +67,20 @@ public final class Compiler {
             
             // Phase 3: Semantic Analysis
             let analyzer = SemanticAnalyzer(diagnostics: diagnostics)
-            let analyzedProgram = analyzer.analyze(program)
+            let analyzedProgram = analyzer.analyze(
+                program,
+                externallyHandledEvents: externallyHandledEvents,
+                declaredUserActions: declaredUserActions)
             
             return CompilationResult(
                 program: program,
                 analyzedProgram: analyzedProgram,
-                diagnostics: diagnostics.diagnostics
+                // Ranked (GitLab #509): errors before warnings, root causes
+                // before consequential findings, stable within each class —
+                // so the first diagnostic is the one worth acting on.
+                diagnostics: diagnostics.diagnostics.ranked()
             )
-            
+
         } catch let error as LexerError {
             diagnostics.report(error)
             return makeFailedResult()
@@ -84,7 +103,7 @@ public final class Compiler {
         return CompilationResult(
             program: emptyProgram,
             analyzedProgram: emptyAnalyzed,
-            diagnostics: diagnostics.diagnostics
+            diagnostics: diagnostics.diagnostics.ranked()
         )
     }
 }

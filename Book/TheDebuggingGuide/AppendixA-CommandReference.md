@@ -7,14 +7,21 @@ The authoritative source is `aro debug --help`. This appendix is a curated subse
 ## A.1 CLI flags
 
 ```text
-aro debug [<options>] [<path>]
+aro debug [<options>] [<path>] [<application-arguments> ...]
 ```
+
+`--breakpoint`, `--break-condition` and `--logpoint` each take one value and are
+repeatable (`--breakpoint 5 --breakpoint Emit`), so the path may go before or
+after them.
 
 | Flag | Meaning |
 |---|---|
 | `<path>` | Application directory or `.aro` file. Omit only with `--replay`. |
-| `--entry-point <name>` | Override the entry feature set (default: `Application-Start`). |
+| *(trailing args)* | Passed through to the application as `<parameter: NAME>` values. |
+| `--entry-point <name>`, `-e` | Override the entry feature set (default: `Application-Start`). |
 | `--breakpoint <line\|verb>` | Initial breakpoint(s); repeatable. |
+| `--break-condition "<line>=<expr>"` | Conditional breakpoint(s); repeatable. |
+| `--logpoint "<line>=<message>"` | Logpoint(s) — print with `{var}` interpolation, never pause; repeatable. |
 | `--dap` | Speak Debug Adapter Protocol over stdio. |
 | `--dap-port <port>` | Bind a TCP listener on `127.0.0.1:port` and serve DAP to one client. |
 | `--dap-log <path>` | Mirror every DAP message to a file (debugging the bridge itself). |
@@ -31,14 +38,15 @@ aro debug [<options>] [<path>]
 | `n` | `next` | Advance over the next statement. |
 | `f` | `finish`, `stepout` | Run until the current feature set returns. |
 | `c` | `continue` | Resume until next breakpoint or program end. |
-| `b <line>` | — | Location breakpoint. |
+| `b <line>` | — | Location breakpoint in the file of the current pause. |
+| `b <file>:<line>` | — | Location breakpoint in that file (basename suffix match; empty file ⇒ any file). |
 | `b <Verb>` | — | Verb breakpoint. |
-| `b <line> if <pred>` | — | Conditional location breakpoint. |
-| `be <Event>` | `breakevent` | Event breakpoint. |
-| `berror` | — | Error-any breakpoint. |
+| `b <line> if <pred>` | — | Conditional location breakpoint; `b <file>:<line> if <pred>` scopes it to a file. |
+| `be <Event>` | `breakevent` | Event breakpoint; pauses before the handlers fan out. |
+| `berror` | — | Error-any breakpoint; catches deferred failures too. |
 | `bl` | `list` | List active breakpoints. |
 | `d <n>` | `delete` | Delete breakpoint by index. |
-| `w <expr>` | `watch` | Add a watch expression. |
+| `w <expr>` | `watch` | Add a watch — any ARO expression, evaluated at every pause (`<user: id>`, `<a> == <b>`). |
 | `w` | — | List watches. |
 | `dw <n>` | — | Delete watch by index. |
 | `p` | `print` | Print all current bindings. |
@@ -64,18 +72,21 @@ aro debug [<options>] [<path>]
 | `.location(file, line)` | File suffix + line equality |
 | `.verb(name)` | `AROStatement.action.verb == name` |
 | `.conditionalLocation(file, line, predicate)` | File + line + predicate truthy |
-| `.event(name)` | `EventBus.publish`'s event type |
-| `.errorAny` | Any runtime error before the message is formatted |
+| `.logpoint(file, line, message)` | File + line — prints and continues, never pauses |
+| `.event(name)` | The event's own name — for an `Emit`, the name the statement wrote |
+| `.errorAny` | Any runtime error — thrown at its statement, or carried by a deferred action and surfaced when the feature set drains |
 
 ## A.5 Pause reasons
 
+As printed by the CLI frontend, in `⏸  paused (<reason>) at …`:
+
 | Reason | When |
 |---|---|
-| `entry` | First checkpoint of a feature set (unconditional) |
+| `entry` | First checkpoint of the run (unconditional) |
 | `step` | Step / next / finish chose to pause |
-| `breakpoint(<bp>)` | A registered breakpoint matched |
-| `event(<name>)` | An event-name breakpoint matched a `publish` call |
-| `error(<msg>)` | An error-any breakpoint matched a pre-error checkpoint |
+| `breakpoint (<bp>)` | A registered breakpoint matched; `<bp>` is its description — `main.aro:5`, `:5` for a launch-set one, `verb Emit`, `main.aro:5 if <x> == 1`, `any error` |
+| `event <name>` | An event-name breakpoint matched a publish, on any of the bus's publish paths |
+| `error: <msg>` | An error-any breakpoint matched; for a deferred failure the line is the statement that created it |
 
 ## A.6 DAP requests handled
 
@@ -125,10 +136,12 @@ line    String — line number (string for flat-record compatibility)
 col     String — column
 verb    String — action verb (optional)
 stmt    String — human-readable statement summary
-syms    String — JSON-encoded array of {n, ty, v}
+syms    String — JSON-encoded array of {n, ty, v} — a repository symbol
+        also carries `recs`, itself a JSON-encoded array of flat row
+        dictionaries, so a reader can draw the table without parsing `v`
 ```
 
-For `k="event"`: `name`, `payload`.
+For `k="event"`: `name`, `payload` — or, for a logpoint hit, `logpoint`, `file`, `line`.
 For `k="error"`: `msg`.
 For `k="end"`: optional `err`.
 

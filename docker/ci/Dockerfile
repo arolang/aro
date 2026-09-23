@@ -1,0 +1,134 @@
+# =============================================================================
+# ARO CI Image
+# =============================================================================
+# The toolchain every CI job installs for itself, installed once.
+#
+# `test`, `build:linux`, `integration:linux`, `integration:jupyter` and
+# `repl:smoke` each began by adding the LLVM apt repository and installing
+# roughly the same packages — about six minutes per job, five times per
+# pipeline (GitLab #596).
+#
+# It is also a reliability cost, not only a speed one. `apt.llvm.org` is a
+# third-party host contacted at the start of every job, and a job in this
+# project has already failed on `Could not connect to apt.llvm.org`. Every
+# network call in `before_script` is another way for a correct branch to go
+# red for reasons unrelated to the change.
+#
+# Built and published by the `docker:ci` job. Jobs move onto it in a separate
+# change, once it exists in the registry — see the merge request for why the
+# two halves cannot land together.
+# =============================================================================
+
+FROM swift:6.3-jammy
+
+LABEL org.opencontainers.image.title="ARO CI"
+LABEL org.opencontainers.image.description="Toolchain for the ARO CI jobs: Swift 6.3, LLVM 20, and the system libraries the test and integration jobs link against"
+LABEL org.opencontainers.image.source="https://github.com/arolang/aro"
+LABEL org.opencontainers.image.vendor="ARO Language"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Speak HTTP/1.1 to git remotes, for the same reason `.gitlab-ci.yml` does:
+# an HTTP/2 fetch against github.com is cut short often enough to break a
+# build, and git reports it as a missing credential. A RUN step has its own
+# environment and inherits none of the job's variables.
+ENV GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0=http.version \
+    GIT_CONFIG_VALUE_0=HTTP/1.1
+
+# Base packages: the union of what the jobs install for themselves.
+#
+# `build-essential` is not one of those, but two later steps need a C
+# toolchain and neither says so by name: `cpanm` shells out to `make` to
+# configure a distribution, and `cargo` links with whatever `cc` resolves to.
+# Without it the image build fails on Test::TCP ("You probably need to have
+# 'make'") and Rust warns "no default linker (`cc`) was found in your PATH"
+# before failing to link the Rust plugin example.
+#
+# gcc does not disturb the Swift toolchain's clang: it installs under its own
+# names (`gcc`, `cc`), so nothing shadows the clang `swift build` invokes --
+# see the -index-store-path note below.
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends \
+        build-essential \
+        git ca-certificates wget curl gnupg software-properties-common \
+        libgit2-dev libzmq3-dev libcurl4 libzstd-dev \
+        zlib1g-dev libsqlite3-dev libxml2 \
+        python3 python3-pip \
+        perl cpanminus libipc-run-perl libyaml-libyaml-perl libhttp-tiny-perl \
+        gdb \
+    && rm -rf /var/lib/apt/lists/*
+
+# LLVM 20 from apt.llvm.org — the reason the jobs each contacted a third-party
+# host. Done once, here.
+RUN wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+      | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" \
+      > /etc/apt/sources.list.d/llvm.list \
+    && apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends \
+        llvm-20-dev libllvm20 llvm-20 clang-20 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Rust, for the Rust plugin example that `integration:linux` builds. Installed
+# via rustup rather than apt so the version matches what a contributor gets.
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path \
+    && /root/.cargo/bin/rustc --version
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+# The two CPAN modules the example harness uses. `libipc-run-perl` and friends
+# come from apt above; these two are not packaged, and `cpan -T` in the job
+# reached the network on every run.
+RUN cpanm --notest --quiet Net::EmptyPort Term::ANSIColor \
+    && perl -MNet::EmptyPort -e 'print "Net::EmptyPort ok\n"' \
+    && perl -MTerm::ANSIColor -e 'print "Term::ANSIColor ok\n"'
+
+# `llc` and `llvm-objcopy` are given unversioned names because `aro build`
+# shells out to them by name and nothing else in the image provides them.
+#
+# `clang` is deliberately NOT symlinked. The Swift toolchain ships its own
+# clang, and `swift build` passes `-index-store-path` to it — a Swift/Apple
+# flag that upstream LLVM's clang does not recognise:
+#
+#   clang: error: unknown argument: '-index-store-path'
+#
+# Pointing /usr/bin/clang at clang-20 made every C target in the package fail
+# to compile. A job that genuinely wants LLVM 20's clang asks for `clang-20`
+# by name, or puts /usr/lib/llvm-20/bin on PATH for the command that needs it,
+# which is what `integration:linux` already does for itself.
+RUN ln -sf /usr/bin/llc-20 /usr/bin/llc \
+    && ln -sf /usr/bin/llvm-objcopy-20 /usr/bin/llvm-objcopy
+
+# The pkg-config file `test` writes by hand before building.
+RUN mkdir -p /usr/lib/pkgconfig && printf '%s\n' \
+    'prefix=/usr/lib/llvm-20' \
+    'exec_prefix=${prefix}' \
+    'libdir=${exec_prefix}/lib' \
+    'includedir=${prefix}/include' \
+    '' \
+    'Name: LLVM' \
+    'Description: Low-level Virtual Machine compiler framework' \
+    'Version: 20.0.0' \
+    'Cflags: -I${includedir}' \
+    'Libs: -L${libdir} -lLLVM-20' \
+    > /usr/lib/pkgconfig/llvm.pc
+
+# LLVM 20's libraries are needed at run time, but its *binaries* must not come
+# first on PATH: that would shadow the Swift toolchain's clang just as the
+# symlink above did, with the same `-index-store-path` failure. Jobs that need
+# those binaries prepend the directory themselves.
+ENV LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:${LD_LIBRARY_PATH}"
+
+# Verify here rather than in a job three stages later. The clang probe is the
+# regression this image shipped the first time: `swift build` passes
+# -index-store-path, so if anything ever shadows the Swift toolchain's clang
+# again, the image build fails instead of every C target in the package.
+RUN swift --version \
+    && llc --version | head -1 \
+    && clang-20 --version | head -1 \
+    && printf 'int main(void){return 0;}\n' > /tmp/probe.c \
+    && clang -index-store-path /tmp/probe-index -c /tmp/probe.c -o /tmp/probe.o \
+    && rm -rf /tmp/probe.c /tmp/probe.o /tmp/probe-index \
+    && perl -e 'print "perl ok\n"' && python3 --version \
+    && make --version | head -1 && cc --version | head -1 \
+    && cargo --version && rustc --version

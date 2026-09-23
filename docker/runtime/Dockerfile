@@ -60,6 +60,10 @@ RUN printf 'Acquire::Retries "8";\nAcquire::http::Timeout "30";\nAcquire::https:
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libcurl4 \
     ca-certificates \
+    libstdc++6 \
+    libatomic1 \
+    libxml2 \
+    libzmq5 \
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user for running applications

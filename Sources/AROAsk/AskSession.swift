@@ -12,7 +12,16 @@ public struct AskSessionConfig: Sendable {
     public var autoApproveAll: Bool
     public var maxToolCallRounds: Int
     public var temperature: Double
+    /// Nucleus mass and top-k cutoff (GitLab #877). Defaults tuned for
+    /// generating a language with a closed vocabulary — see
+    /// `SamplingDefaults.aroCoding`.
+    public var topP: Double
+    public var topK: Int
     public var skipMCP: Bool
+    /// The model is not given the tools that write or execute (GitLab
+    /// #875). A tool the approver would refuse is not a capability — it is
+    /// a round the model spends discovering that.
+    public var readOnly: Bool
     /// File the user currently has open (editor focus). Its fresh content
     /// is injected into every request as a transient context block — never
     /// persisted to `.context`. Change at runtime via `setFocusFile(_:)`.
@@ -31,8 +40,11 @@ public struct AskSessionConfig: Sendable {
         model: String = "ARO-Lang/aro-coder-6bit",
         autoApproveAll: Bool = false,
         maxToolCallRounds: Int = 25,
-        temperature: Double = 0.2,
+        temperature: Double = SamplingDefaults.aroCoding.temperature,
+        topP: Double = SamplingDefaults.aroCoding.topP,
+        topK: Int = SamplingDefaults.aroCoding.topK,
         skipMCP: Bool = false,
+        readOnly: Bool = false,
         focusFile: URL? = nil,
         quiet: Bool = false,
         injectProjectContext: Bool = false
@@ -42,7 +54,10 @@ public struct AskSessionConfig: Sendable {
         self.autoApproveAll = autoApproveAll
         self.maxToolCallRounds = maxToolCallRounds
         self.temperature = temperature
+        self.topP = topP
+        self.topK = topK
         self.skipMCP = skipMCP
+        self.readOnly = readOnly
         self.focusFile = focusFile
         self.quiet = quiet
         self.injectProjectContext = injectProjectContext
@@ -101,6 +116,15 @@ public actor AskSession {
     private var backend: (any LMBackend)?
     private var mcpBridges: [MCPClientBridge] = []
     private var contextLength: Int = 8192
+    /// What the conversation costs and what still fits (GitLab #869, #870).
+    /// Created once `contextLength` is known.
+    private var budget = TokenBudget(window: 8192)
+    /// What this session has already handed the model, so a second search
+    /// returns other things (GitLab #874).
+    private let retrievalMemory = RetrievalMemory()
+    /// What this session cost, and what the harness had to correct in it
+    /// (GitLab #878).
+    private let tally = SessionTally()
     private var focusFile: URL?
     private var eventSink: (@Sendable (AskEvent) -> Void)?
     private var editorHooks: AskEditorHooks?
@@ -132,8 +156,10 @@ public actor AskSession {
         await registry.register(ShellTool.tool(guard: pathGuard))
         await registry.register(AROTools.all(guard: pathGuard))
         await registry.register(ProposalTools.all(cwd: config.workingDirectory))
+        await registry.register([KnowledgeTool.aroKnowledge()])
         await registry.register(ProjectTools.all(guard: pathGuard))
-        await registry.register(SearchTool.searchProject(store: vectorStore, embedder: embedder))
+        await registry.register(SearchTool.searchProject(
+            store: vectorStore, embedder: embedder, memory: retrievalMemory))
 
         // 2. Vector store, MCP bridges, and model resolution run
         // in parallel — they're independent and each is multi-
@@ -156,6 +182,7 @@ public actor AskSession {
         try await selected.start()
         self.backend = selected
         self.contextLength = entry.contextLength ?? 8192
+        await budget.setWindow(contextLength)
     }
 
     /// Register tools + MCP but skip backend startup (for slash commands).
@@ -164,8 +191,10 @@ public actor AskSession {
         await registry.register(ShellTool.tool(guard: pathGuard))
         await registry.register(AROTools.all(guard: pathGuard))
         await registry.register(ProposalTools.all(cwd: config.workingDirectory))
+        await registry.register([KnowledgeTool.aroKnowledge()])
         await registry.register(ProjectTools.all(guard: pathGuard))
-        await registry.register(SearchTool.searchProject(store: vectorStore, embedder: embedder))
+        await registry.register(SearchTool.searchProject(
+            store: vectorStore, embedder: embedder, memory: retrievalMemory))
         try await vectorStore.load()
         if !config.skipMCP {
             await startMCPBridges()
@@ -217,6 +246,18 @@ public actor AskSession {
         focusFile.map { displayPath(for: $0) }
     }
 
+    /// What this session cost, and what the harness had to correct in it
+    /// (GitLab #878). `aro ask --stats` prints it; the training pipeline is
+    /// the real consumer.
+    public func statistics() async -> SessionTally.Snapshot {
+        await tally.current()
+    }
+
+    /// The tally as one line.
+    public func statisticsSummary() async -> String {
+        await tally.summary()
+    }
+
     /// Receive status + tool-activity events while `ask()` runs. Used by
     /// SOLARO to show progress and reload files the model modified.
     public func setEventSink(_ sink: (@Sendable (AskEvent) -> Void)?) {
@@ -241,9 +282,12 @@ public actor AskSession {
     }
 
     private func emitToolResult(name: String, arguments: String, output: String, failed: Bool) {
-        if !config.quiet { TerminalUI.printToolResult(name: name, output: output) }
+        // The provenance trailer (GitLab #879) is for the harness, not for a
+        // reader or an embedder: strip it from everything that leaves here.
+        let shown = ToolResultEnvelope.visible(output)
+        if !config.quiet { TerminalUI.printToolResult(name: name, output: shown) }
         let modified = failed ? nil : Self.modifiedPath(tool: name, argumentsJSON: arguments)
-        eventSink?(.toolCallFinished(name: name, output: output, failed: failed, modifiedPath: modified))
+        eventSink?(.toolCallFinished(name: name, output: shown, failed: failed, modifiedPath: modified))
     }
 
     /// Tools that mutate the workspace, mapped to the argument key that
@@ -369,6 +413,24 @@ public actor AskSession {
     /// OPEN PROJECT and OPEN FILE context blocks right after the system prompt.
     private func requestMessages(from messages: [AskMessage]) async -> [LMChatRequest.Message] {
         var out = messages.map { $0.toRequestMessage() }
+        // Replace the prompt's tool list with the tools actually attached
+        // (GitLab #867). The stored system message keeps the shipped text —
+        // `.context` is a record of the conversation, not of what the harness
+        // did to it — and the substitution happens on the way out, once per
+        // request, so MCP tools that only exist at runtime are listed too.
+        if let first = out.first, first.role == "system", let text = first.content {
+            let scope = ToolScope.apply(
+                to: await registry.list(),
+                situation: ToolScope.Situation(readOnly: config.readOnly))
+            var prompt = ToolPromptCatalogue.substituted(into: text, tools: scope.attached)
+            // A model that finds no way to write should know it is a policy,
+            // so it answers with what to change rather than hunting for a
+            // tool that is not there (#875).
+            if let notice = ToolScope.withheldNotice(scope.withheld) {
+                prompt += "\n\n" + notice + "\n"
+            }
+            out[0].content = prompt
+        }
         var context: [LMChatRequest.Message] = []
         if config.injectProjectContext, let project = projectContextMessage() {
             context.append(project)
@@ -388,13 +450,21 @@ public actor AskSession {
         guard let backend = backend else { throw LMBackendError.notStarted }
 
         var context = try contextStore.loadOrCreate(model: config.model)
+        await tally.record(turn: true)
         context.messages.append(AskMessage(role: "user", content: prompt))
         try contextStore.save(context)
 
         // Auto-compact: summarize old turns when context grows too large
         try await compactIfNeeded(&context)
 
-        let tools = await registry.definitions()
+        // Which of the registered tools this request is given (#875).
+        let allTools = await registry.list()
+        let scope = ToolScope.apply(
+            to: allTools, situation: ToolScope.Situation(readOnly: config.readOnly))
+        let tools = scope.attached.map(\.toolDefinition)
+        if let notice = ToolScope.withheldNotice(scope.withheld) {
+            emitStatus(notice)
+        }
 
         // Per-tool failure tracking + session-wide failure ceiling.
         // A flaky or broken tool would otherwise drive the model into
@@ -405,18 +475,103 @@ public actor AskSession {
         // to the model so it can pick a different approach (#369).
         var toolConsecutiveFailures: [String: Int] = [:]
         var totalToolFailures = 0
+        /// Every tool this run dispatched, for the structural bail-out
+        /// checks (GitLab #871).
+        var toolCallsMade: [String] = []
+        var bailoutsFired: Set<BailoutGuard.Finding> = []
+        /// Whether this run wrote ARO to a file, which is the confirmed
+        /// signal that `aro_check` is owed (GitLab #873).
+        var wroteAROFile = false
+        var groundingChecked = false
+        let grounding = GroundingCheck(
+            root: config.workingDirectory,
+            proposalNumbers: GroundingCheck.proposalNumbers(in: config.workingDirectory))
+        /// Requirements already compelled, so a model that ignores a forced
+        /// call is not forced again for ever.
+        var forcedAlready: Set<String> = []
         let perToolFailureLimit = 3
         let sessionFailureLimit = 20
 
         for round in 0..<config.maxToolCallRounds {
+            // Keep the conversation inside the window on EVERY round, not
+            // once before the loop (GitLab #869). `compactIfNeeded` above
+            // runs when the conversation is smallest; everything that
+            // follows — up to 25 rounds of file contents — used to go in
+            // unmeasured, so a run that opened three large files mid-loop
+            // could pass the check comfortably and still overflow.
+            //
+            // Tool results are shrunk first (#868): deterministic, free, and
+            // it keeps the provenance a later turn needs. Summarising is the
+            // fallback, because it costs a generation and loses paths.
+            if round > 0, await budget.exceeds(fraction: 0.7, messages: context.messages) {
+                // `fits` is called synchronously inside the compactor, so the
+                // ratio is read once here rather than awaited per step. It
+                // cannot change mid-compaction anyway.
+                let ratio = await budget.charsPerToken
+                let ceiling = Int(Double(contextLength) * 0.7)
+                let report = ToolResultCompactor.compactUntilFits(
+                    &context.messages,
+                    fits: { msgs in
+                        TokenBudget.tokens(in: msgs, charsPerToken: ratio) < ceiling
+                    })
+                if report.didAnything {
+                    await tally.record(compacted: report.compacted)
+                    emitStatus("context is filling up — elided \(report.compacted) earlier "
+                             + "tool result(s), keeping their paths")
+                }
+                // Still over after the cheap step: fall back to summarising.
+                if await budget.exceeds(fraction: 0.85, messages: context.messages) {
+                    try await compactIfNeeded(&context)
+                }
+            }
+
+            // What is left for the answer after the prompt (GitLab #869).
+            // nil means "even the floor does not fit" — the compaction above
+            // has already had its turn, so the honest thing is to let the
+            // backend's own default stand and let it say what it says.
+            let allowance = await budget.outputAllowance(
+                for: context.messages, requested: Self.requestedOutputTokens)
+
+            // A lookup this turn owes and has not made (GitLab #873). Named
+            // in `tool_choice`, which takes the third option away: the model
+            // may not answer instead of calling it. Only a *confirmed*
+            // requirement is compelled — one read off what the turn produced,
+            // never one guessed from the words of the request — and only
+            // once, because a model that ignores a forced call will ignore
+            // the next one too.
+            let attachedNames = Set(tools.map { $0.function.name })
+            let forced = ToolRequirement.outstanding(
+                answer: "",
+                toolCallsMade: toolCallsMade,
+                wroteAROFile: wroteAROFile,
+                attached: attachedNames)
+                .first { $0.isCompellable && !forcedAlready.contains($0.preferred) }
+            if let forced {
+                forcedAlready.insert(forced.preferred)
+                await tally.record(forcedCall: true)
+                emitStatus("requiring \(forced.preferred) — \(forced.reason)")
+            }
+
             let request = LMChatRequest(
                 model: config.model,
                 messages: await requestMessages(from: context.messages),
                 tools: tools.isEmpty ? nil : tools,
                 temperature: config.temperature,
-                stream: false
+                stream: false,
+                maxTokens: allowance,
+                topP: config.topP,
+                topK: config.topK,
+                forcedToolCall: forced?.preferred
             )
             var reply = try await backend.chat(request: request)
+
+            // What that request actually cost, from whoever counted it
+            // (GitLab #870). The MLX backend counts exactly; an
+            // OpenAI-compatible server reports `usage.prompt_tokens`; a
+            // backend that does neither returns nil and the estimate stands.
+            await budget.observe(
+                usage: await backend.usageOfLastChat(),
+                promptCharacters: TokenBudget.characters(in: context.messages))
 
             // Verbose mode: dump the raw model output (including `<think>`)
             // to stderr so the user can see what the model was reasoning
@@ -441,10 +596,17 @@ public actor AskSession {
             // once with /no_think prepended to bypass reasoning entirely.
             // The model usually produces a direct answer the second time.
             // Skip the retry if the user already asked for /no_think.
+            // A stall is a message with no answer in it. A `<think>` block
+            // followed by four good paragraphs is an answer with a preamble,
+            // and regenerating it costs the reader the wait and gains
+            // nothing (GitLab #872).
             if stripped.truncatedDuringThinking
+                && stripped.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (reply.toolCalls ?? []).isEmpty
                 && Self.thinkingTail(reply.content ?? "") == nil
                 && !prompt.hasPrefix("/no_think") {
                 emitStatus("model stalled while thinking — retrying with /no_think…")
+                await tally.recordRetry("no-think")
                 var retryMessages = context.messages
                 if let lastUser = retryMessages.lastIndex(where: { $0.role == "user" }) {
                     let orig = retryMessages[lastUser].content ?? ""
@@ -460,7 +622,9 @@ public actor AskSession {
                     messages: await requestMessages(from: retryMessages),
                     tools: tools.isEmpty ? nil : tools,
                     temperature: config.temperature,
-                    stream: false
+                    stream: false,
+                    topP: config.topP,
+                    topK: config.topK
                 )
                 let retryReply = try await backend.chat(request: retryRequest)
                 if Self.isVerbose, let raw = retryReply.content, !raw.isEmpty {
@@ -469,7 +633,16 @@ public actor AskSession {
                     ))
                 }
                 let retryStripped = stripThinking(retryReply.content ?? "")
-                if !retryStripped.text.isEmpty || !(retryReply.toolCalls ?? []).isEmpty {
+                // Keep the better of the two, not the later one (GitLab
+                // #872). A retry that comes back level leaves the answer the
+                // user already watched arrive.
+                if ReplyQuality.shouldReplace(
+                    current: ReplyQuality(text: stripped.text,
+                                          toolCalls: reply.toolCalls,
+                                          truncated: stripped.truncatedDuringThinking),
+                    with: ReplyQuality(text: retryStripped.text,
+                                       toolCalls: retryReply.toolCalls,
+                                       truncated: retryStripped.truncatedDuringThinking)) {
                     reply = retryReply
                     stripped = retryStripped
                 }
@@ -488,6 +661,7 @@ public actor AskSession {
                 && (reply.toolCalls ?? []).isEmpty
                 && !prompt.contains(directivePrefix) {
                 emitStatus("model returned no content — retrying with code-only directive…")
+                await tally.recordRetry("code-only")
                 var directiveMessages = context.messages
                 if let lastUser = directiveMessages.lastIndex(where: { $0.role == "user" }) {
                     let orig = directiveMessages[lastUser].content ?? ""
@@ -504,7 +678,9 @@ public actor AskSession {
                     messages: await requestMessages(from: directiveMessages),
                     tools: tools.isEmpty ? nil : tools,
                     temperature: config.temperature,
-                    stream: false
+                    stream: false,
+                    topP: config.topP,
+                    topK: config.topK
                 )
                 let directiveReply = try await backend.chat(request: directiveRequest)
                 if Self.isVerbose, let raw = directiveReply.content, !raw.isEmpty {
@@ -513,8 +689,13 @@ public actor AskSession {
                     ))
                 }
                 let directiveStripped = stripThinking(directiveReply.content ?? "")
-                if !directiveStripped.text.isEmpty
-                    || !(directiveReply.toolCalls ?? []).isEmpty {
+                if ReplyQuality.shouldReplace(
+                    current: ReplyQuality(text: stripped.text,
+                                          toolCalls: reply.toolCalls,
+                                          truncated: stripped.truncatedDuringThinking),
+                    with: ReplyQuality(text: directiveStripped.text,
+                                       toolCalls: directiveReply.toolCalls,
+                                       truncated: directiveStripped.truncatedDuringThinking)) {
                     reply = directiveReply
                     stripped = directiveStripped
                 }
@@ -532,6 +713,7 @@ public actor AskSession {
                     "model wrote a tool call as a code block instead of invoking it — " +
                     "retrying via the tool-call protocol…"
                 )
+                await tally.recordRetry("disguised-tool-call")
                 var nudgeMessages = context.messages
                 nudgeMessages.append(AskMessage(
                     role: "assistant",
@@ -552,7 +734,9 @@ public actor AskSession {
                     messages: await requestMessages(from: nudgeMessages),
                     tools: tools.isEmpty ? nil : tools,
                     temperature: config.temperature,
-                    stream: false
+                    stream: false,
+                    topP: config.topP,
+                    topK: config.topK
                 )
                 let nudgeReply = try await backend.chat(request: nudgeRequest)
                 if Self.isVerbose, let raw = nudgeReply.content, !raw.isEmpty {
@@ -561,7 +745,13 @@ public actor AskSession {
                     ))
                 }
                 let nudgeStripped = stripThinking(nudgeReply.content ?? "")
-                if !(nudgeReply.toolCalls ?? []).isEmpty || !nudgeStripped.text.isEmpty {
+                if ReplyQuality.shouldReplace(
+                    current: ReplyQuality(text: stripped.text,
+                                          toolCalls: reply.toolCalls,
+                                          truncated: stripped.truncatedDuringThinking),
+                    with: ReplyQuality(text: nudgeStripped.text,
+                                       toolCalls: nudgeReply.toolCalls,
+                                       truncated: nudgeStripped.truncatedDuringThinking)) {
                     reply = nudgeReply
                     stripped = nudgeStripped
                 }
@@ -593,10 +783,17 @@ public actor AskSession {
             // Done before persist so the saved turn, the self-repair `aro
             // check`, and the returned text all see the corrected code.
             if !stripped.text.isEmpty {
+                let beforeNormalisation = stripped.text
                 stripped = StrippedReply(
                     text: normalizeAROWhitespace(stripped.text),
                     truncatedDuringThinking: stripped.truncatedDuringThinking
                 )
+                // A repair is a defect the prompt was supposed to prevent.
+                // Counting it keeps the prompt failure visible instead of
+                // quietly papered over (GitLab #878).
+                if stripped.text != beforeNormalisation {
+                    await tally.recordRepair("aro-whitespace")
+                }
             }
 
             // Persist assistant turn (stripped)
@@ -610,6 +807,52 @@ public actor AskSession {
 
             // If no tool calls, we have a final text reply — validate any ARO code
             guard let toolCalls = reply.toolCalls, !toolCalls.isEmpty else {
+                // The turn is about to end. Two failures are visible only
+                // now, and only structurally: an answer that handed the
+                // reader a tool name, and ARO code that was never checked
+                // (GitLab #871). Each nudge fires once — a model that
+                // ignores the first will ignore the second, and each one
+                // costs the reader a regeneration of an answer they already
+                // watched arrive.
+                if let finding = BailoutGuard.inspect(
+                    answer: stripped.text,
+                    toolNames: tools.map { $0.function.name },
+                    toolCallsMade: toolCallsMade,
+                    alreadyFired: bailoutsFired) {
+                    bailoutsFired.insert(finding)
+                    await tally.recordRetry("bail-out")
+                    emitStatus(Self.bailoutStatus(for: finding))
+                    context.messages.append(AskMessage(
+                        role: "assistant",
+                        content: stripped.text.isEmpty ? nil : stripped.text))
+                    context.messages.append(AskMessage(role: "user", content: finding.nudge))
+                    try contextStore.save(context)
+                    continue
+                }
+
+                // Claims this project contradicts — a path that is not here,
+                // a proposal that does not exist, a qualifier ARO does not
+                // have (GitLab #876). Deterministic: everything checked is
+                // checked against the repo, so the verdict cannot itself be
+                // a hallucination. Fires once, like the bail-outs.
+                if !groundingChecked {
+                    groundingChecked = true
+                    let findings = grounding.inspect(answer: stripped.text)
+                    if !findings.isEmpty {
+                        await tally.recordRetry("ungrounded-claim")
+                        emitStatus("answer makes \(findings.count) claim(s) this project "
+                                 + "contradicts — asking for it again…")
+                        context.messages.append(AskMessage(
+                            role: "assistant",
+                            content: stripped.text.isEmpty ? nil : stripped.text))
+                        context.messages.append(AskMessage(
+                            role: "user",
+                            content: GroundingCheck.correction(for: findings)))
+                        try contextStore.save(context)
+                        continue
+                    }
+                }
+
                 let finalText = stripped.text
                 let validated = try await selfRepairIfNeeded(
                     text: finalText,
@@ -677,6 +920,11 @@ public actor AskSession {
                     totalToolFailures += 1
                 } else {
                     toolConsecutiveFailures[name] = 0
+                }
+                toolCallsMade.append(name)
+                await tally.record(toolCall: true, toolFailure: failed)
+                if ToolRequirement.wroteARO(tool: name, argumentsJSON: call.function.arguments) {
+                    wroteAROFile = true
                 }
 
                 emitToolResult(name: name, arguments: call.function.arguments, output: output, failed: failed)
@@ -806,6 +1054,17 @@ public actor AskSession {
     /// protocol, so nothing actually ran. Matches the underscore /
     /// `aro_mcp_`-prefixed TOOL names, never the space-separated `aro check`
     /// CLI form, so legitimate CLI examples in answers are left untouched.
+    /// The status line for a bail-out, phrased so the reader knows why the
+    /// answer they just watched is being redone.
+    static func bailoutStatus(for finding: BailoutGuard.Finding) -> String {
+        switch finding {
+        case .handedOverAToolName(let name):
+            return "model told you to run '\(name)' instead of running it — asking it to call the tool…"
+        case .wroteCodeWithoutChecking:
+            return "model wrote ARO without checking it — asking it to run aro_check…"
+        }
+    }
+
     private func looksLikeDisguisedToolCall(_ text: String, toolNames: [String]) -> Bool {
         guard !toolNames.isEmpty else { return false }
         // Candidate command tokens: each tool name plus the wrapper prefixes
@@ -1017,13 +1276,16 @@ public actor AskSession {
             // Vary temperature across attempts. Same temperature reproduces
             // the same wrong output, which is what the original loop did.
             let temp = min(1.5, config.temperature + Self.repairTempOffsets[attempt - 1])
+            await tally.recordRepair("aro-check")
 
             let request = LMChatRequest(
                 model: config.model,
                 messages: await requestMessages(from: context.messages),
                 tools: tools.isEmpty ? nil : tools,
                 temperature: temp,
-                stream: false
+                stream: false,
+                topP: SamplingDefaults.aroCoding.topP,
+                topK: SamplingDefaults.aroCoding.topK
             )
             let reply = try await backend.chat(request: request)
             let repairStripped = stripThinking(reply.content ?? "").text
@@ -1106,14 +1368,18 @@ public actor AskSession {
 
     /// Rough token estimate: ~4 characters per token, which is conservative
     /// enough to trigger compaction before the backend truncates.
-    private func estimateTokens(_ messages: [AskMessage]) -> Int {
-        messages.reduce(0) { total, msg in
-            let chars = (msg.content?.count ?? 0)
-                + (msg.toolCalls?.count ?? 0)
-                + (msg.name?.count ?? 0)
-                + 4  // role + framing overhead
-            return total + (chars + 3) / 4
-        }
+    /// What the conversation costs, from the budget rather than from a
+    /// constant (GitLab #870). Kept as a method because several call sites
+    /// read it; the arithmetic lives in `TokenBudget`.
+    /// What an answer is allowed to cost before the budget trims it.
+    ///
+    /// Matches the MLX backend's own ceiling, so on a conversation that fits
+    /// comfortably nothing changes: the reservation only binds once the
+    /// prompt has grown enough to make it bind.
+    static let requestedOutputTokens = 16384
+
+    private func estimateTokens(_ messages: [AskMessage]) async -> Int {
+        await budget.tokens(in: messages)
     }
 
     /// When the conversation exceeds 70% of the context window, summarize
@@ -1121,7 +1387,7 @@ public actor AskSession {
     /// Keeps: system prompt (index 0), summary, and the most recent turns.
     private func compactIfNeeded(_ context: inout AskContext) async throws {
         guard let backend = backend else { return }
-        let tokens = estimateTokens(context.messages)
+        let tokens = await estimateTokens(context.messages)
         let threshold = contextLength * 70 / 100
         guard tokens > threshold else { return }
 
@@ -1156,7 +1422,9 @@ public actor AskSession {
             ],
             tools: nil,
             temperature: 0.1,
-            stream: false
+            stream: false,
+            topP: SamplingDefaults.aroCoding.topP,
+            topK: SamplingDefaults.aroCoding.topK
         )
 
         let summaryReply = try await backend.chat(request: summaryRequest)
@@ -1265,47 +1533,198 @@ public actor AskSession {
 
         // Step 1: Run aro check
         let aroBin = AROBinary.resolve()
-        let checkResult = try ProcessRunner.runAndCapture(
-            executable: aroBin,
-            arguments: ["check", appDir.path],
-            timeout: 10
-        )
+        var initial = try Self.runCheck(aroBin: aroBin, path: appDir.path)
 
-        if checkResult.exitCode == 0 {
-            return "aro check passed — no errors to fix"
+        if initial.isClean {
+            return "aro check passed — nothing to fix"
         }
 
-        let error = (checkResult.stderr.isEmpty ? checkResult.stdout : checkResult.stderr)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        emitStatus("aro check found errors:\n\(String(error.prefix(300)))")
+        // Step 1b: take the repairs that need no model. Validated exactly
+        // like a model's answer — proposed into a sandbox, kept only if the
+        // whole application comes back better and still parses.
+        var deterministic: [String] = []
+        let deletions = Self.removingUnusedVariables(from: aroFiles, report: initial.report)
+        if !deletions.isEmpty {
+            var candidate = aroFiles
+            for (name, code) in deletions { candidate[name] = code }
 
-        // Step 2: Build the fix prompt with full source + error
-        var sourceBlock = ""
-        for (name, content) in aroFiles.sorted(by: { $0.key < $1.key }) {
-            sourceBlock += "## \(name)\n```aro\n\(content)\n```\n\n"
+            if let after = try? Self.checkInSandbox(candidate, sidecarsFrom: appDir, aroBin: aroBin),
+               !after.hasErrors, after.warningCount < initial.warningCount {
+                for (name, code) in deletions {
+                    try code.write(to: appDir.appendingPathComponent(name), atomically: true, encoding: .utf8)
+                    aroFiles[name] = code
+                }
+                deterministic = deletions.keys.sorted()
+                emitStatus("Removed \(initial.warningCount - after.warningCount) unused variable(s) in \(deterministic.joined(separator: ", "))")
+                initial = after
+
+                if initial.isClean {
+                    return "Fixed \(deterministic.joined(separator: ", ")) — aro check clean"
+                }
+            }
+        }
+
+        // Step 1c: unhandled events. The repair is a feature set that does
+        // not exist yet, so the model writes only that — five lines instead
+        // of the file it would otherwise have to reproduce — and the append
+        // is done here. Existing lines are never rewritten, so they cannot
+        // be damaged, which is what defeated the whole-file rewrite.
+        //
+        // One event at a time, each validated on its own: a handler the
+        // model gets wrong costs that event, not the ones it got right.
+        for event in Self.unhandledEvents(in: initial.report) {
+            guard let existing = aroFiles[event.file] else { continue }
+
+            // Believe the application over the report. A handler elsewhere
+            // means the warning is wrong, and appending a second one turns a
+            // false alarm into real damage.
+            if Self.declaresHandler(for: event.event, in: aroFiles) {
+                emitStatus("  \(event.event) already has a handler elsewhere — not adding another")
+                continue
+            }
+
+            let sourceLines = existing.components(separatedBy: "\n")
+            let emitIndex = event.line - 1
+            let emitStatement = sourceLines.indices.contains(emitIndex)
+                ? sourceLines[emitIndex].trimmingCharacters(in: .whitespaces)
+                : ""
+
+            let handlerPrompt = """
+            This ARO statement emits an event that nothing handles:
+
+            ```aro
+            \(emitStatement)
+            ```
+
+            Write ONE feature set that handles it. Its business activity must
+            be exactly `\(event.event) Handler`, like:
+
+            ```aro
+            (Handle \(event.event): \(event.event) Handler) {
+                Extract the <value> from the <event: field>.
+                Return an <OK: status> for the <handled>.
+            }
+            ```
+
+            Extract the fields the Emit above actually passes, do something
+            sensible with them, and end with a Return. Output ONLY that one
+            feature set in a single ```aro block. Do not repeat the Emit and
+            do not output any other code.
+            """
+
+            let request = LMChatRequest(
+                model: config.model,
+                messages: [
+                    LMChatRequest.Message(role: "system", content: AskContext.defaultSystemPrompt),
+                    LMChatRequest.Message(role: "user", content: handlerPrompt),
+                ],
+                tools: nil,
+                temperature: 0.2,
+                stream: false,
+                topP: SamplingDefaults.aroCoding.topP,
+                topK: SamplingDefaults.aroCoding.topK
+            )
+
+            guard let reply = try? await backend.chat(request: request),
+                  let handler = extractAroBlocks(reply.content ?? "").first?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !handler.isEmpty
+            else { continue }
+
+            var candidate = aroFiles
+            candidate[event.file] = existing + "\n\n" + handler + "\n"
+
+            guard let after = try? Self.checkInSandbox(candidate, sidecarsFrom: appDir, aroBin: aroBin),
+                  !after.hasErrors, after.warningCount < initial.warningCount
+            else {
+                emitStatus("  handler for \(event.event) did not check out — left alone")
+                continue
+            }
+
+            try candidate[event.file]!.write(
+                to: appDir.appendingPathComponent(event.file), atomically: true, encoding: .utf8)
+            aroFiles[event.file] = candidate[event.file]
+            if !deterministic.contains(event.file) { deterministic.append(event.file) }
+            emitStatus("Added \(event.event) Handler to \(event.file)")
+            initial = after
+
+            if initial.isClean {
+                return "Fixed \(deterministic.sorted().joined(separator: ", ")) — aro check clean"
+            }
+        }
+
+        let error = initial.report
+        emitStatus("aro check found \(initial.summary):\n\(String(error.prefix(300)))")
+
+        // Step 2: Build the fix prompt.
+        //
+        // Only the files `aro check` complained about go in. Sending the whole
+        // application meant the model retyped files that were already correct,
+        // and every retyped line is a chance to break one: on a real project it
+        // rewrote a file to fix two unhandled-event warnings and mangled an
+        // untouched line — `<depth>< <max-depth>` came back malformed — turning
+        // 4 warnings into 7 errors, five attempts running.
+        let focusFiles = initial.filesWithDiagnostics.filter { aroFiles[$0] != nil }
+        let sources = focusFiles.isEmpty ? Array(aroFiles.keys) : focusFiles
+
+        func render(_ files: [String], from contents: [String: String]) -> String {
+            files.sorted().reduce(into: "") { block, name in
+                guard let code = contents[name] else { return }
+                block += "## \(name)\n```aro\n\(code)\n```\n\n"
+            }
         }
 
         let maxAttempts = 5
-        var currentSource = sourceBlock
-        var lastError = String(error.prefix(500))
+        /// The "before" side of a repair pair — the code as the user has it.
+        let originalSource = render(sources, from: aroFiles)
+        var currentSource = originalSource
+        // The report is what the model is asked to act on; truncating it at
+        // 500 characters cut diagnostics in half ("warning: Variable
+        // 'link-list' is defi") and hid later ones entirely.
+        var lastError = String(error.prefix(4000))
+
+        // The idiom for each diagnostic class in the report, in the prompt
+        // rather than in the model's memory — the local model knows ARO's
+        // shape but not its repair conventions, and that gap is where it
+        // invented fixes.
+        let knowledge = AROKnowledgeBase.forCheckReport(initial.report)
+        let knowledgeBlock = knowledge.isEmpty ? "" : """
+
+        HOW ARO FIXES THESE (knowledge base):
+        \(knowledge.map { "- \($0.answer)" }.joined(separator: "\n"))
+
+        """
 
         for attempt in 1...maxAttempts {
             emitStatus("Fix attempt \(attempt)/\(maxAttempts)...")
 
             let fixPrompt = """
-            The following ARO code has errors:
+            The following ARO code has problems:
 
             \(currentSource)
-            Error from `aro check`:
+            Report from `aro check`:
             ```
             \(lastError)
             ```
+            \(knowledgeBlock)
 
-            Fix ALL errors. Output the corrected code for each file using:
+            Fix ALL of them. Output the corrected code for each file using:
             ## filename.aro
             ```aro
             <fixed code>
             ```
+
+            RULES:
+            - Copy every line you are not fixing EXACTLY as given, byte for
+              byte. Do not reformat, re-indent, or "tidy" anything. Spacing
+              inside statements is significant: `the<name>` and `<a>< <b>`
+              are correct ARO as written and must be reproduced unchanged.
+            - Output a file only if you changed something in it. Omit the rest.
+            - To fix "Event 'X' is emitted but no handler exists", ADD a new
+              feature set `(Handle X: X Handler) { … }`; do not touch the
+              Emit statement.
+            - To fix "Variable 'v' is defined but never used", delete the one
+              statement that binds it.
 
             Output ONLY the fixed code. No explanations.
             """
@@ -1317,8 +1736,15 @@ public actor AskSession {
                     LMChatRequest.Message(role: "user", content: fixPrompt),
                 ],
                 tools: nil,
-                temperature: max(0.1, 0.3 - Double(attempt) * 0.05),
-                stream: false
+                // Rising, not falling. It used to drop 0.25 → 0.05, so a
+                // failing attempt was re-rolled at ever lower entropy and came
+                // back near-identical — five attempts produced the same broken
+                // line five times. Retrying is only worth the tokens if the
+                // next sample can differ.
+                temperature: min(0.7, 0.2 + Double(attempt - 1) * 0.15),
+                stream: false,
+                topP: SamplingDefaults.aroCoding.topP,
+                topK: SamplingDefaults.aroCoding.topK
             )
 
             let reply = try await backend.chat(request: request)
@@ -1354,42 +1780,23 @@ public actor AskSession {
                 fixedFiles["main.aro"] = blocks[0]
             }
 
-            // Step 3: Validate the fix with aro check
-            let tmpDir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-            // Best-effort cleanup of the validation sandbox; harmless if it
-            // lingers under the system temp directory.
-            defer { try? fm.removeItem(at: tmpDir) }
+            // Step 3: Validate the fix — the model's rewrites laid over the
+            // whole application, so nothing it left alone drops out of the
+            // count along with its diagnostics.
+            var candidate = aroFiles
+            for (name, code) in fixedFiles { candidate[name] = code }
+            let verify = try Self.checkInSandbox(candidate, sidecarsFrom: appDir, aroBin: aroBin)
 
-            for (name, code) in fixedFiles {
-                let dest = tmpDir.appendingPathComponent(name)
-                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try code.write(to: dest, atomically: true, encoding: .utf8)
-            }
-            // Copy non-.aro files (openapi.yaml, .store) from original
-            if let enumerator = fm.enumerator(at: appDir, includingPropertiesForKeys: nil) {
-                while let fileURL = enumerator.nextObject() as? URL {
-                    if fileURL.pathExtension != "aro" && !fileURL.hasDirectoryPath {
-                        let rel = fileURL.path.replacingOccurrences(of: appDir.path + "/", with: "")
-                        let dest = tmpDir.appendingPathComponent(rel)
-                        // Best-effort copy of sidecars (openapi.yaml, .store) into
-                        // the validation sandbox. A failed copy only makes the
-                        // `aro check` slightly less complete for that one file; it
-                        // never corrupts anything, so we skip it silently rather
-                        // than abort validating the model's fix.
-                        try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        try? fm.copyItem(at: fileURL, to: dest)
-                    }
-                }
-            }
+            // What counts as fixed depends on what we set out to fix. With
+            // errors on the table, clearing them is the win it always was —
+            // a leftover warning must not send a good repair round the loop
+            // again. Chasing warnings alone, the bar is that one actually
+            // went away: otherwise an unchanged rewrite would report success.
+            let progressed = initial.hasErrors
+                ? !verify.hasErrors
+                : !verify.hasErrors && verify.warningCount < initial.warningCount
 
-            let verifyResult = try ProcessRunner.runAndCapture(
-                executable: aroBin,
-                arguments: ["check", tmpDir.path],
-                timeout: 10
-            )
-
-            if verifyResult.exitCode == 0 {
+            if progressed {
                 // Step 4: Write fixed files back
                 for (name, code) in fixedFiles {
                     let dest = appDir.appendingPathComponent(name)
@@ -1398,31 +1805,291 @@ public actor AskSession {
 
                 // Save the repair pair for training
                 saveRepairLog([
-                    AskMessage(role: "assistant", content: sourceBlock),
-                    AskMessage(role: "user", content: "aro check error: \(lastError)"),
+                    AskMessage(role: "assistant", content: originalSource),
+                    AskMessage(role: "user", content: "aro check \(initial.summary): \(lastError)"),
                     AskMessage(role: "assistant", content: output),
                 ])
 
                 let fixed = fixedFiles.keys.sorted().joined(separator: ", ")
-                emitStatus("aro check passed after \(attempt) attempt(s)")
-                return "Fixed \(fixed) in \(attempt) attempt(s)"
+                let remaining = verify.isClean
+                    ? "aro check clean"
+                    : "\(verify.summary) left"
+                emitStatus("\(remaining) after \(attempt) attempt(s)")
+                return "Fixed \(fixed) in \(attempt) attempt(s) — \(remaining)"
             }
 
-            // Update error for next attempt
-            lastError = (verifyResult.stderr.isEmpty ? verifyResult.stdout : verifyResult.stderr)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            lastError = String(lastError.prefix(500))
+            // Update the report for the next attempt.
+            lastError = String(verify.report.prefix(4000))
 
-            // Update source for next attempt (show the fixed code that still fails)
-            currentSource = ""
-            for (name, code) in fixedFiles.sorted(by: { $0.key < $1.key }) {
-                currentSource += "## \(name)\n```aro\n\(code)\n```\n\n"
+            // Introducing errors into code that had none is a different
+            // mistake from failing to fix a warning, and worth saying so:
+            // the model damaged a line it was told to copy. Left implicit,
+            // the next attempt reads its own broken output as just more work
+            // to do and breaks it again the same way.
+            if verify.hasErrors && !initial.hasErrors {
+                lastError = """
+                Your previous answer INTRODUCED these syntax errors — the \
+                original code had none. You changed a line you were asked to \
+                copy unchanged. Start again from the ORIGINAL code below and \
+                touch only what the warnings name.
+
+                \(lastError)
+                """
+                // Re-anchor on the originals rather than compounding the
+                // damage: a broken candidate is not a better starting point
+                // than the file that at least parsed.
+                currentSource = render(sources, from: aroFiles)
+            } else {
+                // Otherwise carry the model's work forward, over the originals
+                // so nothing it left alone disappears from view.
+                var nextSource = aroFiles
+                for (name, code) in fixedFiles { nextSource[name] = code }
+                currentSource = render(Array(nextSource.keys), from: nextSource)
             }
 
-            emitStatus("  Still has errors: \(String(lastError.prefix(100)))")
+            emitStatus("  Still has \(verify.summary): \(String(verify.report.prefix(100)))")
         }
 
-        return "Could not fix after \(maxAttempts) attempts. Last error:\n\(lastError)"
+        return "Could not fix after \(maxAttempts) attempts. Last report:\n\(lastError)"
+    }
+
+    /// What one `aro check` run found.
+    ///
+    /// The exit code alone is not enough to answer "is there anything to
+    /// fix?". `aro check` exits 0 when it printed only warnings, so gating
+    /// on it made `/fix` announce "aro check passed" over a report the user
+    /// could plainly see was not clean — `aro check .` listed four warnings
+    /// and `/fix .` in the same directory called it done.
+    struct CheckOutcome {
+        /// Combined stdout+stderr, trimmed. Diagnostics go to stdout, but
+        /// reading only one stream would drop whichever carried the failure.
+        let report: String
+        let hasErrors: Bool
+        let warningCount: Int
+        /// Files `aro check` actually had something to say about, in report
+        /// order. Used to put only those in front of the model: retyping a
+        /// clean file is pure transcription risk with nothing to gain.
+        let filesWithDiagnostics: [String]
+
+        var isClean: Bool { !hasErrors && warningCount == 0 }
+
+        /// "2 errors, 4 warnings" — for messages that used to say "errors"
+        /// whether or not any error was involved.
+        var summary: String {
+            var parts: [String] = []
+            if hasErrors { parts.append("error(s)") }
+            if warningCount > 0 { parts.append("\(warningCount) warning(s)") }
+            return parts.isEmpty ? "no issues" : parts.joined(separator: ", ")
+        }
+
+        /// Classify a finished `aro check` run.
+        ///
+        /// Errors come from the exit code, which is authoritative. Warnings
+        /// are counted from the diagnostic lines rather than the summary
+        /// banner, so the count does not depend on how that banner is
+        /// worded — and `hint:` continuation lines, which carry no
+        /// `: warning:` marker, are not miscounted as extra warnings.
+        static func classify(exitCode: Int32, stdout: String, stderr: String) -> CheckOutcome {
+            let report = (stdout + "\n" + stderr)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let lines = report.split(separator: "\n", omittingEmptySubsequences: false)
+
+            let warnings = lines.filter { $0.contains(": warning:") }.count
+
+            // `aro check` heads each file's diagnostics with an unindented
+            // "name.aro:" line; the per-file tally below it ("Found 2
+            // warning(s) in x.aro") is indented, so it is not mistaken for
+            // a header.
+            var files: [String] = []
+            for line in lines {
+                guard !line.hasPrefix(" "), line.hasSuffix(":") else { continue }
+                let name = String(line.dropLast())
+                guard name.hasSuffix(".aro"), !files.contains(name) else { continue }
+                files.append(name)
+            }
+
+            return CheckOutcome(
+                report: report,
+                hasErrors: exitCode != 0,
+                warningCount: warnings,
+                filesWithDiagnostics: files
+            )
+        }
+    }
+
+    /// Check a proposed set of files as a complete application.
+    ///
+    /// The whole map is written, not just what changed: a file left out of
+    /// the sandbox takes its diagnostics with it, which once let a rewrite
+    /// that fixed nothing score "4 warnings → 2" and bank the result.
+    /// Sidecars (`openapi.yaml`, `.store`) are copied so routes and
+    /// repositories still resolve.
+    static func checkInSandbox(
+        _ files: [String: String],
+        sidecarsFrom appDir: URL,
+        aroBin: String
+    ) throws -> CheckOutcome {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        // Best-effort cleanup of the validation sandbox; harmless if it
+        // lingers under the system temp directory.
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        for (name, code) in files {
+            let dest = tmpDir.appendingPathComponent(name)
+            try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try code.write(to: dest, atomically: true, encoding: .utf8)
+        }
+
+        if let enumerator = fm.enumerator(at: appDir, includingPropertiesForKeys: nil) {
+            while let fileURL = enumerator.nextObject() as? URL {
+                guard fileURL.pathExtension != "aro", !fileURL.hasDirectoryPath else { continue }
+                let rel = fileURL.path.replacingOccurrences(of: appDir.path + "/", with: "")
+                let dest = tmpDir.appendingPathComponent(rel)
+                // Best-effort copy of sidecars into the validation sandbox. A
+                // failed copy only makes `aro check` slightly less complete for
+                // that one file; it never corrupts anything, so we skip it
+                // silently rather than abort validating the fix.
+                try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? fm.copyItem(at: fileURL, to: dest)
+            }
+        }
+
+        return try runCheck(aroBin: aroBin, path: tmpDir.path)
+    }
+
+    /// Whether any file already declares a handler for `event`.
+    ///
+    /// A second opinion before appending one. `aro check` used to analyse a
+    /// file at a time, so a handler in a sibling file was invisible to it and
+    /// every cross-file event was reported unhandled — on the Crawler, three
+    /// of them, whose handlers sat in `links.aro` and `storage.aro`. Acting
+    /// on that appended duplicates and left the real handler no longer alone.
+    ///
+    /// The checker is fixed, but a repair that only ever ADDS code should not
+    /// take "it is missing" on trust when the application it was handed can
+    /// answer the question directly.
+    static func declaresHandler(for event: String, in files: [String: String]) -> Bool {
+        let escaped = NSRegularExpression.escapedPattern(for: event)
+        // Matches the business activity half of `(Some Name: <event> Handler)`.
+        let pattern = ":\\s*\(escaped)\\s+Handler\\s*\\)"
+        return files.values.contains {
+            $0.range(of: pattern, options: .regularExpression) != nil
+        }
+    }
+
+    /// Events emitted with nothing to handle them, in report order.
+    ///
+    /// The repair for these is *new* code — a feature set that did not exist
+    /// — so it can be appended rather than woven into a rewrite of the file.
+    /// That keeps the model's output to the handler itself and leaves every
+    /// existing line untouched, which is the part it gets wrong.
+    static func unhandledEvents(in report: String) -> [(file: String, line: Int, event: String)] {
+        var found: [(file: String, line: Int, event: String)] = []
+        var currentFile: String?
+
+        for raw in report.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(raw)
+            if !line.hasPrefix(" "), line.hasSuffix(":"), line.dropLast().hasSuffix(".aro") {
+                currentFile = String(line.dropLast())
+                continue
+            }
+            guard let file = currentFile,
+                  let match = line.range(
+                    of: #"^\s*(\d+):\d+: warning: Event '([^']+)' is emitted but no handler exists"#,
+                    options: .regularExpression)
+            else { continue }
+
+            let head = String(line[match])
+            let lineNumber = Int(head.drop(while: { $0 == " " }).prefix(while: \.isNumber)) ?? 0
+            guard lineNumber > 0,
+                  let quoted = head.range(of: #"'[^']+'"#, options: .regularExpression)
+            else { continue }
+
+            let event = String(head[quoted]).trimmingCharacters(in: CharacterSet(charactersIn: "'"))
+            guard !found.contains(where: { $0.file == file && $0.event == event }) else { continue }
+            found.append((file, lineNumber, event))
+        }
+        return found
+    }
+
+    /// Repairs that need no model.
+    ///
+    /// `aro check` reports an unused variable with the exact line that binds
+    /// it, and the fix is to delete that statement. Routing this through the
+    /// model meant retyping a whole file to remove one line — and it lost the
+    /// trivial case: a five-line file with one unused variable, five attempts,
+    /// no fix, on the same run that failed to fix anything on a real project.
+    /// A deletion the checker has already located is not a language task.
+    ///
+    /// Only lines that actually mention the variable are touched, so a
+    /// mis-parsed report deletes nothing. The caller still validates the
+    /// result with `aro check` before it reaches disk — this is a proposal,
+    /// not a licence.
+    ///
+    /// - Returns: the changed files only, keyed the same way as the input.
+    static func removingUnusedVariables(
+        from files: [String: String],
+        report: String
+    ) -> [String: String] {
+        // "  81:13: warning: Variable 'max-iters' is defined but never used"
+        var perFile: [String: [(line: Int, name: String)]] = [:]
+        var currentFile: String?
+
+        for raw in report.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(raw)
+            if !line.hasPrefix(" "), line.hasSuffix(":"), line.dropLast().hasSuffix(".aro") {
+                currentFile = String(line.dropLast())
+                continue
+            }
+            guard let file = currentFile,
+                  let range = line.range(of: #"^\s*(\d+):\d+: warning: Variable '([^']+)' is defined but never used"#,
+                                         options: .regularExpression)
+            else { continue }
+
+            let head = line[range]
+            let digits = head.prefix(while: { $0 == " " }).count
+            let lineNumber = Int(head.dropFirst(digits).prefix(while: \.isNumber)) ?? 0
+            guard lineNumber > 0,
+                  let quoted = head.range(of: #"'[^']+'"#, options: .regularExpression)
+            else { continue }
+
+            perFile[file, default: []].append(
+                (lineNumber, String(head[quoted]).trimmingCharacters(in: CharacterSet(charactersIn: "'")))
+            )
+        }
+
+        var changed: [String: String] = [:]
+        for (file, hits) in perFile {
+            guard var lines = files[file]?.components(separatedBy: "\n") else { continue }
+            var touched = false
+            // Descending, so each deletion cannot shift the next one's index.
+            for hit in hits.sorted(by: { $0.line > $1.line }) {
+                let index = hit.line - 1
+                guard lines.indices.contains(index),
+                      lines[index].contains("<\(hit.name)>") else { continue }
+                lines.remove(at: index)
+                touched = true
+            }
+            if touched { changed[file] = lines.joined(separator: "\n") }
+        }
+        return changed
+    }
+
+    /// Run `aro check` on a path and classify what it found.
+    static func runCheck(aroBin: String, path: String) throws -> CheckOutcome {
+        let result = try ProcessRunner.runAndCapture(
+            executable: aroBin,
+            arguments: ["check", path],
+            timeout: 10
+        )
+        return CheckOutcome.classify(
+            exitCode: result.exitCode,
+            stdout: result.stdout,
+            stderr: result.stderr
+        )
     }
 }
 

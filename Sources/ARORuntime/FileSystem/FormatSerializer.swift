@@ -61,6 +61,100 @@ public struct FormatSerializer: Sendable {
         }
     }
 
+
+    // MARK: - Number rendering (GitLab #517 follow-up)
+
+    /// Renders a Double the way Swift prints it: the shortest decimal that
+    /// round-trips back to the same value.
+    ///
+    /// `JSONSerialization` on Darwin prints 17 significant digits instead,
+    /// so a literal `99.95` was written to JSON as `99.950000000000003`
+    /// while the CSV writer — which uses `String(double)` — wrote `99.95`.
+    /// The same value was honest in one format and noisy in the other, and
+    /// the noise is what a reader sees, since these files are the output of
+    /// data pipelines.
+    ///
+    /// Whole values keep a `.0` so a Double stays distinguishable from an
+    /// Int, matching Swift's own printing.
+    static func renderDouble(_ value: Double) -> String {
+        if value.isNaN { return "null" }        // JSON has no NaN
+        if value.isInfinite { return "null" }   // nor infinities
+        return String(value)
+    }
+
+    /// Serializes a JSON value without going through `JSONSerialization`,
+    /// so `renderDouble` decides how numbers look. Key order matches the
+    /// `.sortedKeys` option this replaces.
+    private static func writeJSON(
+        _ value: Any,
+        pretty: Bool,
+        indent: Int = 0
+    ) -> String {
+        let pad = pretty ? String(repeating: "  ", count: indent) : ""
+        let childPad = pretty ? String(repeating: "  ", count: indent + 1) : ""
+        let newline = pretty ? "\n" : ""
+        let colon = pretty ? " : " : ":"
+
+        switch value {
+        case is NSNull:
+            return "null"
+        case let number as NSNumber:
+            // NSNumber erases Bool/Int/Double, and it must be asked BEFORE
+            // the Swift casts below: `NSNumber(1) as? Bool` succeeds, so a
+            // bridged integer 1 would otherwise be written as `true`.
+            switch numberKind(of: number) {
+            case .boolean:
+                // A char-coded value outside 0/1 is an Int8, not a Bool —
+                // writing `true` for 7 would be a silent corruption.
+                let raw = number.intValue
+                guard raw == 0 || raw == 1 else { return number.stringValue }
+                return raw == 1 ? "true" : "false"
+            case .floating: return renderDouble(number.doubleValue)
+            case .integer:  return number.stringValue
+            }
+        case let bool as Bool:
+            return bool ? "true" : "false"
+        case let int as Int:
+            return String(int)
+        case let double as Double:
+            return renderDouble(double)
+        case let float as Float:
+            return renderDouble(Double(float))
+        case let str as String:
+            return "\"\(escapeJSON(str))\""
+        case let array as [Any]:
+            if array.isEmpty { return "[]" }
+            let items = array.map { childPad + writeJSON($0, pretty: pretty, indent: indent + 1) }
+            return "[" + newline + items.joined(separator: "," + newline) + newline + pad + "]"
+        case let dict as [String: Any]:
+            if dict.isEmpty { return "{}" }
+            let items = dict.keys.sorted().map { key in
+                childPad + "\"\(escapeJSON(key))\"" + colon
+                    + writeJSON(dict[key]!, pretty: pretty, indent: indent + 1)
+            }
+            return "{" + newline + items.joined(separator: "," + newline) + newline + pad + "}"
+        default:
+            return "\"\(escapeJSON(String(describing: value)))\""
+        }
+    }
+
+    private enum NumberKind { case boolean, integer, floating }
+
+    /// Which of the three JSON number-ish shapes an `NSNumber` holds.
+    ///
+    /// `objCType` is the portable answer: `CFBooleanGetTypeID` exists only
+    /// on Darwin, and this runtime builds on Linux too. The `"c"`/`"C"`
+    /// codes are shared by Bool and Int8 — ARO never stores an Int8, so
+    /// reading them as Bool is the right trade here, and it is the only
+    /// way `true` survives the round trip through NSNumber at all.
+    private static func numberKind(of number: NSNumber) -> NumberKind {
+        switch UnicodeScalar(UInt8(number.objCType.pointee)) {
+        case "B", "c", "C": return .boolean
+        case "f", "d":      return .floating
+        default:            return .integer
+        }
+    }
+
     // MARK: - JSON Serialization
 
     private static func serializeJSON(_ value: any Sendable) -> String {
@@ -85,13 +179,12 @@ public struct FormatSerializer: Sendable {
             }
         }
 
+        // Not JSONSerialization: it renders Doubles at 17 significant
+        // digits on Darwin (GitLab #517 follow-up).
+        if JSONSerialization.isValidJSONObject(jsonValue) {
+            return writeJSON(jsonValue, pretty: true)
+        }
         do {
-            let data = try JSONSerialization.data(
-                withJSONObject: jsonValue,
-                options: [.prettyPrinted, .sortedKeys]
-            )
-            return String(data: data, encoding: .utf8) ?? "{}"
-        } catch {
             // Fallback for non-JSON-serializable values
             if let str = value as? String {
                 return "\"\(escapeJSON(str))\""
@@ -175,19 +268,10 @@ public struct FormatSerializer: Sendable {
     }
 
     private static func serializeJSONCompact(_ value: any Sendable) -> String {
-        let jsonValue = convertToJSONSerializable(value)
-        do {
-            let data = try JSONSerialization.data(
-                withJSONObject: jsonValue,
-                options: [.sortedKeys]  // No prettyPrinted - compact output
-            )
-            return String(data: data, encoding: .utf8) ?? "{}"
-        } catch {
-            if let str = value as? String {
-                return "\"\(escapeJSON(str))\""
-            }
-            return String(describing: value)
-        }
+        // A JSONL line may legitimately be a scalar, which
+        // `isValidJSONObject` rejects — writeJSON handles both, and it
+        // never throws, so the old catch-and-describe fallback is gone.
+        return writeJSON(convertToJSONSerializable(value), pretty: false)
     }
 
     // MARK: - YAML Serialization
@@ -201,11 +285,7 @@ public struct FormatSerializer: Sendable {
 
         switch value {
         case let str as String:
-            if str.contains("\n") || str.contains(":") || str.contains("#") {
-                return "|\n" + str.split(separator: "\n", omittingEmptySubsequences: false)
-                    .map { indentStr + "  " + $0 }.joined(separator: "\n")
-            }
-            return str
+            return yamlScalar(str)
         case let int as Int:
             return String(int)
         case let double as Double:
@@ -241,6 +321,67 @@ public struct FormatSerializer: Sendable {
         default:
             return String(describing: value)
         }
+    }
+
+    /// A YAML scalar that reads back as exactly this string.
+    ///
+    /// A string containing `:` or `#` used to be emitted as a literal block
+    /// scalar (`|`). That is valid YAML, but the block form *implies* a
+    /// trailing newline — clip chomping — so every such value came back one
+    /// `\n` longer than it went out. A writable `.store` file therefore grew
+    /// a newline on every string on every restart: `url: http://a` became
+    /// `url: |\n    http://a`, which reloads as `"http://a\n"`, gets written
+    /// as a block again, and so on (GitLab #582).
+    ///
+    /// Double-quoted style has no chomping semantics and round-trips exactly,
+    /// and `FormatDeserializer.unescapeDoubleQuotedYAML` already reads the
+    /// escapes. A newline stays a newline because it is written `\n`, not as
+    /// an actual line break.
+    ///
+    /// Plain style is kept where it is unambiguous, so a hand-seeded store
+    /// stays as readable as the author wrote it.
+    static func yamlScalar(_ str: String) -> String {
+        guard needsQuoting(str) else { return str }
+
+        var out = "\""
+        for ch in str.unicodeScalars {
+            switch ch {
+            case "\\": out += "\\\\"
+            case "\"":  out += "\\\""
+            case "\n":  out += "\\n"
+            case "\t":  out += "\\t"
+            case "\r":  out += "\\r"
+            default:
+                if ch.value < 0x20 {
+                    out += String(format: "\\x%02x", ch.value)
+                } else {
+                    out.unicodeScalars.append(ch)
+                }
+            }
+        }
+        return out + "\""
+    }
+
+    /// Whether a plain (unquoted) YAML scalar would read back as something
+    /// other than this string.
+    private static func needsQuoting(_ str: String) -> Bool {
+        if str.isEmpty { return true }
+
+        // Leading/trailing space is stripped by every plain-scalar reader.
+        if str != str.trimmingCharacters(in: .whitespaces) { return true }
+
+        // Anything a reader would take for structure, a comment, or a
+        // different type.
+        if str.rangeOfCharacter(from: CharacterSet(charactersIn: ":#\n\r\t")) != nil { return true }
+        if let first = str.first,
+           "-?:,[]{}#&*!|>'\"%@`".contains(first) { return true }
+
+        // A string that would come back as a number, a bool or null.
+        if Int(str) != nil || Double(str) != nil { return true }
+        let lower = str.lowercased()
+        if ["true", "false", "null", "~", "yes", "no", "on", "off"].contains(lower) { return true }
+
+        return false
     }
 
     // MARK: - XML Serialization
@@ -693,12 +834,15 @@ public struct FormatSerializer: Sendable {
         switch value {
         case let str as String:
             return str
+        // Bool BEFORE Int: a value read back from JSON is an NSNumber, and
+        // `NSNumber(true) as? Int` succeeds — so testing Int first turned
+        // every boolean into 1/0 on the way back out.
+        case let bool as Bool:
+            return bool
         case let int as Int:
             return int
         case let double as Double:
             return double
-        case let bool as Bool:
-            return bool
         case let array as [any Sendable]:
             return array.map { convertToJSONSerializable($0) }
         case let dict as [String: any Sendable]:
@@ -727,12 +871,12 @@ public struct FormatSerializer: Sendable {
         switch value {
         case let str as String:
             return str
+        case let bool as Bool:   // before Int — see convertToJSONSerializable
+            return bool
         case let int as Int:
             return int
         case let double as Double:
             return double
-        case let bool as Bool:
-            return bool
         case let array as [Any]:
             return array.map { convertAnyToJSONSerializable($0) }
         case let dict as [String: Any]:

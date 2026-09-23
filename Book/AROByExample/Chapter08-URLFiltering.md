@@ -54,9 +54,25 @@ Action ... when <string> contains <substring>.
 (* Numeric comparison *)
 Action ... when <count> > 0.
 
-(* Equality *)
-Action ... when <status> = "active".
+(* Equality and inequality *)
+Action ... when <status> == "active".
+Action ... when <status> != "archived".
+
+(* Regex *)
+Action ... when <url> matches /\.pdf$/.
+
+(* Negation *)
+Action ... when not <url> contains <base-domain>.
 ```
+
+`not` binds looser than the comparison, so that reads as
+`not (<url> contains <base-domain>)` — what the sentence says. The
+parenthesised form means the same thing and is worth keeping when a guard gets
+long enough that the grouping stops being obvious.
+
+It did not always: `not` used to bind to the left operand, so the guard became
+`(not <url>) contains <base>` and was always false, in both directions, with no
+warning (GitLab #572).
 
 ---
 
@@ -308,9 +324,11 @@ We now have four handlers plus one observer in `links.aro`. Here is the complete
 
 ## 8.11 What Could Be Better
 
-**No Negation.** You cannot write `when not`. To skip certain URLs, you would need a different pattern.
+**Negation Used To Be A Trap.** `when not <url> contains <base-domain>` now negates the comparison, with or without parentheses. Dropping them used to make the guard silently dead — no error, no warning, no diagnostic (GitLab #572) — and it was the most likely way to be quietly wrong in this whole chapter.
 
-**Limited Comparisons.** String operations are limited to `contains`. Operations like `startsWith` or `endsWith` would be useful.
+**The Guard And `where` Vocabularies Differ.** A `where` clause on `<Filter>`, `<Retrieve>`, or `<Delete>` understands `starts-with`, `ends-with`, `matches`, `in`, and `not in` in addition to `contains`. A `when` guard understands `contains`, `matches`, the comparison operators, and `not (…)` — but not `starts-with` or `ends-with`; those are a parse error in a guard. For a domain filter, `contains` is what we want anyway, but the asymmetry catches people.
+
+**Repeating The Guard.** Our handler writes `when <url> contains <base-domain>` twice — once on the `<Log>` and once on the `<Emit>` — because a guard attaches to one statement, not to a block. Guards do compose (`when <count> > 0 and <url> contains <base>` is a single valid guard), but there is no `when … { … }` block form, so a condition shared by three statements is written three times. `match` with one `case` is the workaround, and it reads worse than the repetition.
 
 ---
 

@@ -867,10 +867,15 @@ enum BookMarkdownParser {
                 while i < lines.count {
                     let inner = String(lines[i])
                         .trimmingCharacters(in: .whitespaces)
-                    if inner.hasPrefix("- ") {
+                    if inner.hasPrefix("- ") || inner.hasPrefix("* ") {
                         items.append(String(inner.dropFirst(2)))
-                    } else if inner.hasPrefix("* ") {
-                        items.append(String(inner.dropFirst(2)))
+                    } else if !items.isEmpty, isListContinuation(inner) {
+                        // A wrapped item: CommonMark folds the line into
+                        // the item above. Without this every prose bullet
+                        // long enough to wrap broke into a bullet plus a
+                        // stray paragraph, which is how most of the course
+                        // notebooks are written.
+                        items[items.count - 1] += " " + inner
                     } else { break }
                     i += 1
                 }
@@ -907,11 +912,12 @@ enum BookMarkdownParser {
                 while i < lines.count {
                     let inner = String(lines[i])
                         .trimmingCharacters(in: .whitespaces)
-                    guard isOrderedListLine(inner),
-                          let dot = inner.firstIndex(of: ".")
-                    else { break }
-                    items.append(String(inner[inner.index(after: dot)...])
-                        .trimmingCharacters(in: .whitespaces))
+                    if isOrderedListLine(inner), let dot = inner.firstIndex(of: ".") {
+                        items.append(String(inner[inner.index(after: dot)...])
+                            .trimmingCharacters(in: .whitespaces))
+                    } else if !items.isEmpty, isListContinuation(inner) {
+                        items[items.count - 1] += " " + inner
+                    } else { break }
                     i += 1
                 }
                 emit(.orderedList(items), from: start)
@@ -969,29 +975,70 @@ enum BookMarkdownParser {
         return blocks
     }
 
-    /// Heuristic: does the string contain something that looks
-    /// like an HTML tag (`<word…>` or `</word>` or `<word/>`)?
-    /// Plain `<x>` in code-comment-style prose still triggers,
-    /// which is OK — the HTML renderer leaves bare angle-bracket
-    /// content as text.
+    /// Is this line the wrapped continuation of the list item above?
+    ///
+    /// Anything that starts a block of its own ends the item; a plain
+    /// non-blank line continues it (CommonMark lazy continuation).
+    private static func isListContinuation(_ trimmed: String) -> Bool {
+        if trimmed.isEmpty { return false }
+        if trimmed.hasPrefix("#") || trimmed.hasPrefix(">") { return false }
+        if trimmed.hasPrefix("```") || trimmed.hasPrefix("|") { return false }
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" { return false }
+        return true
+    }
+
+    /// Tag names the block-level HTML renderer is here for. Anything
+    /// else between angle brackets is ARO, not markup.
+    private static let htmlBlockTagNames: Set<String> = [
+        "a", "abbr", "b", "blockquote", "br", "caption", "code", "col",
+        "colgroup", "dd", "details", "div", "dl", "dt", "em", "figcaption",
+        "figure", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "iframe",
+        "img", "kbd", "li", "mark", "ol", "p", "picture", "pre", "q", "s",
+        "samp", "section", "small", "span", "strong", "sub", "summary",
+        "sup", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "u",
+        "ul", "var", "video"
+    ]
+
+    /// Does the string contain real block-level HTML?
+    ///
+    /// This decides whether a paragraph is handed to
+    /// `NSAttributedString`'s HTML importer, which silently DELETES
+    /// anything it reads as an unknown tag. ARO prose is full of
+    /// `<day-orders>`, `<status>`, `<new-name>` — every variable in the
+    /// language is written that way — so a name-blind heuristic sent
+    /// ordinary sentences through the importer and the variables
+    /// vanished from the rendered page, backticks and all.
+    ///
+    /// Only a known HTML tag name counts now, and only outside inline
+    /// code spans: inside backticks the author is showing text, never
+    /// asking for markup.
     private static func containsHTMLTag(_ s: String) -> Bool {
+        var inCode = false
         var i = s.startIndex
         while i < s.endIndex {
-            if s[i] == "<", s.index(after: i) < s.endIndex {
-                let next = s[s.index(after: i)]
-                if next.isLetter || next == "/" {
-                    // Look for a matching `>` within ~50 chars
-                    // to filter out things like `<my-variable>`
-                    // in prose, which are common in ARO text.
-                    var probe = s.index(after: i)
-                    var dist = 0
-                    while probe < s.endIndex, dist < 80 {
-                        if s[probe] == ">" { return true }
-                        if s[probe] == "<" { break }
-                        probe = s.index(after: probe)
-                        dist += 1
-                    }
-                }
+            let char = s[i]
+            if char == "`" {
+                inCode.toggle()
+                i = s.index(after: i)
+                continue
+            }
+            guard !inCode, char == "<" else {
+                i = s.index(after: i)
+                continue
+            }
+            var probe = s.index(after: i)
+            if probe < s.endIndex, s[probe] == "/" { probe = s.index(after: probe) }
+            var name = ""
+            while probe < s.endIndex, s[probe].isLetter || s[probe].isNumber {
+                name.append(s[probe])
+                probe = s.index(after: probe)
+            }
+            // The tag name must be followed by `>`, `/`, or whitespace
+            // (an attribute list) — `<day-orders>` fails on the hyphen.
+            if !name.isEmpty, htmlBlockTagNames.contains(name.lowercased()),
+               probe < s.endIndex,
+               s[probe] == ">" || s[probe] == "/" || s[probe].isWhitespace {
+                return true
             }
             i = s.index(after: i)
         }
@@ -1076,6 +1123,30 @@ struct BookMarkdownBlockView: View {
 
     enum Style { case book, editor }
 
+    /// Rendered markdown in a notebook follows the editor's text size,
+    /// so ⌘+ / ⌘- move prose and code together — a notebook is one
+    /// document, and having half of it resize was the tell that the
+    /// markdown side never read the preference at all.
+    ///
+    /// Book pages keep their own typography: that is a reading view
+    /// with its own measure, not the editor.
+    @AppStorage(SolaroPrefs.editorFontSize.rawValue)
+    private var editorFontSize: Double = Double(EditorTypography.defaultFontSize)
+
+    /// Every hardcoded size in this view is expressed at the shipped
+    /// 13pt editor size, so one ratio scales the lot and the relative
+    /// proportions of headings, body and captions are preserved.
+    private var textScale: CGFloat {
+        guard style == .editor else { return 1 }
+        let resolved = EditorTypography.resolve(
+            fontSize: editorFontSize,
+            lineHeight: Double(EditorTypography.defaultLineHeight)).fontSize
+        return resolved / EditorTypography.defaultFontSize
+    }
+
+    /// A size in points, scaled for the current style.
+    func scaled(_ points: CGFloat) -> CGFloat { points * textScale }
+
     /// Book blocks are selectable prose. Editor blocks are not:
     /// selectable `Text` swallows the first mouse-down, so a click
     /// on a rendered block would take *two* clicks to put the caret
@@ -1089,7 +1160,7 @@ struct BookMarkdownBlockView: View {
             heading(level: level, text: text)
         case .paragraph(let text):
             inlineText(text)
-                .font(.system(size: 14))
+                .font(.system(size: scaled(14)))
                 .lineSpacing(3)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .modifier(SelectableText(enabled: selectable))
@@ -1100,7 +1171,7 @@ struct BookMarkdownBlockView: View {
                         Text("•")
                             .foregroundStyle(SolaroColor.accent)
                         inlineText(item)
-                            .font(.system(size: 14))
+                            .font(.system(size: scaled(14)))
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .modifier(SelectableText(enabled: selectable))
                     }
@@ -1112,11 +1183,11 @@ struct BookMarkdownBlockView: View {
                 ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("\(idx + 1).")
-                            .font(SolaroFont.mono)
+                            .font(.system(size: scaled(13), design: .monospaced))
                             .foregroundStyle(SolaroColor.accent)
                             .frame(width: 22, alignment: .trailing)
                         inlineText(item)
-                            .font(.system(size: 14))
+                            .font(.system(size: scaled(14)))
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .modifier(SelectableText(enabled: selectable))
                     }
@@ -1129,7 +1200,7 @@ struct BookMarkdownBlockView: View {
                     .fill(SolaroColor.accent.opacity(0.5))
                     .frame(width: 3)
                 inlineText(text)
-                    .font(.system(size: 14))
+                    .font(.system(size: scaled(14)))
                     .italic()
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, SolaroSpace.s)
@@ -1143,7 +1214,7 @@ struct BookMarkdownBlockView: View {
                 if let language, !language.isEmpty {
                     HStack {
                         Text(language)
-                            .font(SolaroFont.monoCaption)
+                            .font(.system(size: scaled(11), design: .monospaced))
                             .foregroundStyle(.secondary)
                         Spacer()
                     }
@@ -1151,7 +1222,7 @@ struct BookMarkdownBlockView: View {
                     .padding(.top, 4)
                 }
                 codeBody(body, language: language)
-                    .font(SolaroFont.mono)
+                    .font(.system(size: scaled(13), design: .monospaced))
                     .modifier(SelectableText(enabled: selectable))
                     .padding(SolaroSpace.s)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1318,7 +1389,7 @@ private struct BookTableRowView: View {
     private func cellLabel(_ text: String) -> some View {
         if isHeader {
             inlineMarkdownText(text)
-                .font(.system(size: 13, weight: .semibold))
+                .font(SolaroFont.bodyBold)
                 .foregroundStyle(SolaroColor.textPrimary)
         } else {
             inlineMarkdownText(text)
@@ -1443,8 +1514,8 @@ private extension BookMarkdownBlockView {
             }
         }()
         inlineText(text)
-            .font(.system(size: size, weight: weight))
-            .padding(.top, topPad)
+            .font(.system(size: scaled(size), weight: weight))
+            .padding(.top, scaled(topPad))
             .frame(maxWidth: .infinity, alignment: .leading)
             .modifier(SelectableText(enabled: selectable))
     }

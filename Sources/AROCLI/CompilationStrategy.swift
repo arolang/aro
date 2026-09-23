@@ -66,12 +66,13 @@ struct CompilationStrategy: Sendable {
         var size: Bool
         var strip: Bool
         var release: Bool
-        var staticLink: Bool
-        var dynamicLink: Bool
-        /// Link target (GitLab #454). `.linuxMusl` selects the Swift
-        /// Static Linux SDK so the output has no dynamic dependencies
-        /// at all — the one configuration where "static" means what
-        /// the word says.
+        /// How the Swift runtime is bound to the binary. Resolved once by
+        /// `BuildCommand` (GitLab #815) so the plugin pre-compile stage and
+        /// this pipeline cannot disagree about which build they are in.
+        var linkMode: CCompiler.LinkMode
+        /// Link target (GitLab #454). `.linuxMusl` selects the Swift Static
+        /// Linux SDK so the output has no dynamic dependencies at all — the
+        /// one configuration where "static" means what the word says.
         var buildTarget: BuildTarget = .native
         var verbose: Bool
         var keepIntermediate: Bool
@@ -94,11 +95,39 @@ struct CompilationStrategy: Sendable {
         case emittedLLVMOnly
     }
 
+    /// Resolve `--static` / `--dynamic` into the single link mode the whole
+    /// build runs under.
+    ///
+    /// It lives here, and is called once from `BuildCommand` before anything
+    /// else happens, because the choice used to be read *inside* `execute()` —
+    /// long after managed plugins had already been baked for a static link. A
+    /// `--dynamic` build therefore reported a static-linking failure it could
+    /// never have hit (GitLab #815). One read, one value, passed to everything
+    /// that acts on it.
+    ///
+    /// `--dynamic` wins when both are given: it was asked for explicitly, while
+    /// `--static` is also the default.
+    static func resolveLinkMode(staticLink: Bool, dynamicLink: Bool,
+                                target: BuildTarget = .native) throws -> CCompiler.LinkMode {
+        // Resolved once, here, before plugins are compiled (GitLab #815), by
+        // the decision table that can be tested without running a link
+        // (GitLab #450) and that knows a musl target cannot be dynamic (#454).
+        do {
+            return try CCompiler.LinkMode.resolve(
+                staticRequested: staticLink,
+                dynamicRequested: dynamicLink,
+                target: target)
+        } catch let conflict as LinkModeConflict {
+            print("Error: \(conflict.description)")
+            throw ExitCode.failure
+        }
+    }
+
     /// Run the native compilation pipeline.
     ///
     /// - Throws: `ExitCode.failure` on any hard failure (code generation, IR
-    ///   write, object emission, missing runtime, mutually-exclusive link flags,
-    ///   or linking) — matching the previous inline behaviour.
+    ///   write, object emission, missing runtime, or linking) — matching the
+    ///   previous inline behaviour.
     func execute(_ request: Request) throws -> Outcome {
         let llvmResult: LLVMCodeGenerationResult
 
@@ -111,6 +140,7 @@ struct CompilationStrategy: Sendable {
                 embeddedPlugins: request.embeddedPlugins.isEmpty ? nil : request.embeddedPlugins,
                 staticPlugins: request.staticPluginIRInfos.isEmpty ? nil : request.staticPluginIRInfos,
                 pythonPlugins: request.pythonPluginIRInfos.isEmpty ? nil : request.pythonPluginIRInfos,
+                linkMode: request.linkMode.recordedName,
                 sourceFilename: request.entryFilename,
                 sourceDirectory: request.sourceDirectory,
                 sourceFileMap: request.sourceFileMap
@@ -210,19 +240,7 @@ struct CompilationStrategy: Sendable {
 
         AROLogger.debug("CCompiler created", subsystem: "build")
 
-        // Static by default; `--dynamic` opts out. The decision itself
-        // lives in `CCompiler.LinkMode.resolve` so it can be tested
-        // without running a link (GitLab #450).
-        let effectiveLinkMode: CCompiler.LinkMode
-        do {
-            effectiveLinkMode = try CCompiler.LinkMode.resolve(
-                staticRequested: request.staticLink,
-                dynamicRequested: request.dynamicLink,
-                target: request.buildTarget)
-        } catch let conflict as LinkModeConflict {
-            print("Error: \(conflict.description)")
-            throw ExitCode.failure
-        }
+        let effectiveLinkMode = request.linkMode
 
         if request.verbose {
             switch effectiveLinkMode {

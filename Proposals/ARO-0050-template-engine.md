@@ -241,6 +241,25 @@ resolved as qualifiers or property access before `Print` runs, so
 `<trusted-html: raw>` fails as an undefined member. Qualifying the target also
 matches `<console: error>` for stream selection.
 
+The **shorthand** (§7) escapes on exactly the same rule, and opts out with a
+`raw` **filter** — it has no target to qualify:
+
+```
+{{ <trusted-html> | raw }}
+```
+
+Escaping is applied after the filter pipeline, as `Print` escapes its finished
+message, so a filter that emits markup deliberately needs `raw` alongside it:
+
+```
+{{ <article-body> | markdown | raw }}
+```
+
+Both forms must make the same decision. Escaping was originally installed on
+the template context and applied by the `Print` path alone, so the shorthand —
+which §7 defines as equivalent — wrote its value through unescaped, making the
+shorter and more common form the unsafe one (GitLab #560).
+
 Only use `raw` for markup your own code produced. For anything derived from
 input, escape explicitly with the standard-library primitives instead
 (ARO-0019 §3.1):
@@ -386,11 +405,34 @@ Match expressions work in templates:
 
 ### 10.1 Syntax
 
-The `<Include>` action embeds another template:
+The `<Include>` action embeds another template. Like every other ARO
+statement it is Action-Result-Object: a result binding, then `from`
+naming the template.
 
 ```aro
-{{ Include the <template: header.tpl>. }}
+{{ Include the <header> from the <template: header.tpl>. }}
 ```
+
+The result binds the rendered string; the include also writes it into
+the enclosing template at that point, so the binding is usually
+incidental and named for readability.
+
+`from` is the **only** preposition `Include` accepts, and that is
+deliberate. Two earlier spellings were specified here and neither could
+work (GitLab #563):
+
+- `{{ Include the <template: header.tpl>. }}` has no preposition
+  clause, which the grammar requires of every statement, so it is a
+  parse error.
+- `{{ Include the <template: header.tpl> with { … }. }}` parses, but
+  with `with` as the primary preposition the object is an expression,
+  and the executor's fast path for a statement that needs no action
+  binds that expression's value and never dispatches `Include`. The
+  include silently did not happen, and the template rendered an empty
+  string in its place.
+
+Declaring `from` alone means `aro check` reports the second spelling
+with a hint naming this one, rather than a program rendering nothing.
 
 ### 10.2 Context Inheritance
 
@@ -410,13 +452,13 @@ Included templates:
   <title>{{ <page-title> }} | MyApp</title>
 </head>
 <body>
-  {{ Include the <template: partials/header.tpl>. }}
+  {{ Include the <header> from the <template: partials/header.tpl>. }}
 
   <main>
     {{ Print <content> to the <template>. }}
   </main>
 
-  {{ Include the <template: partials/footer.tpl>. }}
+  {{ Include the <footer> from the <template: partials/footer.tpl>. }}
 </body>
 </html>
 ```
@@ -435,11 +477,16 @@ Included templates:
 
 ### 10.4 Include with Override Variables
 
-Use `with` to pass/override variables to included template:
+A **trailing** `with` clause passes or overrides variables in the
+included template. It follows the `from` clause; it does not replace it:
 
 ```
-{{ Include the <template: user-card.tpl> with { user: <current-user>, showDetails: true }. }}
+{{ Include the <card> from the <template: user-card.tpl>
+     with { user: <current-user>, showDetails: true }. }}
 ```
+
+That distinction is the whole of §10.1's second note: `with` as a
+trailing clause is fine, `with` as the statement's preposition is not.
 
 ## 11. Examples
 
@@ -517,14 +564,14 @@ The Team
 <html>
 <head>
   <title>{{ <title> }} | MyApp</title>
-  {{ Include the <template: partials/head.tpl>. }}
+  {{ Include the <head> from the <template: partials/head.tpl>. }}
 </head>
 <body>
-  {{ Include the <template: partials/nav.tpl>. }}
+  {{ Include the <nav> from the <template: partials/nav.tpl>. }}
   <main>
     {{ Print <body-content> to the <template>. }}
   </main>
-  {{ Include the <template: partials/footer.tpl>. }}
+  {{ Include the <footer> from the <template: partials/footer.tpl>. }}
 </body>
 </html>
 ```
@@ -667,9 +714,14 @@ print_to_template = "<Print>" , expression , "to" , "the" , "<template>" , "." ;
 ### 13.4 Include Action
 
 ```ebnf
-include_template  = "<Include>" , "the" , "<" , template_reference , ">" ,
+include_template  = "Include" , [ article ] , result_noun ,
+                    "from" , [ article ] , "<" , template_reference , ">" ,
                     [ "with" , object_literal ] , "." ;
 ```
+
+This grammar still showed the retired bracketed `<Include>` spelling with no
+preposition, contradicting §10.1 above, which explains why `from` is the only
+preposition the action accepts (GitLab #563, #832).
 
 ## 14. Implementation Considerations
 
@@ -804,7 +856,7 @@ Error: Can not extract the <name> from the <user: name> in template welcome.tpl
 | **Variable Shorthand** | `{{ <variable> }}` |
 | **Output Action** | `Print expression to the <template>.` |
 | **For-Each** | `{{ for each <item> in <list> { }} ... {{ } }}` |
-| **Include** | `{{ Include the <template: partial.tpl>. }}` |
+| **Include** | `{{ Include the <part> from the <template: partial.tpl>. }}` |
 | **Isolation** | Context cloned, no bleed-back |
 | **Binary Mode** | Templates embedded in compiled binary |
 
@@ -812,7 +864,7 @@ Error: Can not extract the <name> from the <user: name> in template welcome.tpl
 
 - `Sources/ARORuntime/Core/ExecutionContext.swift` - Context cloning via `createChild()`
 - `Sources/ARORuntime/Core/FeatureSetExecutor.swift` - ForEachLoop execution pattern
-- `Sources/ARORuntime/Actions/BuiltIn/ResponseActions.swift` - LogAction as Print model
+- `Sources/ARORuntime/Actions/BuiltIn/LogAction.swift` - LogAction as Print model
 - `Sources/ARORuntime/FileSystem/FileSystemService.swift` - File reading pattern
 - `Sources/AROParser/AST.swift` - ForEachLoop AST structure
 - `Sources/AROCLI/Commands/BuildCommand.swift` - OpenAPI embedding pattern

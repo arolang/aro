@@ -36,7 +36,7 @@ struct CompileCommand: ParsableCommand {
         let sourceFiles: [URL]
 
         if isDirectory.boolValue {
-            sourceFiles = try findSourceFiles(in: resolvedPath)
+            sourceFiles = try SourceFiles.find(in: resolvedPath)
         } else {
             sourceFiles = [resolvedPath]
         }
@@ -58,13 +58,19 @@ struct CompileCommand: ParsableCommand {
         var allDiagnostics: [Diagnostic] = []
         var compiledPrograms: [CompilationResult] = []
 
+        // Cross-file `Application.<Name>` resolution (#587). Only a directory
+        // is an application; a single named file must not be spoken for.
+        let declaredActions: UserActionRegistry? = sourceFiles.count > 1
+            ? UserActionRegistry.declared(inFiles: sourceFiles)
+            : nil
+
         for sourceFile in sourceFiles {
             if verbose {
                 print("Compiling: \(sourceFile.lastPathComponent)")
             }
 
             let source = try String(contentsOf: sourceFile, encoding: .utf8)
-            let result = compiler.compile(source)
+            let result = compiler.compile(source, declaredUserActions: declaredActions)
 
             allDiagnostics.append(contentsOf: result.diagnostics)
             compiledPrograms.append(result)
@@ -87,28 +93,6 @@ struct CompileCommand: ParsableCommand {
         if !errors.isEmpty {
             throw ExitCode.failure
         }
-    }
-
-    private func findSourceFiles(in directory: URL) throws -> [URL] {
-        let fileManager = FileManager.default
-
-        guard let enumerator = fileManager.enumerator(
-            at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
-
-        var sourceFiles: [URL] = []
-
-        for case let fileURL as URL in enumerator {
-            if fileURL.pathExtension == "aro" {
-                sourceFiles.append(fileURL)
-            }
-        }
-
-        return sourceFiles.sorted { $0.path < $1.path }
     }
 
     private func outputReport(programs: [CompilationResult], diagnostics: [Diagnostic]) {

@@ -1,4 +1,4 @@
-# Chapter 42: Date and Time
+# Chapter 42: Date and Time and Intervals
 
 *"Time is the fire in which we burn."*
 
@@ -50,7 +50,16 @@ Extract the <minute> from the <now: minute>.
 Extract the <second> from the <now: second>.
 ```
 
-Each extraction produces an integer. The month is 1-indexed (January = 1, December = 12). The hour uses 24-hour format (0-23). The day of week follows ISO convention: Sunday = 1, Monday = 2, through Saturday = 7.
+Each of those six extractions produces an integer. The month is 1-indexed (January = 1, December = 12). The hour uses 24-hour format (0-23).
+
+`dayOfWeek` is the exception: it yields the weekday *name*, not a number.
+
+```aro
+Extract the <weekday> from the <now: dayOfWeek>.
+Log <weekday> to the <console>.        (* Monday *)
+```
+
+Compare it against a name (`when <weekday> == "Saturday"`), not against an index.
 
 <div style="display: flex; flex-wrap: wrap; justify-content: center; gap: 1em; margin: 2em 0;">
 
@@ -179,37 +188,57 @@ Create the <q4: date-range> from <oct-first> to <dec-thirty-first>.
 Ranges expose useful properties:
 
 ```aro
-Extract the <duration: days> from <q4>.
-Extract the <duration: hours> from <q4>.
+Extract the <span-days: days> from <q4>.
+Extract the <span-hours: hours> from <q4>.
 Extract the <start> from the <q4: start>.
 Extract the <end> from the <q4: end>.
 ```
 
-The range membership operator `in` enables temporal queries in when clauses:
-
-```aro
-when <order-date> in <sale-period> {
-    Compute the <discount> from <price> * 0.2.
-}
-```
+Each span binds a fresh name — two `Extract`s onto one `<duration>` would be a
+rebinding, and bindings are immutable (Chapter 11).
 
 ---
 
 ## 42.8 Date Comparisons
 
-Dates can be compared using `before` and `after` operators in when clauses:
+ARO-0010 §3 specifies `before` and `after` as guard operators, and a range
+membership test `when <order-date> in <sale-period>`. All three work:
 
 ```aro
-when <booking-date> before <deadline> {
-    Log "Booking accepted" to the <console>.
-}
+Log "Booking accepted" to the <console> when <booking-date> before <deadline>.
+Log "Too late" to the <console> when <booking-date> after <deadline>.
 
-when <event-date> after <now> {
-    Log "Event is upcoming" to the <console>.
-}
+Compute the <discount> from <price> * 0.2 when <order-date> in <sale-period>.
 ```
 
-These temporal comparisons read naturally and express intent clearly. The runtime handles the underlying timestamp comparison.
+`before` and `after` order two instants the same way `<` and `>` order numbers,
+and read the way the domain says it. `in` tests membership of a `date-range`,
+inclusive of both endpoints — it is the inverse of `contains`, so
+`<sale-period> contains <order-date>` says the same thing.
+
+`in` also tests collection membership (ARO-0042), which is the same operator:
+
+```aro
+Log "Priority handling" to the <console> when <tier> in ["gold", "platinum"].
+```
+
+All three work identically under `aro run` and `aro build`. That is worth
+stating, because until GitLab #558 they did not: the compiled expression
+evaluator did not recognise the operators, and an unrecognised one evaluated
+to false, so a compiled binary silently skipped the guarded statement that the
+interpreter ran.
+
+You can still compare timestamps by hand if you want the integers themselves —
+`timestamp` is Unix epoch seconds, so `<` reads as "before":
+
+```aro
+Extract the <booking-ts> from the <booking-date: timestamp>.
+Extract the <deadline-ts> from the <deadline: timestamp>.
+
+Log "Booking accepted" to the <console> when <booking-ts> < <deadline-ts>.
+```
+
+but there is no longer a reason to prefer it.
 
 ---
 
@@ -253,7 +282,38 @@ Supported patterns include:
 
 ---
 
-## 42.11 Design Philosophy
+## 42.11 Sleeping for an Interval
+
+Time is not only a value to compute with — it is also something programs wait through. The `Sleep` action pauses the current feature set for an interval, cooperatively: only that feature set waits, while HTTP handlers and other events keep running.
+
+**A bare number is seconds.** `Sleep the <pause> with 300.` sleeps five minutes — a number that reads like milliseconds to anyone arriving from JavaScript or Java, and the symptom is a mysterious hang. So spell the unit, either as a suffix attached to the number or as a word after it:
+
+```aro
+Sleep the <pause> for 300ms.
+Sleep the <pause> for 1.5s.
+Sleep the <pause> for 2m.
+Sleep the <pause> for 500 milliseconds.
+Sleep the <pause> for 30 seconds.
+Sleep the <pause> with 500 ms.
+```
+
+The short suffixes are the same duration vocabulary as the relative offsets of section 42.6: `ms` (milliseconds), `s` (seconds), `m` (minutes), `h` (hours), plus the spelled-out forms `millisecond(s)`, `second(s)`, `min`/`minute(s)`, `hour(s)`. Both prepositions — `for` and `with` — carry units, and `Delay` and `Pause` are synonyms for `Sleep`.
+
+Bare numbers stay seconds for backward compatibility, but a bare literal above 60 draws an `aro check` warning:
+
+```
+warning: Sleep sleeps in seconds — 300 is 5 minutes
+  hint: Write 300s if you mean it, or 300ms for milliseconds
+  hint: Units: ms, s, m (minutes), h — e.g. Sleep the <pause> for 500ms.
+```
+
+Write `300s` when five minutes is what you mean; the unit silences the warning by stating the intent.
+
+One more property matters: `Sleep` is an *effect*. It never defers and never overlaps with neighbouring statements, so consecutive pauses add up in source order — the concurrency model's deferral rules (ARO-0088) deliberately exclude it, because the delay *is* the effect.
+
+---
+
+## 42.12 Design Philosophy
 
 ARO's date handling embodies several principles:
 
@@ -269,22 +329,23 @@ ARO's date handling embodies several principles:
 
 ---
 
-## 42.12 Summary
+## 42.13 Summary
 
 Time handling in ARO provides:
 
 - **`<now>`**: Magic variable for current UTC time
-- **Properties**: `year`, `month`, `day`, `hour`, `minute`, `second`, `dayOfWeek`, `timestamp`, `iso`
+- **Properties**: `year`, `month`, `day`, `hour`, `minute`, `second`, `timestamp`, `iso`, `timezone` (integers and strings), plus `dayOfWeek` (a weekday name)
 - **Parsing**: Convert ISO 8601 strings to dates
 - **Formatting**: Convert dates to strings with custom patterns
 - **Offsets**: Calculate relative dates with `+/-` notation
-- **Ranges**: Represent periods with start and end dates
-- **Comparisons**: `before` and `after` operators
+- **Ranges**: Represent periods with start and end dates, with `days`/`hours` spans
+- **Comparisons**: `before` / `after` between two dates, and `in` for `date-range` membership (§42.8); `timestamp` still gives you the raw epoch seconds
 - **Distance**: Calculate intervals between dates
-- **Recurrence**: Define repeating patterns
+- **Recurrence**: Define repeating patterns, with `next` and `previous`
+- **Sleep**: Pause for a spelled interval — `for 500ms`, `for 30 seconds`
 
 With these tools, ARO handles the temporal dimension of business logic clearly and consistently.
 
 ---
 
-*Next: Appendix A — Action Reference*
+*Next: Chapter 43 — Runtime Metrics*

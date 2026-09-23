@@ -6,13 +6,17 @@
 
 ## 3.1 Installation
 
-ARO is implemented in Swift and distributed as a command-line tool. The implementation requires Swift 6.3 or later, which means you will need macOS 14 or a recent Linux distribution with Swift installed. On macOS, Xcode 16 provides everything you need. On Linux, you can install Swift from swift.org.
+ARO is distributed as a command-line tool. Released builds carry their own runtime, so nothing else has to be installed to run or compile an ARO application.
 
-The simplest way to get ARO is to build it from source. Clone the repository and run Swift Package Manager's build command. For development work, a debug build is sufficient and compiles faster. For running applications you intend to deploy, a release build with optimizations produces a significantly smaller and faster binary.
+<!-- ARO:INCLUDE Install.md -->
+*See [the shared installation instructions](../Install.md).*
+<!-- /ARO:INCLUDE -->
 
-After building, you will find the `aro` executable in the `.build` directory. To use it conveniently from any directory, add this location to your shell's PATH environment variable. Once configured, running `aro --help` should display the available subcommands, confirming that the installation was successful.
+Building from source is the route to take if you intend to work on the language itself. It needs Swift 6.3 or later — macOS 14 with Xcode 16, or a recent Linux distribution with a toolchain from swift.org — plus LLVM 20 if you want `aro build` to produce native binaries. A debug build compiles faster and is fine for development; a release build is what you want for anything you intend to run for real. Either way the executable lands under `.build`, and putting that directory on your `PATH` makes `aro` available everywhere.
 
-The ARO command-line tool provides four primary subcommands. The `run` command compiles and executes an application in a single step, which is what you will use most during development. The `check` command validates source files without running them, useful for catching errors before execution. The `build` command compiles an application to a native binary for deployment. The `compile` command produces intermediate output for tooling integration.
+Four subcommands carry most of the daily work. The `run` command compiles and executes an application in a single step, which is what you will use most during development. The `check` command validates source files without running them, useful for catching errors before execution. The `build` command compiles an application to a native binary for deployment. The `compile` command produces intermediate output for tooling integration.
+
+`aro --help` lists the rest, and they are worth knowing about early: `repl` and `debug` for interactive work, `test` for colocated tests, `diff` for comparing feature-set graphs between revisions, `lsp` and `mcp` for editor and agent integration, `new`/`add`/`plugins`/`actions` for extensions, `kernel` for Jupyter, and `ask` for the built-in assistant.
 
 ---
 
@@ -89,7 +93,7 @@ The automatic discovery has an important implication: all feature sets are globa
 </svg>
 </div>
 
-There is one constraint on this freedom: exactly one `Application-Start` must exist across all files. The runtime enforces this during startup and reports an error if the constraint is violated. Similarly, you can have at most one `Application-End: Success` for handling graceful shutdown and at most one `Application-End: Error` for handling crash scenarios. See Chapter 12 for complete lifecycle details.
+There is one constraint on this freedom: exactly one `Application-Start` must exist across all files. The runtime enforces this during startup and reports an error if the constraint is violated. Similarly, you can have at most one `Application-End: Success` for handling graceful shutdown and at most one `Application-End: Error` for handling crash scenarios. See Chapter 14 for complete lifecycle details.
 
 For applications that expose HTTP APIs, you will typically include an `openapi.yaml` file in the application directory. This file defines the API contract using the OpenAPI specification. When present, the runtime uses it to configure HTTP routing, matching incoming requests to feature sets based on operation identifiers defined in the contract. Without this file, no HTTP server starts. This is deliberate: ARO follows a contract-first approach where the API specification drives the implementation rather than the other way around.
 
@@ -118,18 +122,40 @@ aro diff --graph main..my-branch
 aro diff --graph main..my-branch --html report.html
 ```
 
-Feature sets are matched by name, so moving one within a file is not a change, and re-indentation does not register. The output reports each touched feature set with its added, removed and modified statements:
+An ARO application is not a pile of files, it is a graph, so the comparison is one graph against another. Every `.aro` file in the project folds into a single set of nodes — the runtime does the same, since there are no imports and every feature set is globally visible — and the wires between them are derived exactly the way the runtime registers them: an `Emit` reaching the feature set whose activity is `{Event} Handler`, an `Application.<Name>` call reaching the action of that name, a `Store` / `Update` / `Delete` reaching a `{repository} Observer`.
+
+Nodes are matched by name, so moving a feature set within a file is not a change, re-indentation does not register, and moving one to another file is a node with a new address rather than a deletion facing an insertion. The output groups nodes by what happened to them, and finishes with the wires:
 
 ```
-main.aro  —  2 feature sets touched · +3 −0 ~1
-  ~ (listUsers: User API)
-      ~ <Retrieve> the <users> from the <user-repository>.
-        → <Retrieve> the <users> from the <account-repository>.
-      + <Log> "listed" to the <console>.
-  + (getUser: User API)
+Graph diff main..my-branch
+──────────────────────────────────────────────────────────────
+3 feature sets touched · +4 −3 ~2 statements · +1 −1 wires
+
+Added (1)
+  + (NormalizeUser: Action)  [action]  users.aro
+      + Extract the <name> from the <input: user>.
+
+Removed (1)
+  - (listUsers: User API)  [feature]  users.aro
+      - Retrieve the <users> from the <user-repository>.
+
+Modified (1)
+  ~ (createUser: User API)  [feature]  users.aro
+      - Store the <data> to the <user-repository>.
+      ~ Return a <Created: status> with <data>.
+        → Return an <OK: status> with <clean>.
+
+Moved (1)
+  → (Send Welcome Email: UserCreated Handler)  events.aro → sources/events.aro
+
+Wires (+1 −1)
+  - createUser ──observes(user-repository)──▶ Audit Users
+  + createUser ──call(NormalizeUser)──▶ NormalizeUser
 ```
 
-A bare revision (`aro diff --graph main`) compares against the working tree. The `--html` flag writes a self-contained report — no external stylesheets or scripts — so a merge request can link it or CI can keep it as an artifact.
+The wire section is the part a textual diff cannot show. Deleting one `Store` line is one red line in `git diff`; here it is a whole observer that no longer runs.
+
+A bare revision (`aro diff --graph main`) compares against the working tree, and `--all` lists the untouched feature sets too. The `--html` flag writes a self-contained report — no external stylesheets, scripts or fonts — with both graphs drawn side by side, nodes bordered by what happened to them and a feature set absent from one revision drawn there as a dashed ghost so the two layouts stay aligned. Clicking a node scrolls to its statement diff. A merge request can link the file, or CI can keep it as an artifact.
 
 ---
 
@@ -163,7 +189,7 @@ When debugging complex issues, the debug flag provides additional internal infor
 
 You now understand how to install ARO, create applications, and use the command-line tools. You have seen the basic structure of an ARO program and understand why applications are directories rather than single files.
 
-The next chapter examines the syntax of statements in detail, explaining each component of the action-result-object pattern. Understanding this pattern deeply is essential because every statement you write follows it. After that, chapter five covers feature sets, exploring how they are triggered, how they communicate through events, and how they form the building blocks of applications.
+The next chapter examines the syntax of statements in detail, explaining each component of the action-result-object pattern. Understanding this pattern deeply is essential because every statement you write follows it. After that, chapter six covers feature sets, exploring how they are triggered, how they communicate through events, and how they form the building blocks of applications.
 
 The best way to proceed is to experiment. Create a small application, add feature sets, emit events, and observe what happens. The language is designed to be discoverable. If you try something that does not work, the error message should guide you toward what does.
 

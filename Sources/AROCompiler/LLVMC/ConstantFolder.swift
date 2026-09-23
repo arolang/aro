@@ -139,8 +139,27 @@ public struct ConstantFolder {
         case .or:
             return logicalOr(left, right)
 
-        // Not supported in constant folding
-        case .concat, .is, .isNot, .contains, .matches:
+        // Value-returning fallback (GitLab #547). Folded only when both sides
+        // are literals, where the left one is present by construction — so
+        // `"a" default "b"` folds to `"a"`, and a `nil` literal falls through
+        // to the default.
+        case .defaulting:
+            if case .null = left { return right }
+            return left
+
+        // Not supported in constant folding. `before`/`after` order
+        // instants, and a literal date is a string here — folding it
+        // would mean parsing dates at compile time to answer a
+        // question the runtime answers correctly (GitLab #516). `in`
+        // is membership, whose container is a range or a collection
+        // rather than a scalar literal (GitLab #558); `not in` is that same
+        // question, and `subset of` asks it about two collections
+        // (GitLab #864). `starts with` / `ends with` could fold for two
+        // string literals, but a literal affix test is a tautology nobody
+        // writes, so folding it would only be a second place for the
+        // semantics to drift from the runtime (GitLab #830 item 5).
+        case .concat, .is, .isNot, .contains, .matches, .before, .after, .in,
+             .subset, .notIn, .startsWith, .endsWith:
             return nil
         }
     }

@@ -55,6 +55,7 @@ Application.DoubleValue the <d> with { number: 5 }.
 **Rules:**
 
 - Action names are unique application-wide. Defining two `(DoubleValue: Action)` feature sets is a compile error, regardless of file.
+- **A call resolves across every `.aro` file of the application.** The declaration may live in any file, at any depth under the application directory, and the caller in any other; no import declares the relationship, exactly as for event handlers and HTTP routes (ARO-0005). A tool that is handed one file rather than an application — the LSP, the REPL, `aro check some.aro` — can only see that file, and reports a call into a sibling file as unknown; its diagnostic says which of the two situations it is in, and never claims the application declares no actions when it has not looked at the application.
 - The `Application` handle is reserved exclusively for user-defined actions. Plugin handles (`Greeting`, `Markdown`) and built-in verbs (`Compute`, `Extract`) cannot use it.
 - Built-in verbs remain unprefixed and never collide with `Application.<Name>`.
 
@@ -137,6 +138,32 @@ The caller always uses `Extract` to pull individual fields. This matches the plu
 
 > **Note:** when the body uses `Return an <OK: status> with <variable>` and `<variable>` resolves to a primitive (Int/Double/Bool/String), Return places the value under the `value` key — i.e. callers extract via `<d: value>`. Use the object-literal form `with { name: <variable> }` when you want a specific field name.
 
+**Field values keep their shape.** Only the top level is flattened: a returned
+list is a list, a returned record is a record, and nesting survives to any
+depth. The caller may iterate or measure it like any other value:
+
+```aro
+(PaidOnly: Action takes <orders>) {
+    Extract the <all> from the <input: orders>.
+    Filter the <paid> from the <all> where <status> == "paid".
+    Return an <OK: status> with { paid: <paid> }.
+}
+
+(* caller *)
+Application.PaidOnly the <res> from <orders>.
+Extract the <paid-list> from the <res: paid>.
+Compute the <n: length> from <paid-list>.   (* elements, not characters *)
+for each <o> in <paid-list> { … }           (* once per element *)
+```
+
+This is what makes decomposing collection-shaped logic into actions work at
+all. `Return` also renders a flattened copy of the payload — records become
+dot-notation keys, collections become JSON text — because that is the shape an
+HTTP response or a CLI line needs; a call site in the same process never sees
+it. Until GitLab #504 it was the only copy, so a returned list arrived as its
+JSON serialization: `length` counted characters, `for each` ran once, and a
+nested record could not be reached at all.
+
 ### 6. Body restrictions
 
 Inside an `Action` feature set:
@@ -164,6 +191,8 @@ Because all `.aro` files are discovered and parsed before execution (see `Applic
 User-defined actions are discovered by the same mechanism that discovers feature sets today — every `.aro` file in the application directory and its subdirectories is scanned. Any feature set whose activity is `Action` is registered with the `ActionRegistry` under the `Application` handle before `Application-Start` executes.
 
 No imports, no manifests, no aro.yaml entries are required. This matches how event handlers and HTTP routes are wired up.
+
+Compilation is per file, so the declarations have to be gathered before it starts. `aro run`, `aro build`, `aro check <dir>`, `aro test` and `aro debug` scan every source for `Action` headers first — a parse, no semantic analysis — and hand the union to each file's compile via `Compiler.compile(_:declaredUserActions:)`, the same seam `externallyHandledEvents` uses for orphan-event detection. Passing nothing means "one file, no application context": in-file calls still resolve, and an unresolved one is reported as out of the analyser's sight rather than as absent from the application (GitLab #587).
 
 ### 9. Recursion
 
@@ -283,7 +312,7 @@ See `Examples/UserDefinedActions/main.aro` for the runnable version.
   - synthesises `<input>` from the sugar field when present,
   - spawns a fresh `RuntimeContext` parented to the caller (services and globals stay accessible; framework variables are not copied),
   - runs the body via the standard `FeatureSetExecutor`,
-  - flattens the resulting `Response` into `[String: Sendable]` so callers `Extract` fields exactly like plugin actions.
+  - flattens the resulting `Response` into `[String: Sendable]` so callers `Extract` fields exactly like plugin actions. Field *values* come from `Response.structuredData`, the unflattened copy `ReturnAction` records alongside the transport-shaped `Response.data`, so lists and records cross the call boundary as themselves (GitLab #504). The compiled path (`aro_register_user_action` in `Sources/ARORuntime/Bridge/RuntimeEventRecordingBridge.swift`) reads the same field, and `Return` runs through the same `ReturnAction` in both modes, so there is one place the record is made.
 - **No new ABI work**: user-defined actions are pure ARO; no plugin SDK changes are required.
 
 ## Future Extensions (out of scope)

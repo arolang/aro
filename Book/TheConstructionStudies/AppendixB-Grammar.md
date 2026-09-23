@@ -2,6 +2,8 @@
 
 This appendix provides the complete formal grammar specification for ARO using Extended Backus-Naur Form (EBNF).
 
+The productions are maintained by hand. ARO's grammar lives in a hand-written recursive-descent parser, so there is no table to read them off, and every addition here is checked against `aro check` before it is written down. The three tables at the end — precedence, prepositions and reserved words — *are* tables in the parser, and are generated from it by `generate-grammar-appendix.py` in this directory. They cannot drift; the productions above them can, and when the two disagree, the parser wins.
+
 ## Notation
 
 | Symbol | Meaning |
@@ -20,10 +22,18 @@ This appendix provides the complete formal grammar specification for ARO using E
 
 ```ebnf
 (* Top-level program *)
-program = { feature_set } ;
+program = { import_declaration } , { feature_set } ;
 
-(* Feature set definition *)
-feature_set = "(" , feature_name , ":" , business_activity , ")" , block ;
+(* Imports are parsed but rarely written: an application is a directory, and
+   every .aro file under it is discovered without being named (ARO-0005).
+   The declaration exists for pulling in a sibling application (ARO-0007). *)
+import_declaration = "import" , import_path ;
+import_path = path_segment , { "/" , path_segment | "." | "-" } ;
+path_segment = identifier | "." | ".." ;
+
+(* Feature set definition.  The optional guard filters event handlers. *)
+feature_set = "(" , feature_name , ":" , business_activity , ")" ,
+              [ ( "when" | "where" ) , expression ] , block ;
 
 feature_name = identifier , { identifier } ;
 business_activity = identifier , { identifier } ;
@@ -39,6 +49,7 @@ block = "{" , { statement } , "}" ;
 statement = aro_statement
           | guarded_statement
           | publish_statement
+          | require_statement
           | match_statement
           | for_each_loop
           | range_loop
@@ -46,11 +57,16 @@ statement = aro_statement
           | break_statement
           | pipeline_statement ;
 
-(* Core ARO statement: Action-Result-Object *)
+(* Core ARO statement: Action-Result-Object.
+   The action verb is a BARE identifier — angle brackets mark nouns,
+   never verbs. *)
 aro_statement = action , [ article ] , result , preposition , [ article ] , object , [ modifiers ] , "." ;
 
 (* Publish statement *)
-publish_statement = "<Publish>" , "as" , alias , variable , "." ;
+publish_statement = "Publish" , "as" , alias , variable , "." ;
+
+(* Require statement (ARO-0003) *)
+require_statement = "Require" , [ article ] , variable , preposition , [ article ] , object , "." ;
 
 (* Guarded statement - ARO statement with conditional suffix *)
 guarded_statement = aro_statement_base , "when" , condition , "." ;
@@ -60,10 +76,14 @@ aro_statement_base = action , [ article ] , result , preposition , [ article ] ,
 match_statement = "match" , variable , "{" , { match_case } , [ default_case ] , "}" ;
 match_case = "case" , pattern , block ;
 pattern = literal | regex_literal | variable ;
-default_case = "default" , block | "otherwise" , block ;
+default_case = "otherwise" , block ;
 
-(* For-each loop — collection iteration *)
-for_each_loop = "for" , "each" , variable , "in" , variable , block ;
+(* For-each loop — collection iteration.  `parallel` and the concurrency
+   limit are ARO-0088; `at <index>` and the `when` filter are ARO-0005. *)
+for_each_loop = [ "parallel" ] , "for" , "each" , variable ,
+                [ "at" , variable ] , "in" , variable ,
+                [ "when" , condition ] ,
+                [ "with" , "<" , "concurrency" , ":" , number , ">" ] , block ;
 
 (* Range loop — numeric iteration (ARO 0.7) *)
 range_loop = "for" , variable , "from" , expression , "to" , expression , block ;
@@ -81,8 +101,10 @@ pipeline_statement = aro_statement , { "|>" , aro_statement } , "." ;
 ## Actions and Objects
 
 ```ebnf
-(* Action - the verb *)
-action = "<" , action_verb , ">" ;
+(* Action - the verb.  A bare identifier, optionally namespaced for
+   plugin actions (`Markdown.ToHTML`) and user-defined actions
+   (`Application.SumAndDouble`, ARO-0081). *)
+action = [ identifier , "." ] , action_verb ;
 action_verb = identifier ;
 
 (* Result - what is produced *)
@@ -93,14 +115,13 @@ object = variable
        | typed_variable
        | literal
        | file_reference
-       | api_reference
+       | system_object_reference
        | repository_reference ;
 
 (* Modifiers *)
-modifiers = where_clause | with_clause | on_clause ;
+modifiers = where_clause | with_clause ;
 where_clause = "where" , condition , { "and" , condition } ;
 with_clause = "with" , ( variable | object_literal | literal ) ;
-on_clause = "on" , "port" , number ;
 ```
 
 ## Variables and Types
@@ -130,15 +151,15 @@ file_reference = "<" , "file:" , ( string_literal | variable ) , ">" ;
 (* Directory reference *)
 directory_reference = "<" , "directory:" , string_literal , ">" ;
 
-(* API reference *)
-api_reference = "<" , api_name , ":" , [ http_method ] , route_path , ">" ;
-api_name = identifier ;
-
 (* Repository reference *)
 repository_reference = "<" , identifier , "-repository" , ">" ;
 
-(* Host reference *)
-host_reference = "<" , "host:" , string_literal , ">" ;
+(* System object reference.  The bases the runtime provides — <console>,
+   <request>, <host>, <port>, <git>, <env>, <terminal>, <template> and the
+   rest — are listed in SystemObjectCatalog.names. *)
+system_object_reference = "<" , system_object_name , [ ":" , specifier ] , ">" ;
+system_object_name = identifier ;
+specifier = identifier | string_literal ;
 ```
 
 ## Conditions
@@ -168,14 +189,24 @@ negation = "not" , condition ;
 (* Literal values *)
 literal = string_literal | number | boolean | object_literal ;
 
-(* String literal *)
+(* String literal.  A newline inside "..." is content: plain strings span
+   lines (GitLab #523).  Triple-quoted strings were removed (GitLab #524). *)
 string_literal = '"' , { string_char | interpolation } , '"' ;
 string_char = (* any character except " and $ *) | escape_sequence ;
-escape_sequence = "\\" , ( '"' | "\\" | "n" | "t" | "r" ) ;
-interpolation = "${" , ( identifier | qualified_variable ) , "}" ;
+escape_sequence = "\\" , ( '"' | "'" | "\\" | "n" | "t" | "r" | "0" | "$" | unicode_escape ) ;
+unicode_escape = "u" , "{" , hex_digit , { hex_digit } , "}" ;
+interpolation = "${" , expression , "}" ;
 
-(* Number literal *)
-number = [ "-" ] , digit , { digit } , [ "." , digit , { digit } ] ;
+(* Raw string literal (ARO-0060).  The quote character selects the mode;
+   there is no `r` prefix.  Only \' is an escape. *)
+raw_string_literal = "'" , { raw_char } , "'" ;
+
+(* Number literal.  Underscores are permitted as separators in decimal
+   literals (ARO-0082); hex and binary forms carry a prefix. *)
+number = decimal | hex_number | binary_number ;
+decimal = [ "-" ] , digit , { digit | "_" } , [ "." , digit , { digit | "_" } ] ;
+hex_number = "0x" , hex_digit , { hex_digit } ;
+binary_number = "0b" , ( "0" | "1" ) , { "0" | "1" } ;
 
 (* Boolean literal *)
 boolean = "true" | "false" ;
@@ -211,8 +242,10 @@ identifier = letter , { letter | digit | "-" } ;
 (* Article *)
 article = "a" | "an" | "the" ;
 
-(* Preposition *)
-preposition = "from" | "to" | "for" | "with" | "into" | "against" | "via" | "on" | "as" ;
+(* Preposition — exactly ten, and `as` is not one of them: it is a
+   keyword introducing a result type. *)
+preposition = "from" | "for" | "against" | "to" | "into"
+            | "via" | "with" | "on" | "at" | "by" ;
 
 (* Basic character classes *)
 letter = "a" | "b" | ... | "z" | "A" | "B" | ... | "Z" ;
@@ -239,14 +272,6 @@ handler_name = identifier , { identifier } ;
 event_type = identifier ;
 ```
 
-## API Definitions
-
-```ebnf
-(* API definition block *)
-api_definition = "api" , identifier , "{" , { api_property } , "}" ;
-api_property = property_name , ":" , ( string_literal | object_literal ) , ";" ;
-```
-
 ## Complete Examples
 
 ### Minimal Program
@@ -257,7 +282,7 @@ program = feature_set
         = "(" , "Application-Start" , ":" , "Test" , ")" , "{" , statement , "}"
         = "(" , "Application-Start" , ":" , "Test" , ")" , "{" , aro_statement , "}"
         = "(" , "Application-Start" , ":" , "Test" , ")" , "{" ,
-            "<Return>" , "an" , "<OK: status>" , "for" , "the" , "<startup>" , "." ,
+            "Return" , "an" , "<OK: status>" , "for" , "the" , "<startup>" , "." ,
           "}"
 ```
 
@@ -268,7 +293,7 @@ program = feature_set
 
 = aro_statement
 = action , article , result , preposition , article , object , "."
-= "<Extract>" , "the" , "<user-id>" , "from" , "the" , "<request: parameters>" , "."
+= "Extract" , "the" , "<user-id>" , "from" , "the" , "<request: parameters>" , "."
 ```
 
 ### Guarded Statement Parse
@@ -279,34 +304,97 @@ program = feature_set
 = guarded_statement
 = aro_statement_base , "when" , condition , "."
 = action , result , preposition , object , "when" , existence_check , "."
-= "<Return>" , "a" , "<NotFound: status>" , "for" , "the" , "<user>" , "when" , "<user>" , "is empty" , "."
+= "Return" , "a" , "<NotFound: status>" , "for" , "the" , "<user>" , "when" , "<user>" , "is empty" , "."
 ```
+
+<!-- BEGIN GENERATED GRAMMAR TABLES -->
+
+<!-- Generated by Book/TheConstructionStudies/generate-grammar-appendix.py — do not edit by hand. -->
+<!-- Regenerate with: python3 Book/TheConstructionStudies/generate-grammar-appendix.py -->
 
 ## Precedence
 
-Operator precedence (highest to lowest):
+Read off `Parser.swift`'s `Precedence` enum, lowest binding power first.
+A prefix operator at a level binds looser than everything below it in this
+table.
 
-1. Parentheses `( )`
-2. `not`
-3. Comparisons (`is`, `is not`, `>`, `<`, `>=`, `<=`)
-4. `and`
-5. `or`
+| Level | Name | Operators |
+|-------|------|-----------|
+| 1 | or | `or` |
+| 2 | and | `and` |
+| 3 | not | `not` (prefix) |
+| 4 | equality | `==`, `!=`, `is`, `is not`, `contains`, `matches` |
+| 5 | comparison | `<`, `>`, `<=`, `>=` |
+| 6 | defaulting | `default` (GitLab #547) |
+| 7 | term | `+`, `-`, `++` |
+| 8 | factor | `*`, `/`, `%` |
+| 9 | unary | unary `-` |
+| 10 | postfix | `.`, `[]` |
+
+Two of those placements are decisions rather than consequences, and both
+are easy to misremember:
+
+- **`not` sits below the comparisons**, as in Python rather than C. `not <a>
+  == <b>` is `not (<a> == <b>)`, and `not <n> >= 3` asks whether `n` is
+  below three. Parenthesize when you mean to negate the operand instead.
+- **Unary `-` is the exception** and stays above `*`, so `-<a> * <b>` is
+  `(-<a>) * <b>`.
+
+## Prepositions
+
+The `Preposition` enum has exactly 10 cases. `as` is not among them:
+it is a keyword introducing a result type.
+
+```ebnf
+preposition = "from"
+            | "for"
+            | "against"
+            | "to"
+            | "into"
+            | "via"
+            | "with"
+            | "on"
+            | "at"
+            | "by" ;
+```
 
 ## Reserved Words
 
-The following identifiers are reserved:
+Every entry in the lexer's single `reservedWords` table. A word here is a
+keyword token rather than an identifier wherever it appears, whether or not
+the grammar above has a production that uses it — several are reserved
+against future syntax and are accepted nowhere today.
+
+**Core:** `publish`, `require`, `import`, `as`
+
+**Control flow:** `if`, `then`, `else`, `when`, `match`, `case`, `otherwise`, `where`
+
+**Iteration:** `for`, `each`, `in`, `at`, `parallel`, `concurrency`, `while`, `break`
+
+**Types:** `type`, `enum`, `protocol`
+
+**Error handling:** `error`, `guard`, `defer`, `assert`, `precondition`
+
+**Operators and value keywords:** `and`, `or`, `not`, `is`, `exists`, `defined`, `null`, `nil`, `none`, `empty`, `contains`, `matches`
+
+**Boolean literals:** `true`, `false`
 
 **Articles:** `a`, `an`, `the`
 
-**Prepositions:** `from`, `to`, `for`, `with`, `into`, `against`, `via`, `on`, `as`
+**Prepositions:** `from`, `against`, `to`, `into`, `via`, `with`, `on`, `by`
 
-**Control Flow:** `when`, `match`, `case`, `default`, `otherwise`, `where`, `and`, `or`, `not`, `is`
+`for` and `at` appear under Iteration rather than Prepositions because the
+lexer groups them where they are most often read, but they tokenize as
+prepositions and the parser accepts them in both roles. The canonical ten
+prepositions are the list above.
 
-**Literals:** `true`, `false`, `empty`
+Two families of name are *not* reserved, and can be used as ordinary
+identifiers: HTTP status names (`OK`, `Created`, `NotFound`, …), which are
+conventional qualifiers rather than keywords, and the feature-set labels
+`Application-Start`, `Application-End`, `Success`, `Error` and `Handler`,
+which the parser matches inside a feature-set header and nowhere else.
 
-**Status Codes:** `OK`, `Created`, `Accepted`, `NoContent`, `BadRequest`, `Unauthorized`, `Forbidden`, `NotFound`, `Conflict`, `InternalError`, `ServiceUnavailable`
-
-**Special:** `Application-Start`, `Application-End`, `Success`, `Error`, `Handler`
+<!-- END GENERATED GRAMMAR TABLES -->
 
 ## File Encoding
 

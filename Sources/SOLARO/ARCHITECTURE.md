@@ -28,6 +28,7 @@ Sources/
 │   ├── Theme.swift               ← SolaroColor / SolaroFont / SolaroSpace / SolaroRadius
 │   ├── WorkspaceState.swift      ← welcome ↔ open routing
 │   ├── Welcome.swift             ← welcome (NSOpenPanel + recents tiles)
+│   ├── LearningNotebooks.swift   ← first-run offer + Learning/ downloader
 │   ├── Workspace.swift           ← shell (NavigationSplitView + toolbar + sheets)
 │   ├── Sidebar.swift             ← Files / Features / Plugins tabs
 │   ├── FileTree.swift            ← directory-grouped tree builder
@@ -36,6 +37,11 @@ Sources/
 │   ├── MarkdownDocument.swift    ← markdown buffer + block source ranges (#488)
 │   ├── MarkdownInlineEditor.swift← rendered .md with one raw block (#488)
 │   ├── MarkdownBlockSourceEditor.swift ← the single editable block
+│   ├── ReplNotebook.swift        ← .repl file format (cells + outputs, JSON)
+│   ├── ReplKernelClient.swift    ← `aro repl --json` subprocess client (ARO-0091)
+│   ├── ReplNotebookController.swift ← per-notebook state + serial run queue
+│   ├── ReplNotebookView.swift    ← the Jupyter-style notebook editor
+│   ├── ReplCellTextView.swift    ← auto-growing per-cell NSTextView
 │   ├── SyntaxHighlighter.swift   ← Lexer-driven token coloring
 │   ├── CanvasView.swift          ← action-graph rendering + Bézier wires (#232)
 │   ├── CanvasGraph.swift         ← node + edge data model
@@ -123,6 +129,42 @@ Sources/
 | 013 | `solaro` launcher CLI helps terminal users — no community chat plumbing |
 | 014 | Plugin loading happens at the `aro` CLI; SOLARO embeds the same loader code via `ARORuntime` |
 | 016 | `InspectorPane`, `CanvasView`, `ProjectMapView`, `OpenAPIPaletteView`, `TimeTravelView` all show honest empty states |
+| 017 | English-only interface, deliberately — see below |
+
+## ADR-017 — the interface is English only, for now
+
+**Decision.** SOLARO ships one language. There is no localisation
+infrastructure, no `.xcstrings` catalogue, and strings stay as literals
+in the views. New code does not need to reach for `String(localized:)`.
+
+**Why.** ARO's own keywords are English and are not translatable: a
+feature set is written `Create the <user> with <data>.` in every locale,
+and `aro check` says so in English. Translating the chrome around an
+untranslatable language buys a user very little, and it buys nothing at
+all to the one group this would plausibly serve — a developer reading
+ARO source is already reading English.
+
+**What this costs, said out loud.** Every literal added now is migration
+work later, and the count grows daily. That is accepted rather than
+overlooked: Swift's `LocalizedStringResource` makes the point-of-use
+cost of adopting this small enough that a future migration is a
+mechanical sweep, not a redesign. The decision to defer is therefore
+cheap to reverse, which is exactly why it is safe to make.
+
+**What would change it.** A localised ARO — keywords in another
+language, which ARO-0001 does not currently contemplate — or a concrete
+institutional requirement. Either would be a new ADR, not a quiet drift
+into half-translated screens.
+
+**What this is not.** It is not a statement about accessibility, which
+is a separate obligation and is being addressed (GitLab #770), and it is
+not licence to write strings that assume an English-speaking *locale*:
+dates, numbers and sort order still go through Foundation's formatters,
+which are locale-aware whether or not the words around them are
+translated.
+
+Recorded for GitLab #771, which asked for the decision to be made
+explicitly rather than left as an absence.
 
 ## Build / run / test
 
@@ -180,6 +222,7 @@ project map.
 | `NodeEditing.swift` + `SelectedStatementSection.swift` | Per-action editor schemas (`LogEditing`, `CreateEditing`, `ComputeEditing`, `ReturnEditing`, `EmitEditing`, `WithClauseEditing`, `GenericEditing`) wrap a single `EditableField` enum with cases for stringLiteral / identifier / expression / picker / record / combo. `NodeEditorView` renders the field list, `SelectedStatementSection` renders the same form read-write inside the Inspector. Apply hits `controller.nodeEditApply` which CenterPane wires to the existing save-and-reparse pipeline. |
 | `QualifierCatalog.swift` | Snapshot of `ARORuntime.QualifierRegistry.allRegistrations()` keyed by `namespace.qualifier`. Used to populate the modifier dropdown in the editor; built-ins drop the `_builtin` namespace, plugin qualifiers keep theirs so `collections.reverse` and a future `stats.reverse` stay distinct. |
 | `CreateFeatureSetSheet.swift` | Canvas right-click → "Create new Feature Set…" dialog. `NewFeatureSetDraft` collects name, business activity, optional `when`, and (for `Action` activities) the `takes <name: Type>` parameter. `FeatureSetTemplate.render` emits a minimal valid block; CenterPane appends it through the same `saveAndReparse` pipeline that statement edits use. |
+| `LearningNotebooks.swift` | The `.repl` course under `Learning/` upstream, offered on a first launch. `LearningCourse` holds the pure pieces — version→tag (`0.11.2`, no `v`; `dev` falls back to `main`), Contents-API URLs, the `~/Documents/ARO Learning` destination, and `shouldPromptOnLaunch` (never asked + no recents + not installed). `LearningCourseStore.shared` does the staged download + two-rename swap, following `BookStore.refresh`. One `LearningCourseCard` renders on the welcome screen (with "Not now", which sets `SolaroPrefs.learningPromptAnswered`) and in the Help → Learning Notebooks… window. |
 | `AroBinaryVersion.swift` | Probes the resolved `aro --version` once per workspace open and shows a yellow banner when the version disagrees with `AROVersion.shortVersion`. Dismissal is scoped to the `(path, binary version, solaro version)` triple so a new drift still surfaces. |
 | `RunParameterDefaults` in `RunParameters.swift` | Per-project parameter persistence at `~/Library/Application Support/SOLARO/parameters/<hash>.json` keyed by a deterministic hash of the project root path. |
 | `WorkspaceController.testResults: [String: TestNodeResult]` | The single source of truth for test PASS/FAIL state across every surface. Populated from `ConsoleProcess.testResults` via the `executionTick` onChange in `WorkspaceView`. |

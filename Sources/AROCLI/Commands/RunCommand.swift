@@ -198,6 +198,12 @@ struct RunCommand: AsyncParsableCommand {
         var allDiagnostics: [Diagnostic] = []
         var compiledPrograms: [AnalyzedProgram] = []
 
+        // Every user-defined action in the application, before any file is
+        // compiled: `Application.<Name>` resolves across files (ARO-0005,
+        // ARO-0081 §2), but files are compiled one at a time, so without this
+        // a call to an action declared next door failed to compile (#587).
+        let declaredActions = UserActionRegistry.declared(inFiles: appConfig.sourceFiles)
+
         for sourceFile in appConfig.sourceFiles {
             if verbose {
                 print("Compiling: \(sourceFile.lastPathComponent)")
@@ -215,7 +221,7 @@ struct RunCommand: AsyncParsableCommand {
                 throw ExitCode.failure
             }
 
-            let result = compiler.compile(source)
+            let result = compiler.compile(source, declaredUserActions: declaredActions)
             allDiagnostics.append(contentsOf: result.diagnostics)
 
             if result.isSuccess {
@@ -240,6 +246,30 @@ struct RunCommand: AsyncParsableCommand {
                 print("  \(error)")
             }
             throw ExitCode.failure
+        }
+
+        // Transitions the contract does not declare (GitLab #507).
+        //
+        // The same gate `aro check` and `aro build` apply, applied here so
+        // the three agree: a state the contract never declared stops the
+        // program before it starts, instead of being written into the
+        // entity at the first Accept. No contract means no enforcement.
+        if let spec = appConfig.openAPISpec {
+            let transitionErrors = TransitionContractValidator.validate(
+                compiledPrograms.flatMap { $0.featureSets.map(\.featureSet) },
+                against: spec
+            )
+            if !transitionErrors.isEmpty {
+                print("\nUndeclared state transitions:")
+                for error in transitionErrors {
+                    let location = error.location.map { "\($0.line):\($0.column): " } ?? ""
+                    print("  \(location)error: \(error.message)")
+                    for hint in error.hints {
+                        print("    hint: \(hint)")
+                    }
+                }
+                throw ExitCode.failure
+            }
         }
 
         if verbose {

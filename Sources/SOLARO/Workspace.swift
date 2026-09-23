@@ -39,26 +39,36 @@ struct SymbolNameWrapper: Identifiable {
 /// the parent view can wire a global accelerator without exposing
 /// any visible chrome.
 struct HiddenShortcutButton: View {
-    let key: KeyEquivalent
-    let modifiers: EventModifiers
+    /// Where this button's shortcut comes from. A `commandID` is
+    /// resolved through the keybinding store on every body pass, so
+    /// a user override in Settings → Keybindings takes effect
+    /// immediately (GitLab #534); `.fixed` is for the handful of
+    /// accelerators that aren't user-remappable.
+    private enum Source {
+        case command(String)
+        case fixed(KeyEquivalent, EventModifiers)
+    }
+
+    private let source: Source
     let action: () -> Void
+
+    @Environment(\.keybindingStore) private var store
 
     init(key: Character, modifiers: EventModifiers,
          action: @escaping () -> Void) {
-        self.key = KeyEquivalent(key)
-        self.modifiers = modifiers
+        self.source = .fixed(KeyEquivalent(key), modifiers)
         self.action = action
     }
 
-    /// Convenience initialiser that pulls the resolved (default
-    /// or user-overridden) key + modifiers for a command id out
-    /// of `KeybindingStore.shared`. Used by every call site so
-    /// the registry is the single source of truth for shortcuts
-    /// (#270).
+    /// Bind to a registry command: the resolved (default or
+    /// user-overridden) key + modifiers for `commandID`.
+    ///
+    /// This initialiser existed for a year with zero call sites
+    /// while every shortcut hardcoded its keys, which is what made
+    /// the Keybindings settings tab a UI that visibly lied
+    /// (GitLab #534).
     init(commandID: String, action: @escaping () -> Void) {
-        let resolved = KeybindingStore.shared.resolved(for: commandID)
-        self.key = resolved?.key ?? KeyEquivalent("\0")
-        self.modifiers = resolved?.modifiers ?? []
+        self.source = .command(commandID)
         self.action = action
     }
 
@@ -70,9 +80,20 @@ struct HiddenShortcutButton: View {
     /// string literals like `"p"`.
     init(keyEquivalent: KeyEquivalent, modifiers: EventModifiers,
          action: @escaping () -> Void) {
-        self.key = keyEquivalent
-        self.modifiers = modifiers
+        self.source = .fixed(keyEquivalent, modifiers)
         self.action = action
+    }
+
+    /// The shortcut to install, or nil for an unknown command id —
+    /// in which case the button binds nothing rather than claiming
+    /// a bogus key equivalent.
+    private var binding: KeybindingBinding? {
+        switch source {
+        case .fixed(let key, let modifiers):
+            return KeybindingBinding(key: key, modifiers: modifiers)
+        case .command(let id):
+            return store.resolved(for: id)
+        }
     }
 
     var body: some View {
@@ -82,7 +103,20 @@ struct HiddenShortcutButton: View {
         .frame(width: 0, height: 0)
         .opacity(0)
         .accessibilityHidden(true)
-        .keyboardShortcut(key, modifiers: modifiers)
+        .modifier(OptionalShortcut(binding: binding))
+    }
+}
+
+/// Applies a keyboard shortcut only when one resolved.
+private struct OptionalShortcut: ViewModifier {
+    let binding: KeybindingBinding?
+
+    func body(content: Content) -> some View {
+        if let binding {
+            content.keyboardShortcut(binding.key, modifiers: binding.modifiers)
+        } else {
+            content
+        }
     }
 }
 
@@ -293,7 +327,7 @@ struct WorkspaceView: View {
     let project: Project
     let onClose: () -> Void
 
-    @State private var controller: WorkspaceController
+    @State var controller: WorkspaceController
 
     init(project: Project, onClose: @escaping () -> Void) {
         self.project = project
@@ -302,11 +336,15 @@ struct WorkspaceView: View {
     }
 
     @State private var showOpenAPIPalette = false
-    @State private var showTimeTravel = false
+    @State var showTimeTravel = false
     /// Console process driving Play. Open whenever it's running OR
     /// the user has explicitly opened it.
-    @State private var consoleProcess = ConsoleProcess()
-    @State private var showConsole = false
+    @State var consoleProcess = ConsoleProcess()
+
+    /// The window hosting this workspace, so a broadcast menu action can be
+    /// acted on by the key window alone (GitLab #744).
+    @State private var hostWindow: NSWindow?
+    @State var showConsole = false
     /// Per-workspace undo manager. SwiftUI doesn't supply a
     /// non-document UndoManager on its own; we create one, push it
     /// into the environment, and every canvas mutation (drag,
@@ -317,13 +355,18 @@ struct WorkspaceView: View {
     @State private var bottomTab: BottomTab = .console
     /// Palette sheets: command (⌘⇧P), quick open (⌘P),
     /// find-in-project (⌘⇧F).
-    @State private var showCommandPalette = false
-    @State private var showQuickOpen = false
+    @State var showCommandPalette = false
+    @State var showQuickOpen = false
     @State private var showCommitOverlay = false
+    /// Feature-graph diff sheet — the working tree against a
+    /// revision, node by node and wire by wire (#443).
+    @State var showGraphDiff = false
+    /// Native build options (#763).
+    @State var showBuildSheet = false
     /// Set when the user hits ⌘⌫ with a file selected. The alert
     /// reads from this — non-nil = visible. Cleared on cancel or
     /// after the file is moved to Trash.
-    @State private var pendingDeleteFile: URL? = nil
+    @State var pendingDeleteFile: URL? = nil
     /// Destination URL the next "New file…" sheet will use. nil
     /// while the sheet is dismissed; non-nil drives the sheet's
     /// presentation. Hosted on `WorkspaceView` (not the sidebar)
@@ -334,18 +377,24 @@ struct WorkspaceView: View {
     /// layout, which re-rendered the sheet…
     @State private var pendingNewFileRequest: PendingNewFileRequest? = nil
     @State private var commitModel = GitCommitModel()
-    @State private var showHoverSheet = false
-    @State private var hoverState = HoverSheetState()
-    @State private var showCompletionSheet = false
-    @State private var completionState = CompletionSheetState()
-    @State private var showRenameSheet = false
-    @State private var renameNewName: String = ""
-    @State private var renameError: String? = nil
+    @State var showHoverSheet = false
+    @State var hoverState = HoverSheetState()
+    @State var showCompletionSheet = false
+    @State var completionState = CompletionSheetState()
+    @State var showRenameSheet = false
+    @State var renameNewName: String = ""
+    @State var renameError: String? = nil
+    /// What the pending rename would touch (#764). `nil` until asked.
+    @State var renamePreview: RenamePreview? = nil
+    /// The edits behind that preview, so confirming applies exactly
+    /// what was shown rather than asking the server a second time and
+    /// hoping the answer is the same.
+    @State var renameEdits: [AROLSPClient.TextEdit] = []
     @State private var showBlameSheet = false
     @State private var blameContent: String = ""
-    @State private var showFindInProject = false
+    @State var showFindInProject = false
     @State private var findInProjectModel = FindInProjectModel()
-    @State private var showSymbolPalette = false
+    @State var showSymbolPalette = false
     @State private var referencesSymbol: String? = nil
     /// Pre-run parameter dialog state. Populated by the Play / Debug
     /// button when the project references `<parameter: NAME>`; the
@@ -400,6 +449,16 @@ struct WorkspaceView: View {
                 WorkspaceUndoRegistry.shared.push(undoManager)
                 defer { WorkspaceUndoRegistry.shared.pop(undoManager) }
                 try? await Task.sleep(nanoseconds: .max)
+            }
+            // The workspace unmounted — Close Project back to the
+            // welcome screen, or the window closed. Stop `aro lsp`
+            // and every notebook kernel, and flush notebook
+            // autosaves; without this they were abandoned to run on
+            // (GitLab #529). App termination is covered separately
+            // by the controller's willTerminate observer, since
+            // onDisappear doesn't reliably fire on ⌘Q.
+            .onDisappear {
+                controller.teardown()
             }
     }
 
@@ -488,8 +547,8 @@ struct WorkspaceView: View {
         // View-menu commands ("Show Console" / "Show Terminal" /
         // "Show Tests") post this notification. Open the bottom
         // panel and switch to the requested tab. Posted to every
-        // workspace window — each one's onReceive runs, but the
-        // user only sees the key window respond visually.
+        // workspace window, so the key window alone acts on it —
+        // otherwise a background window silently changes its own tab too.
         .onReceive(
             NotificationCenter.default.publisher(for: .solaroShowBottomPanel)
         ) { note in
@@ -497,15 +556,23 @@ struct WorkspaceView: View {
                 let raw = note.userInfo?["tab"] as? String,
                 let tab = BottomTab(rawValue: raw)
             else { return }
+            guard NSWindow.shouldHandleMenuAction(receiver: hostWindow) else { return }
             bottomTab = tab
             showConsole = true
         }
+        // Menu actions arrive as one broadcast, so every mounted workspace
+        // sees them. Only the key window may act: with two project windows
+        // open this used to run Run, Debug, Test, Stop, Commit, Format
+        // Document and Graph Diff in both — and Delete File and Git: Revert
+        // Local Changes with them (GitLab #744).
+        .background(WindowAccessor(window: $hostWindow))
         .onReceive(
             NotificationCenter.default.publisher(for: .solaroMenuAction)
         ) { note in
             guard let raw = note.userInfo?["id"] as? String,
                   let action = SolaroMenuAction(rawValue: raw)
             else { return }
+            guard NSWindow.shouldHandleMenuAction(receiver: hostWindow) else { return }
             handleMenuAction(action)
         }
         // Bounce back to the welcome screen the moment the last
@@ -569,6 +636,13 @@ struct WorkspaceView: View {
             target: $pendingDeleteFile,
             onConfirm: { url in deleteFile(url) }
         ))
+        // A `.repl` notebook kernel opens the same metrics push
+        // socket `aro run` does (ARO_METRICS_SOCKET). When no run
+        // session owns the Metrics tab, attach to the kernel so cell
+        // executions stream into the panel too. Extracted into a
+        // modifier — two more inline `.onReceive`s pushed this body
+        // over the type-checker's complexity budget.
+        .modifier(ReplKernelMetricsBridge(consoleProcess: consoleProcess))
         .onReceive(
             NotificationCenter.default.publisher(for: .solaroRequestNewFile)
         ) { note in
@@ -681,6 +755,19 @@ struct WorkspaceView: View {
                 onClose: { showQuickOpen = false }
             )
         }
+        .sheet(isPresented: $showGraphDiff) {
+            GraphDiffSheet(
+                project: project,
+                gitMonitor: controller.gitMonitor,
+                onClose: { showGraphDiff = false }
+            )
+        }
+        .sheet(isPresented: $showBuildSheet) {
+            BuildSheet(projectName: project.displayName) { options in
+                showConsole = true
+                consoleProcess.startBuild(project: project, options: options)
+            }
+        }
         .sheet(isPresented: $showCommitOverlay) {
             GitCommitSheet(
                 project: project,
@@ -703,7 +790,9 @@ struct WorkspaceView: View {
             RenameSheet(
                 newName: $renameNewName,
                 error: $renameError,
+                preview: renamePreview,
                 onCancel: { showRenameSheet = false },
+                onPreview: { previewRename() },
                 onConfirm: { applyRename() }
             )
         }
@@ -800,7 +889,7 @@ struct WorkspaceView: View {
     /// it to `CanvasExporter.exportPNG` (#267). The exporter runs
     /// its own NSSavePanel and writes the PNG; nothing on the
     /// view changes.
-    private func exportCanvasPNG() {
+    func exportCanvasPNG() {
         guard let url = controller.currentFile,
               let program = controller.programs[url] else { return }
         let sidecar = LayoutSidecar.load(for: url)
@@ -811,210 +900,24 @@ struct WorkspaceView: View {
         CanvasExporter.exportPNG(graph: placed, project: project)
     }
 
-    private func goToDefinition() {
-        guard
-            let url = controller.currentFile,
-            let lineNumber = controller.currentLine,
-            let text = try? String(contentsOf: url, encoding: .utf8)
-        else { return }
-        let lines = text.components(separatedBy: "\n")
-        guard lineNumber - 1 < lines.count else { return }
-        let line = lines[lineNumber - 1]
-        let column = resolvedColumn(for: line)
-        controller.lsp.definition(
-            url: url,
-            line0: lineNumber - 1,
-            character0: column
-        ) { location in
-            guard let location else { return }
-            controller.openFile(location.url)
-            controller.currentLine = location.line
-        }
-    }
-
-    /// Pop the Hover sheet for the current caret position. Same
-    /// column heuristic as goToDefinition: use the editor-reported
-    /// column when we have one, otherwise the first `<` or first
-    /// non-whitespace character on the line.
-    private func hoverAtCaret() {
-        guard
-            let url = controller.currentFile,
-            let lineNumber = controller.currentLine,
-            let text = try? String(contentsOf: url, encoding: .utf8)
-        else { return }
-        let lines = text.components(separatedBy: "\n")
-        guard lineNumber - 1 < lines.count else { return }
-        let line = lines[lineNumber - 1]
-        let column = resolvedColumn(for: line)
-        hoverState.content = ""
-        hoverState.hasResult = false
-        hoverState.isLoading = true
-        hoverState.symbol = identifierAround(line: line, column: column)
-        showHoverSheet = true
-        controller.lsp.hover(
-            url: url,
-            line0: lineNumber - 1,
-            character0: column
-        ) { content in
-            hoverState.isLoading = false
-            hoverState.hasResult = true
-            hoverState.content = content ?? ""
-        }
-    }
-
-    /// Best-effort: pluck the identifier surrounding the column for
-    /// the sheet's title bar. Doesn't influence the actual LSP
-    /// request — that uses the column directly.
-    private func identifierAround(line: String, column: Int) -> String? {
-        guard column >= 0, column <= line.count else { return nil }
-        let chars = Array(line)
-        let i = min(column, chars.count - 1)
-        let isIdent: (Character) -> Bool = { c in
-            c.isLetter || c.isNumber || c == "-" || c == "_"
-        }
-        guard i >= 0, i < chars.count, isIdent(chars[i]) else { return nil }
-        var start = i
-        while start > 0, isIdent(chars[start - 1]) { start -= 1 }
-        var end = i
-        while end < chars.count - 1, isIdent(chars[end + 1]) { end += 1 }
-        return String(chars[start...end])
-    }
-
-    // MARK: - LSP autocompletion (#254)
-
-    private func triggerCompletion() {
-        guard
-            let url = controller.currentFile,
-            let lineNumber = controller.currentLine,
-            let text = try? String(contentsOf: url, encoding: .utf8)
-        else { return }
-        let lines = text.components(separatedBy: "\n")
-        guard lineNumber - 1 < lines.count else { return }
-        let column = resolvedColumn(for: lines[lineNumber - 1])
-
-        completionState.items = []
-        completionState.isLoading = true
-        completionState.hasResult = false
-        completionState.selection = nil
-        showCompletionSheet = true
-
-        controller.lsp.completion(
-            url: url, line0: lineNumber - 1, character0: column
-        ) { items in
-            completionState.items = items
-            completionState.isLoading = false
-            completionState.hasResult = true
-            completionState.selection = items.first?.id
-        }
-    }
-
-    private func acceptCompletion(_ item: AROLSPClient.CompletionItem) {
-        showCompletionSheet = false
-        guard
-            let url = controller.currentFile,
-            let lineNumber = controller.currentLine,
-            var text = try? String(contentsOf: url, encoding: .utf8)
-        else { return }
-        // Insert the chosen text at the current caret position.
-        // Simplification: insert at the end of the current line
-        // followed by a space if no caret column tracked.
-        let lines = text.components(separatedBy: "\n")
-        guard lineNumber - 1 < lines.count else { return }
-        let column = resolvedColumn(for: lines[lineNumber - 1])
-        var lineStarts: [Int] = [0]
-        let ns = text as NSString
-        for i in 0..<ns.length {
-            if ns.character(at: i) == 0x0A { lineStarts.append(i + 1) }
-        }
-        let insertOffset = lineStarts[lineNumber - 1] + column
-        guard insertOffset <= ns.length else { return }
-        text = ns.replacingCharacters(
-            in: NSRange(location: insertOffset, length: 0),
-            with: item.insertText
-        )
-        try? text.write(to: url, atomically: true, encoding: .utf8)
-        controller.lsp.didChange(url: url, text: text)
-        controller.openFile(url)
-    }
-
-    // MARK: - LSP rename (#256)
-
-    private func beginRename() {
-        renameNewName = ""
-        renameError = nil
-        showRenameSheet = true
-    }
-
-    private func applyRename() {
-        guard
-            let url = controller.currentFile,
-            let lineNumber = controller.currentLine,
-            let text = try? String(contentsOf: url, encoding: .utf8)
-        else { return }
-        let lines = text.components(separatedBy: "\n")
-        guard lineNumber - 1 < lines.count else { return }
-        let column = resolvedColumn(for: lines[lineNumber - 1])
-        let newName = renameNewName.trimmingCharacters(in: .whitespaces)
-        guard !newName.isEmpty else {
-            renameError = "Enter a new name."
-            return
-        }
-        controller.lsp.rename(
-            url: url, line0: lineNumber - 1, character0: column,
-            newName: newName
-        ) { edits, error in
-            if let edits {
-                _ = LSPEditApplier.apply(edits: edits, through: controller)
-                showRenameSheet = false
-            } else {
-                renameError = error ?? "Rename failed."
-            }
-        }
-    }
-
-    // MARK: - LSP formatting (#257)
-
-    private func formatDocument() {
-        guard let url = controller.currentFile else { return }
-        controller.lsp.format(url: url) { edits in
-            guard !edits.isEmpty else { return }
-            _ = LSPEditApplier.apply(edits: edits, through: controller)
-        }
-    }
-
     // MARK: - Git blame (#260)
 
-    private func showBlame() {
+    /// Ask the git monitor, rather than spawning a Process here (#772).
+    ///
+    /// This used to build its own subprocess with its own pipe handling
+    /// while every other git call in the app already went through
+    /// `GitStatusMonitor`.
+    func showBlame() {
         guard let url = controller.currentFile else { return }
-        let projectURL = project.rootPath
         blameContent = "Loading…"
         showBlameSheet = true
-        Task.detached(priority: .utility) {
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            task.arguments = ["git", "blame", "--date=short", url.path]
-            task.currentDirectoryURL = projectURL
-            let out = Pipe(), err = Pipe()
-            task.standardOutput = out
-            task.standardError = err
-            do {
-                try task.run()
-                task.waitUntilExit()
-                let data = out.fileHandleForReading.readDataToEndOfFile()
-                let text = String(data: data, encoding: .utf8) ?? ""
-                let result = task.terminationStatus == 0
-                    ? text
-                    : "git blame failed (exit \(task.terminationStatus))"
-                await MainActor.run { blameContent = result }
-            } catch {
-                await MainActor.run {
-                    blameContent = "Could not run git blame: \(error.localizedDescription)"
-                }
-            }
+        Task {
+            blameContent = await controller.gitMonitor.blame(
+                path: url.path, in: project)
         }
     }
 
-    private func resolvedColumn(for line: String) -> Int {
+    func resolvedColumn(for line: String) -> Int {
         if let tracked = controller.currentColumn,
            tracked >= 0,
            tracked <= line.count
@@ -1038,7 +941,8 @@ struct WorkspaceView: View {
         guard let result = ExtractActionRefactor.apply(
             source: source, node: node, actionName: name
         ) else { return }
-        try? result.newSource.write(to: url, atomically: true, encoding: .utf8)
+        guard controller.writeToDisk(result.newSource, to: url) else { return }
+        controller.liveEditorText[url.standardizedFileURL] = result.newSource
         controller.openFile(url)  // reparses + refreshes graph
         controller.currentLine = result.newCallSiteLine
     }
@@ -1047,7 +951,7 @@ struct WorkspaceView: View {
     /// state (last error, last message) so each invocation starts
     /// fresh — the AI suggestion task itself runs from inside the
     /// sheet's `.task` modifier.
-    private func openCommitOverlay() {
+    func openCommitOverlay() {
         commitModel.commitError = nil
         commitModel.message = ""
         commitModel.suggestion = ""
@@ -1338,14 +1242,29 @@ struct WorkspaceView: View {
     /// any `<parameter: NAME>`, opens the run-parameters sheet so the
     /// user can fill them in (pre-filled from the last successful
     /// run); otherwise starts the run immediately.
-    private func requestRun() {
+    func requestRun() {
+        // With a notebook open, Run means "run this notebook" — the
+        // cells ARE the program, and `aro run` on the project would
+        // execute something the user is not looking at. Matches the
+        // notebook toolbar's own Run All (GitLab #543 follow-up).
+        if let url = controller.currentFile, ReplFile.isNotebook(url) {
+            controller.replNotebook(for: url).runAll()
+            return
+        }
         requestStart(intent: .play)
+    }
+
+    /// True when the Run button will drive the open notebook rather
+    /// than `aro run`.
+    private var runTargetsNotebook: Bool {
+        guard let url = controller.currentFile else { return false }
+        return ReplFile.isNotebook(url)
     }
 
     /// Debug-button click handler. Mirrors `requestRun()` — same
     /// `<parameter: NAME>` scan, same sheet, just dispatches to
     /// `startDebug` on Execute.
-    private func requestDebug() {
+    func requestDebug() {
         requestStart(intent: .debug)
     }
 
@@ -1396,7 +1315,7 @@ struct WorkspaceView: View {
 
     private var playButton: some View {
         Button {
-            if isRunning {
+            if isRunning, !runTargetsNotebook {
                 consoleProcess.stop()
             } else {
                 requestRun()
@@ -1420,18 +1339,21 @@ struct WorkspaceView: View {
     }
 
     private var playButtonTitle: String {
+        if runTargetsNotebook { return "Run All" }
         if isRunning { return "Stop" }
         if consoleProcess.didServiceCrash { return "Reload" }
         return "Run"
     }
 
     private var playButtonIcon: String {
+        if runTargetsNotebook { return "play.fill" }
         if isRunning { return "stop.fill" }
         if consoleProcess.didServiceCrash { return "arrow.clockwise.circle.fill" }
         return "play.fill"
     }
 
     private var playButtonHelp: String {
+        if runTargetsNotebook { return "Run every cell in this notebook" }
         if isRunning { return "Stop the running `aro run` process" }
         if controller.isLoading { return "Loading project…" }
         if consoleProcess.didServiceCrash {
@@ -1459,61 +1381,87 @@ struct WorkspaceView: View {
     /// participates in SwiftUI's shortcut routing; they fire
     /// regardless of which control has focus.
     @ViewBuilder
+    /// Every workspace accelerator, each bound by registry command id
+    /// so a Settings → Keybindings override actually takes effect
+    /// (GitLab #534). These used to hardcode key + modifiers, which
+    /// made the remapping UI purely decorative.
     private var workspaceShortcuts: some View {
         Group {
-            HiddenShortcutButton(key: "p", modifiers: [.command, .shift]) {
+            HiddenShortcutButton(commandID: "navigation.commandPalette") {
                 showCommandPalette = true
             }
-            HiddenShortcutButton(key: "p", modifiers: [.command]) {
+            HiddenShortcutButton(commandID: "navigation.quickOpen") {
                 showQuickOpen = true
             }
-            HiddenShortcutButton(key: "f", modifiers: [.command, .shift]) {
+            HiddenShortcutButton(commandID: "navigation.findInProject") {
                 showFindInProject = true
             }
-            HiddenShortcutButton(key: "f", modifiers: [.command]) {
+            HiddenShortcutButton(commandID: "search.findInFile") {
                 handleFindInFile()
             }
-            HiddenShortcutButton(key: "w", modifiers: [.command]) {
+            HiddenShortcutButton(commandID: "navigation.closeTab") {
                 if let url = controller.currentFile {
                     controller.closeTab(url)
                 }
             }
-            HiddenShortcutButton(keyEquivalent: .delete, modifiers: [.command]) {
+            HiddenShortcutButton(commandID: "editing.deleteFile") {
                 if let url = controller.currentFile,
                    !isTextEditorFocused() {
                     pendingDeleteFile = url
                 }
             }
-            HiddenShortcutButton(key: "]", modifiers: [.command, .shift]) {
+            HiddenShortcutButton(commandID: "navigation.nextTab") {
                 controller.cycleTab(by: 1)
             }
-            HiddenShortcutButton(key: "[", modifiers: [.command, .shift]) {
+            HiddenShortcutButton(commandID: "navigation.previousTab") {
                 controller.cycleTab(by: -1)
             }
-            HiddenShortcutButton(key: "o", modifiers: [.command, .shift]) {
+            HiddenShortcutButton(commandID: "navigation.symbolPalette") {
                 showSymbolPalette = true
             }
-            HiddenShortcutButton(key: "`", modifiers: [.control]) {
+            HiddenShortcutButton(commandID: "panels.toggleTerminal") {
                 bottomTab = .terminal
                 showConsole = true
             }
-            HiddenShortcutButton(key: "d", modifiers: [.control, .command]) {
+            HiddenShortcutButton(commandID: "navigation.goToDefinition") {
                 goToDefinition()
             }
-            HiddenShortcutButton(key: "h", modifiers: [.control, .command]) {
+            HiddenShortcutButton(commandID: "navigation.hover") {
                 hoverAtCaret()
             }
-            HiddenShortcutButton(key: " ", modifiers: [.control]) {
+            HiddenShortcutButton(commandID: "editing.acceptCompletion") {
                 triggerCompletion()
             }
-            HiddenShortcutButton(key: "r", modifiers: [.control, .command]) {
+            HiddenShortcutButton(commandID: "editing.rename") {
                 beginRename()
             }
-            HiddenShortcutButton(key: "f", modifiers: [.option, .shift]) {
+            HiddenShortcutButton(commandID: "editing.formatDocument") {
                 formatDocument()
             }
-            HiddenShortcutButton(key: "b", modifiers: [.control, .command]) {
+            HiddenShortcutButton(commandID: "navigation.blame") {
                 showBlame()
+            }
+            HiddenShortcutButton(commandID: "file.reload") {
+                controller.reloadFromDisk()
+            }
+            // Text size. One preference drives the code editor, the
+            // notebook cells and the markdown editors, so a single
+            // action zooms whatever is on screen.
+            HiddenShortcutButton(commandID: "view.zoomIn") {
+                EditorTypography.zoom(.in)
+            }
+            HiddenShortcutButton(commandID: "view.zoomOut") {
+                EditorTypography.zoom(.out)
+            }
+            HiddenShortcutButton(commandID: "view.zoomReset") {
+                EditorTypography.zoom(.reset)
+            }
+            // ⌘= is the same physical key as ⌘+ without the shift,
+            // and it is what most people actually press. Fixed rather
+            // than remappable: it is an alias of view.zoomIn, not a
+            // command of its own.
+            HiddenShortcutButton(key: "=", modifiers: [.command]) {
+                EditorTypography.zoom(.in)
             }
         }
     }
@@ -1521,7 +1469,7 @@ struct WorkspaceView: View {
     /// ⌘F handler — toggle the editor's find bar when the editor
     /// pane is visible, otherwise fall through so the standard
     /// Edit > Find menu item keeps working.
-    private func handleFindInFile() {
+    func handleFindInFile() {
         let editorVisible = controller.paneMode == .text
             || controller.paneMode == .split
         guard editorVisible, controller.currentFile != nil else { return }
@@ -1569,10 +1517,16 @@ struct WorkspaceView: View {
         controller.repositoryValues = consoleProcess.repositoryValues
         controller.repositoryHistory = consoleProcess.repositoryHistory
         controller.repositoryRecords = consoleProcess.repositoryRecords
+        // The Project Map's pulses travel between records, so it needs
+        // to know when to keep asking for animation frames (#765).
+        controller.runIsActive = consoleProcess.isRunning
         controller.executionTick &+= 1
     }
 
     private func handleConsoleStateChange(_ newState: ConsoleProcess.State) {
+        // Starting and stopping both matter to the map's animation
+        // clock (#765), so mirror the flag before the exit-only work.
+        controller.runIsActive = consoleProcess.isRunning
         guard case .exited = newState else { return }
         let live = LiveValueIndex.load(for: project)
         guard !live.isEmpty else { return }
@@ -1590,7 +1544,7 @@ struct WorkspaceView: View {
     /// in-place.
     private func applyTimeTravelFrame(_ record: TimeTravelRecord) {
         if let line = record.line, line > 0 {
-            controller.lastExecutedAt[line] = Date()
+            controller.lastExecutedAt[SourceRef(file: record.file, line: line)] = Date()
         }
         if let fs = record.featureSet, !fs.isEmpty {
             controller.lastExecutedAtPerFeatureSet[fs] = Date()
@@ -1604,110 +1558,6 @@ struct WorkspaceView: View {
             controller.pauseSymbols[sym.name] = v
         }
         controller.executionTick &+= 1
-    }
-
-    /// Route a menu-bar action to the right handler. Centralised
-    /// dispatch keeps the menu definitions in `SOLAROApp.swift`
-    /// data-driven (each item only knows the action ID) and stops
-    /// us from threading 30+ named notifications.
-    private func handleMenuAction(_ action: SolaroMenuAction) {
-        switch action {
-        // File
-        case .fileRevealInFinder:
-            if let url = controller.currentFile {
-                NSWorkspace.shared.activateFileViewerSelecting([url])
-            }
-        case .fileCopyPath:
-            if let url = controller.currentFile {
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(url.path, forType: .string)
-            }
-        case .fileRename:
-            // Inline rename via NSAlert — the sidebar uses a
-            // SwiftUI alert with a TextField, but we'd have to
-            // route a Binding through the menu observer to share
-            // it. NSAlert is shorter and equally functional from
-            // a menu-driven entry point.
-            if let url = controller.currentFile {
-                renameCurrentFile(at: url)
-            }
-        case .fileMoveToTrash:
-            // Prefer whatever's highlighted in the Files panel —
-            // if the user picked a folder there, that's what they
-            // mean to delete, not the file they happen to have
-            // open in the editor (#?).
-            if let url = controller.treeFocus
-                ?? controller.currentFile {
-                pendingDeleteFile = url
-            }
-        case .fileCloseTab:
-            if let url = controller.currentFile {
-                controller.closeTab(url)
-            }
-        // Edit
-        case .editFindInFile:
-            handleFindInFile()
-        case .editFindInProject:
-            showFindInProject = true
-        case .editFormatDocument:
-            formatDocument()
-        case .editRenameRefactor:
-            beginRename()
-        case .editTriggerCompletion:
-            triggerCompletion()
-        // View
-        case .viewToggleSidebar:
-            controller.sidebarShown.toggle()
-        case .viewToggleInspector:
-            controller.inspectorShown.toggle()
-        case .viewPaneMap:    controller.setPaneMode(.map)
-        case .viewPaneCanvas: controller.setPaneMode(.canvas)
-        case .viewPaneText:   controller.setPaneMode(.text)
-        case .viewPaneSplit:  controller.setPaneMode(.split)
-        case .viewCommandPalette:
-            showCommandPalette = true
-        case .viewQuickOpen:
-            showQuickOpen = true
-        case .viewSymbolPalette:
-            showSymbolPalette = true
-        // Navigate
-        case .navGoToDefinition: goToDefinition()
-        case .navHover:          hoverAtCaret()
-        case .navNextTab:        controller.cycleTab(by: 1)
-        case .navPrevTab:        controller.cycleTab(by: -1)
-        // Run
-        case .runPlay:           requestRun()
-        case .runDebug:          requestDebug()
-        case .runTests:
-            showConsole = true
-            consoleProcess.startTests(project: project)
-        case .runStop:           consoleProcess.stop()
-        case .runAutoLayout:
-            NotificationCenter.default.post(
-                name: .solaroResetCanvasLayout, object: nil
-            )
-        case .runExportCanvas:   exportCanvasPNG()
-        case .runTimeTravel:     showTimeTravel = true
-        // Git
-        case .gitCommit:         openCommitOverlay()
-        case .gitBlame:          showBlame()
-        case .gitRevertFile:
-            guard let url = controller.currentFile,
-                  let status = controller.gitMonitor.status.files[url.path]
-            else { return }
-            Task {
-                _ = await controller.gitMonitor.revertLocalChanges(
-                    in: project, path: url.path, status: status
-                )
-            }
-        // AI
-        case .aiOpenPanel:
-            controller.rightPaneMode = .coPilot
-            controller.inspectorShown = true
-        case .aiReset:
-            controller.aiCoPilot.reset(in: project)
-        }
     }
 
     /// Create a new file in `dir` according to the picked
@@ -1744,6 +1594,17 @@ struct WorkspaceView: View {
               version: 0.1.0
             paths: {}
             """
+        case .notebook:
+            filename = trimmed.hasSuffix(".repl") ? trimmed : "\(trimmed).repl"
+            let title = filename
+                .replacingOccurrences(of: ".repl", with: "")
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .map { $0.capitalized }
+                .joined(separator: " ")
+            let starter = ReplNotebookDocument.starter(
+                named: title.isEmpty ? "Notebook" : title)
+            template = (try? starter.encoded())
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         case .empty:
             filename = trimmed
             template = ""
@@ -1776,7 +1637,7 @@ struct WorkspaceView: View {
     /// context-menu rename, but uses AppKit's NSAlert directly so
     /// we don't have to thread a SwiftUI alert binding through
     /// the menu observer.
-    private func renameCurrentFile(at url: URL) {
+    func renameCurrentFile(at url: URL) {
         let alert = NSAlert()
         alert.messageText = "Rename \(url.lastPathComponent)"
         alert.informativeText = "Enter a new filename. The file stays in its current directory."
@@ -1924,7 +1785,10 @@ struct WorkspaceView: View {
             // VoiceOver users get the same "idle / running / failed"
             // summary as a hover tooltip user (#278); the dot
             // colour alone wouldn't be perceivable.
-            .accessibilityLabel("Runtime status")
+            // "Runtime status" told a screen-reader user the name of
+            // the control and nothing about the program (#770).
+            .accessibilityLabel(
+                CanvasAccessibility.runStateLabel(statusPipHelp))
             .accessibilityValue(statusPipHelp)
     }
 
@@ -2020,6 +1884,39 @@ struct WorkspaceView: View {
 // Real SidebarPaneView lives in Sidebar.swift (Phase 5).
 
 // Real CenterPaneView lives in CenterPane.swift (Phase 7 onwards).
+
+/// Attaches the Metrics tab's socket client to a `.repl` notebook
+/// kernel while no run session owns the panel (the kernel opens
+/// the same `ARO_METRICS_SOCKET` push socket `aro run` does).
+/// Extracted from the workspace body — inline `.onReceive`s pushed
+/// it over the type-checker's complexity budget.
+private struct ReplKernelMetricsBridge: ViewModifier {
+    let consoleProcess: ConsoleProcess
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(
+                NotificationCenter.default.publisher(for: .solaroReplKernelStarted)
+            ) { note in
+                guard let pid = note.userInfo?["pid"] as? Int32 else { return }
+                // A live run session keeps the panel; the kernel
+                // only fills the idle slot.
+                if case .running = consoleProcess.state { return }
+                consoleProcess.metricsClient.connect(pid: pid)
+            }
+            .onReceive(
+                NotificationCenter.default.publisher(for: .solaroReplKernelStopped)
+            ) { note in
+                guard let pid = note.userInfo?["pid"] as? Int32 else { return }
+                // Only detach if the panel is still reading this
+                // kernel — a run session may have claimed the
+                // client since.
+                if consoleProcess.metricsClient.attachedPID == pid {
+                    consoleProcess.metricsClient.disconnect()
+                }
+            }
+    }
+}
 
 // Real InspectorPaneView lives in Inspector.swift (Phase 6).
 

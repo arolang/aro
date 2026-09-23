@@ -36,6 +36,103 @@ public struct MapAction: ActionImplementation {
         "Object", "Dictionary", "Map"
     ]
 
+
+    // MARK: - Schema projection (GitLab #559)
+
+    /// The schema name a result annotation asks to project onto, if any.
+    ///
+    /// `Map` is documented (ARO-0018, Chapter 34) as mapping a collection onto
+    /// a target type from `components/schemas`, copying only the fields the
+    /// target declares. It did not: `execute` took the first specifier that is
+    /// not a known *scalar* type name and treated it as a **field name**, and a
+    /// schema name is not in that set — so `<summaries: List<UserSummary>>`
+    /// became a field lookup for "List<UserSummary>" and missed, yielding `[]`.
+    ///
+    /// The `as` spelling was worse, because it looked like it worked: `as
+    /// List<UserSummary>` sets `asType` rather than a specifier, so there was
+    /// no field specifier at all and the rows passed through **untouched** —
+    /// `password-hash` included. Chapter 34 offers exactly that as the way to
+    /// keep sensitive fields out of a response.
+    ///
+    /// Accepts `UserSummary`, `List<UserSummary>`, `Array<…>` and `Set<…>`,
+    /// from either the qualifier slot or `as`.
+    static func schemaAnnotation(_ result: ResultDescriptor) -> String? {
+        for candidate in [result.specifiers.first, result.asType].compactMap({ $0 }) {
+            if let name = schemaName(fromAnnotation: candidate) { return name }
+        }
+        return nil
+    }
+
+    /// Unwrap one collection wrapper and keep what looks like a schema name.
+    static func schemaName(fromAnnotation annotation: String) -> String? {
+        var inner = annotation.trimmingCharacters(in: .whitespaces)
+
+        // `List<X>` / `Array<X>` / `Set<X>` → X
+        for wrapper in ["List", "Array", "Set"] where inner.hasPrefix(wrapper + "<") && inner.hasSuffix(">") {
+            inner = String(inner.dropFirst(wrapper.count + 1).dropLast())
+            break
+        }
+        inner = inner.trimmingCharacters(in: .whitespaces)
+
+        // A bare scalar or collection type names no schema.
+        guard !typeSpecifiers.contains(inner) else { return nil }
+        // Schema names are PascalCase; a field name is not. This is the same
+        // rule `ExtractAction.detectSchemaQualifier` applies (ARO-0046).
+        guard let first = inner.first, first.isUppercase else { return nil }
+        return inner
+    }
+
+    /// Copy `value` onto `schema`, keeping only what the schema declares.
+    ///
+    /// Recurses through object properties and array items, so a nested record
+    /// is projected too — projecting only the top level would leave a
+    /// sensitive field one nesting away from the response.
+    ///
+    /// Deliberately not `SchemaBinding.validateAgainstSchema`: that keeps
+    /// undeclared keys when `additionalProperties` is unset, which is right for
+    /// binding a request body and exactly wrong for projection.
+    static func project(
+        _ value: any Sendable,
+        onto schema: Schema,
+        components: Components?,
+        schemaName: String
+    ) -> any Sendable {
+        if let ref = schema.ref,
+           let resolved = SchemaBinding.resolveRef(ref, components: components) {
+            return project(value, onto: resolved, components: components, schemaName: schemaName)
+        }
+
+        if let items = schema.items, let array = value as? [any Sendable] {
+            return array.map {
+                project($0, onto: items.value, components: components, schemaName: schemaName)
+            }
+        }
+
+        guard let properties = schema.properties else { return value }
+
+        if let array = value as? [any Sendable] {
+            // A collection mapped onto a bare object schema projects per row,
+            // which is what `List<UserSummary>` means.
+            return array.map {
+                project($0, onto: schema, components: components, schemaName: schemaName)
+            }
+        }
+
+        guard let dict = value as? [String: any Sendable] else { return value }
+
+        var projected: [String: any Sendable] = [:]
+        for (name, propertyRef) in properties {
+            guard let propertyValue = dict[name] else { continue }
+            projected[name] = project(
+                propertyValue,
+                onto: propertyRef.value,
+                components: components,
+                schemaName: schemaName
+            )
+        }
+        return projected
+    }
+
     public func execute(
         result: ResultDescriptor,
         object: ObjectDescriptor,
@@ -46,6 +143,32 @@ public struct MapAction: ActionImplementation {
         // Get source collection
         guard let source = context.resolveAny(object.base) else {
             throw ActionError.undefinedVariable(object.base)
+        }
+
+        // ARO-0018 / Chapter 34: a schema annotation projects onto the target
+        // type, keeping only the fields it declares (GitLab #559).
+        if let schemaName = Self.schemaAnnotation(result) {
+            guard let registry = context.schemaRegistry else {
+                throw SchemaValidationError.schemaNotFound(
+                    schemaName: schemaName,
+                    availableSchemas: ["(schema registry not available - ensure openapi.yaml is present)"]
+                )
+            }
+            guard let schema = registry.schema(named: schemaName) else {
+                // A PascalCase annotation that names no schema used to become a
+                // field lookup and silently return [] (or, via `as`, pass every
+                // row through). Saying so is the whole point.
+                throw SchemaValidationError.schemaNotFound(
+                    schemaName: schemaName,
+                    availableSchemas: registry.schemaNames
+                )
+            }
+            return Self.project(
+                source,
+                onto: schema,
+                components: registry.components,
+                schemaName: schemaName
+            )
         }
 
         // Find field specifier (skip known type specifiers)
@@ -193,6 +316,26 @@ public struct ReduceAction: ActionImplementation {
             }
         }
 
+        // first()/last() (ARO-0018 §5, GitLab #499) select an ELEMENT —
+        // no numeric projection. With a field, they select that field of
+        // the element, mirroring sum(<field>). An empty collection has
+        // no first element to invent: happy-path error (ARO-0006).
+        if aggregateFunc == "first" || aggregateFunc == "last" {
+            guard let element = aggregateFunc == "first" ? array.first : array.last else {
+                throw ActionError.validationFailed(
+                    "Reduce with \(aggregateFunc)(): the collection is empty")
+            }
+            if let field = field {
+                guard let dict = element as? [String: any Sendable],
+                      let value = dict[field] else {
+                    throw ActionError.propertyNotFound(
+                        property: field, on: String(describing: type(of: element)))
+                }
+                return value
+            }
+            return element
+        }
+
         // Extract numeric values from array
         let values: [Double] = array.compactMap { item -> Double? in
             if let field = field, let dict = item as? [String: any Sendable] {
@@ -239,6 +382,25 @@ public struct ReduceAction: ActionImplementation {
         switch aggregateFunc {
         case "count":
             return try await stream.count()
+
+        case "first", "last":
+            // O(1) memory: keep only the candidate row (or its field).
+            var candidate: (any Sendable)? = nil
+            for try await item in stream.stream {
+                let value: any Sendable = field.flatMap { item[$0] } ?? item
+                if aggregateFunc == "last" {
+                    candidate = value
+                } else if candidate == nil {
+                    candidate = value
+                    // NB: no early break — the stream contract drains the
+                    // producer; a partial read would leave it dangling.
+                }
+            }
+            guard let found = candidate else {
+                throw ActionError.validationFailed(
+                    "Reduce with \(aggregateFunc)(): the stream is empty")
+            }
+            return found
 
         case "sum":
             var sum: Double = 0
@@ -335,27 +497,19 @@ public struct FilterAction: ActionImplementation {
             throw ActionError.undefinedVariable(object.base)
         }
 
-        // Get where clause from context binding (ARO-0018) or fall back to specifiers
-        let field: String?
-        let op: String?
-        let expectedValue: any Sendable
-
-        if let whereField = context.resolveAny("_where_field_") as? String {
-            // New ARO-0018 syntax: where <field> is "value"
-            field = whereField
-            op = context.resolveAny("_where_op_") as? String
-            expectedValue = context.resolveAny("_where_value_") ?? ""
+        // Get where condition from context bindings (ARO-0018, and/or trees
+        // per GitLab #498) or fall back to legacy specifiers
+        let condition: ResolvedWhereCondition
+        if let resolved = ResolvedWhereCondition.resolve(from: context) {
+            condition = resolved
         } else if result.specifiers.count >= 3 {
             // Legacy syntax: specifiers
-            field = result.specifiers[0]
-            op = result.specifiers[1]
-            expectedValue = result.specifiers[2]
+            condition = .predicate(
+                field: result.specifiers[0],
+                op: result.specifiers[1],
+                value: result.specifiers[2])
         } else {
             // No predicate - return all
-            return source
-        }
-
-        guard let field = field, let op = op else {
             return source
         }
 
@@ -364,11 +518,8 @@ public struct FilterAction: ActionImplementation {
            runtimeContext.isLazy(object.base),
            let stream = runtimeContext.resolveAsRowStream(object.base) {
             // Return filtered stream (lazy - preserves streaming)
-            let filteredStream = stream.filter { [field, op, expectedValue] item in
-                guard let actualValue = item[field] else {
-                    return false
-                }
-                return self.matchesPredicate(actual: actualValue, op: op, expected: expectedValue)
+            let filteredStream = stream.filter { [condition] item in
+                condition.matches(item)
             }
             // Bind as streaming value
             runtimeContext.bindLazy(result.base, stream: filteredStream)
@@ -389,132 +540,29 @@ public struct FilterAction: ActionImplementation {
 
         // ARO-0051 / Issue #165: Return lazy stream for large collections so
         // downstream collection operations chain without O(n) intermediate arrays.
-        if arraySource.count >= StreamingHeuristics.elementCountThreshold,
+        //
+        // Records only. The stream carries `[String: any Sendable]`, so the
+        // `compactMap` below *discards* any element that is not a record — and
+        // a large list of scalars would therefore filter to nothing whatever
+        // the predicate said. That is the same silent-empty failure as
+        // GitLab #569, reachable at 10 000 elements, which is exactly the size
+        // a filtered log file reaches. A scalar list takes the eager path
+        // instead: it is a filter over strings, so the intermediate array the
+        // streaming path exists to avoid costs little here.
+        let allRecords = arraySource.allSatisfy { $0 is [String: any Sendable] }
+        if allRecords,
+           arraySource.count >= StreamingHeuristics.elementCountThreshold,
            let runtimeContext = context as? RuntimeContext {
             let rows: [[String: any Sendable]] = arraySource.compactMap { $0 as? [String: any Sendable] }
             let stream = AROStream<[String: any Sendable]>.from(rows)
-            let filteredStream = stream.filter { [field, op, expectedValue] item in
-                guard let actualValue = item[field] else {
-                    return false
-                }
-                return self.matchesPredicate(actual: actualValue, op: op, expected: expectedValue)
+            let filteredStream = stream.filter { [condition] item in
+                condition.matches(item)
             }
             runtimeContext.bindLazy(result.base, stream: filteredStream)
             return filteredStream
         }
 
-        return arraySource.filter { item in
-            guard let dict = item as? [String: any Sendable],
-                  let actualValue = dict[field] else {
-                return false
-            }
-            return matchesPredicate(actual: actualValue, op: op, expected: expectedValue)
-        }
-    }
-
-    private func matchesPredicate(actual: Any, op: String, expected: any Sendable) -> Bool {
-        let actualStr = String(describing: actual)
-        let expectedStr = String(describing: expected)
-
-        switch op.lowercased() {
-        case "is", "==", "equals":
-            return actualStr == expectedStr
-
-        case "is not", "is-not", "!=", "not-equals":
-            return actualStr != expectedStr
-
-        case ">", "gt":
-            if let actualNum = asDouble(actual), let expectedNum = asDouble(expected) {
-                return actualNum > expectedNum
-            }
-            return actualStr > expectedStr
-
-        case ">=", "gte":
-            if let actualNum = asDouble(actual), let expectedNum = asDouble(expected) {
-                return actualNum >= expectedNum
-            }
-            return actualStr >= expectedStr
-
-        case "<", "lt":
-            if let actualNum = asDouble(actual), let expectedNum = asDouble(expected) {
-                return actualNum < expectedNum
-            }
-            return actualStr < expectedStr
-
-        case "<=", "lte":
-            if let actualNum = asDouble(actual), let expectedNum = asDouble(expected) {
-                return actualNum <= expectedNum
-            }
-            return actualStr <= expectedStr
-
-        case "contains":
-            return actualStr.contains(expectedStr)
-
-        case "starts-with":
-            return actualStr.hasPrefix(expectedStr)
-
-        case "ends-with":
-            return actualStr.hasSuffix(expectedStr)
-
-        case "matches":
-            // Regex matching
-            return RegexCache.shared.matches(expectedStr, in: actualStr)
-
-        case "in":
-            // Support array values (ARO-0042)
-            if let arr = expected as? [any Sendable] {
-                return arr.contains { item in
-                    areValuesEqual(actual, item)
-                }
-            }
-            // Fallback to comma-separated values
-            let values = expectedStr.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
-            return values.contains(actualStr)
-
-        case "not in", "not-in", "notin":
-            // Support array values (ARO-0042)
-            if let arr = expected as? [any Sendable] {
-                return !arr.contains { item in
-                    areValuesEqual(actual, item)
-                }
-            }
-            // Fallback to comma-separated values
-            let values = expectedStr.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
-            return !values.contains(actualStr)
-
-        default:
-            return actualStr == expectedStr
-        }
-    }
-
-    private func asDouble(_ value: Any) -> Double? {
-        if let d = value as? Double { return d }
-        if let i = value as? Int { return Double(i) }
-        if let f = value as? Float { return Double(f) }
-        if let s = value as? String { return Double(s) }
-        return nil
-    }
-
-    /// Type-safe equality check for set membership operations (ARO-0042)
-    private func areValuesEqual(_ a: Any, _ b: Any) -> Bool {
-        // Integer comparison
-        if let aInt = a as? Int, let bInt = b as? Int {
-            return aInt == bInt
-        }
-        // Double comparison
-        if let aDouble = a as? Double, let bDouble = b as? Double {
-            return aDouble == bDouble
-        }
-        // String comparison
-        if let aStr = a as? String, let bStr = b as? String {
-            return aStr == bStr
-        }
-        // Bool comparison
-        if let aBool = a as? Bool, let bBool = b as? Bool {
-            return aBool == bBool
-        }
-        // Fallback to string representation for other types
-        return String(describing: a) == String(describing: b)
+        return arraySource.filter { condition.matchesElement($0) }
     }
 }
 
@@ -685,38 +733,32 @@ extension FilterAction {
 
         // Check if source is already a stream
         if let streamValue = source as? AROValue<[String: any Sendable]> {
-            // Get predicate info
-            let (field, op, expectedValue) = getPredicateInfo(result: result, context: context)
+            // Get condition (single or compound, GitLab #498)
+            let condition: ResolvedWhereCondition?
+            if let resolved = ResolvedWhereCondition.resolve(from: context) {
+                condition = resolved
+            } else if result.specifiers.count >= 3 {
+                condition = .predicate(
+                    field: result.specifiers[0],
+                    op: result.specifiers[1],
+                    value: result.specifiers[2])
+            } else {
+                condition = nil
+            }
 
-            guard let field = field, let op = op else {
+            guard let condition else {
                 // No predicate - return as-is
                 return streamValue
             }
 
             // Return lazy filtered stream
-            let filtered = streamValue.filter { item in
-                guard let actualValue = item[field] else { return false }
-                return self.matchesPredicate(actual: actualValue, op: op, expected: expectedValue)
+            return streamValue.filter { item in
+                condition.matches(item)
             }
-            return filtered
         }
 
         // Fall back to eager execution
         return try await execute(result: result, object: object, context: context)
-    }
-
-    /// Extract predicate information from result and context
-    private func getPredicateInfo(result: ResultDescriptor, context: ExecutionContext) -> (field: String?, op: String?, value: any Sendable) {
-        if let whereField = context.resolveAny("_where_field_") as? String {
-            return (
-                whereField,
-                context.resolveAny("_where_op_") as? String,
-                context.resolveAny("_where_value_") ?? ""
-            )
-        } else if result.specifiers.count >= 3 {
-            return (result.specifiers[0], result.specifiers[1], result.specifiers[2])
-        }
-        return (nil, nil, "")
     }
 }
 

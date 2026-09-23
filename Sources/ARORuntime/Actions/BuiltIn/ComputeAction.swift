@@ -40,6 +40,28 @@ private func resolveOperationName(
     return fallback
 }
 
+/// The value an object clause denotes, with `<record: field>` read as the
+/// field it names (GitLab #594).
+///
+/// `Compute` and `Create` resolved `object.base` and dropped the specifiers, so
+/// `Compute the <doubled> from <item: price>.` bound the whole `item` record
+/// and `Compute the <upper: uppercase> from <item: name>.` uppercased every key
+/// and value in it. Nothing said so: it checked clean and exited `[OK]`.
+///
+/// The same statement with an operator — `<item: price> * 2` — always worked,
+/// because the parser makes that an expression and the expression evaluator
+/// resolves member access properly. So the two halves of one statement
+/// disagreed about what `<item: price>` meant.
+///
+/// A specifier that names nothing on the value is an error, as it is for
+/// `Extract`, rather than quietly yielding the container.
+private func resolveObjectValue(
+    _ object: ObjectDescriptor,
+    context: ExecutionContext
+) throws -> any Sendable {
+    try context.resolveWithSpecifiers(object.base, specifiers: object.specifiers)
+}
+
 // MARK: - Compute Actions
 
 /// Computes a value from inputs
@@ -134,6 +156,10 @@ public struct ComputeAction: SynchronousAction {
               summary: "Set difference", op: Self.opDifference),
         .init(name: "union", inputTypes: [.list, .object], acceptsParameters: true,
               summary: "Set union", op: Self.opUnion),
+        .init(name: "symmetric-difference", inputTypes: [.list, .string, .object],
+              acceptsParameters: true,
+              summary: "Elements in exactly one of the two (ARO-0042 §3.7)",
+              op: Self.opSymmetricDifference),
         .init(name: "markdown", inputTypes: [.string], acceptsParameters: false,
               summary: "Render markdown to HTML", op: Self.opMarkdown),
         // Encoding / escaping primitives (GitLab #482)
@@ -179,6 +205,20 @@ public struct ComputeAction: SynchronousAction {
               acceptsParameters: false,
               summary: "A random element, or a random Int below a bound",
               op: Self.opRandom),
+        // Regex capture groups (ARO-0037 §7, GitLab #858). The pattern
+        // comes from the `by /…/` clause Split already owns, so one
+        // regex spelling covers both actions.
+        .init(name: "captures", inputTypes: [.string], acceptsParameters: true,
+              summary: "First regex match as a record of its capture groups; "
+                     + "by /pattern/flags", op: Self.opCaptures),
+        .init(name: "all-captures", inputTypes: [.string], acceptsParameters: true,
+              summary: "Every regex match, as a list of capture records; "
+                     + "by /pattern/flags", op: Self.opAllCaptures),
+        // Money (GitLab #517).
+        .init(name: "fixed", inputTypes: [.int, .double, .string],
+              acceptsParameters: true,
+              summary: "Round to a fixed number of decimal places "
+                     + "(2 by default); with { places: 3 }", op: Self.opFixed),
     ]
 
     /// Canonical computation name → implementation, derived from
@@ -201,9 +241,7 @@ public struct ComputeAction: SynchronousAction {
     ) throws -> any Sendable {
         try validatePreposition(object.preposition)
 
-        guard let input = context.resolveAny(object.base) else {
-            throw ActionError.undefinedVariable(object.base)
-        }
+        let input = try resolveObjectValue(object, context: context)
 
         // #326: name set comes from the registry. Markdown is a
         // built-in but explicitly *not* in `knownComputations` because
@@ -216,13 +254,23 @@ public struct ComputeAction: SynchronousAction {
             fallback: "identity"
         )
 
-        // Qualifier chain — e.g., "stats.sort|list.take" evaluated left-to-right
+        // Qualifier chain — `a|b` applied left-to-right (ARO-0019 §3.3,
+        // GitLab #492). Each stage descends the same ladder a lone
+        // qualifier does (plugin registry → date offset → built-in
+        // table), so mixed chains like `stats.sort|take` or `date|+1d`
+        // work, and an unknown stage names *itself*, not the whole
+        // chain. This used to hand the chain to `resolveChain`, which
+        // only knows plugin registrations — a chain of built-ins fell
+        // through and the whole string ("trim|uppercase") reached the
+        // computation lookup as one name.
         if computationName.contains("|") {
-            let chain = computationName.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
-            if let chainResult = try context.container.qualifierRegistry.resolveChain(chain, value: input) {
-                context.bind(result.base, value: chainResult)
-                return chainResult
+            // A streamed input folds or materializes stage by stage on
+            // the async path.
+            if input is any UnreadBody || input is AnyStreamingValue {
+                throw NeedsAsyncExecution()
             }
+            let value = try Self.applyChain(computationName, to: input, context: context)
+            return ResultTypeCoercion.coerce(value, to: result.asType)
         }
 
         // Plugin qualifier — synchronous when the qualifier registry is sync
@@ -276,9 +324,77 @@ public struct ComputeAction: SynchronousAction {
         if !result.specifiers.isEmpty {
             throw ActionError.unknownComputation(
                 name: computationName,
-                known: Self.knownComputationNames)
+                known: Self.knownComputationNames,
+                chain: nil)
         }
         return ResultTypeCoercion.coerce(input, to: result.asType)
+    }
+
+    // MARK: - Qualifier chains (ARO-0019 §3.3, GitLab #492)
+
+    /// The stages of a chain qualifier, in application order.
+    ///
+    /// An empty stage (`trim|`, `a||b`) is an error rather than a
+    /// silently dropped element — the written form does not say what
+    /// the author meant, and guessing is how #486's silent
+    /// pass-through went unnoticed.
+    static func chainStages(of chainName: String) throws -> [String] {
+        let stages = chainName.split(separator: "|", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard stages.allSatisfy({ !$0.isEmpty }) else {
+            throw ActionError.runtimeError(
+                "Empty stage in Compute qualifier chain '\(chainName)' — "
+                + "every '|' needs a qualifier on both sides, e.g. 'trim|uppercase'")
+        }
+        return stages
+    }
+
+    /// Applies a chain of qualifiers left-to-right; each stage's
+    /// output is the next stage's input.
+    static func applyChain(
+        _ chainName: String,
+        to input: any Sendable,
+        context: ExecutionContext
+    ) throws -> any Sendable {
+        var current: any Sendable = input
+        for stage in try chainStages(of: chainName) {
+            current = try applyStage(stage, to: current, chain: chainName, context: context)
+        }
+        return current
+    }
+
+    /// One stage of a chain, through the same resolution ladder a lone
+    /// qualifier descends: plugin registry, then date offset, then the
+    /// built-in table. The namespace stays closed (GitLab #486): a
+    /// stage that resolves to nothing is an error naming the stage,
+    /// with the chain it sat in for context.
+    ///
+    /// The statement's `with` clause is shared across the chain (the
+    /// same rule `QualifierRegistry.resolveChain` applies to plugin
+    /// chains): built-in stages read `_with_` from the context
+    /// themselves, plugin stages receive it explicitly.
+    static func applyStage(
+        _ name: String,
+        to value: any Sendable,
+        chain: String,
+        context: ExecutionContext
+    ) throws -> any Sendable {
+        let withParams = context.resolveAny("_with_") as? [String: any Sendable]
+        if let pluginResult = try context.container.qualifierRegistry.resolve(
+            name, value: value, withParams: withParams) {
+            return pluginResult
+        }
+        if DateOffset.isOffsetPattern(name) {
+            return try ComputeAction().computeDateOffset(
+                input: value, offsetPattern: name, context: context)
+        }
+        if let op = computations[name.lowercased()] {
+            return try op(value, context)
+        }
+        throw ActionError.unknownComputation(
+            name: name,
+            known: knownComputationNames,
+            chain: chain)
     }
 
     // MARK: - #326: extracted computation implementations
@@ -404,6 +520,102 @@ public struct ComputeAction: SynchronousAction {
         }
         let replacement = config["replace"] as? String ?? ""
         return text.replacingOccurrences(of: find, with: replacement)
+    }
+
+    // MARK: - Regex capture groups (ARO-0037 §7, GitLab #858)
+
+    /// The `by /pattern/flags` clause, as a compiled regex.
+    ///
+    /// Shared with `Split`, which binds the same two framework variables —
+    /// there is one regex spelling in the language and this is it.
+    private static func byClauseRegex(_ context: ExecutionContext,
+                                      qualifier: String) throws -> NSRegularExpression {
+        guard let pattern = context.resolveAny("_by_pattern_") as? String else {
+            throw ActionError.missingRequiredField(
+                "\(qualifier) requires a pattern: by /(?<name>…)/"
+            )
+        }
+        let flags = (context.resolveAny("_by_flags_") as? String) ?? ""
+        var options: NSRegularExpression.Options = []
+        if flags.contains("i") { options.insert(.caseInsensitive) }
+        if flags.contains("s") { options.insert(.dotMatchesLineSeparators) }
+        if flags.contains("m") { options.insert(.anchorsMatchLines) }
+        // Built directly rather than through `RegexCache`: on this branch the
+        // cache vends a native `Regex`, while the capture-group readers below
+        // are written against `NSTextCheckingResult` (named/numbered ranges),
+        // which `Regex<AnyRegexOutput>` does not offer the same way. This file
+        // still imports full Foundation, so this compiles; porting the capture
+        // readers is part of finishing the Foundation removal, not of this merge.
+        return try NSRegularExpression(pattern: pattern, options: options)
+    }
+
+    /// One match as a record: the whole match under `match`, each named group
+    /// under its name, each numbered group under its number as a string.
+    ///
+    /// A group that took part in no match is absent rather than empty — the
+    /// difference between "matched nothing" and "did not participate" is the
+    /// one a caller needs, and an absent key is how ARO says the latter.
+    private static func captureRecord(_ match: NSTextCheckingResult,
+                                      in text: String,
+                                      names: [String]) -> [String: any Sendable] {
+        var record: [String: any Sendable] = [:]
+        if let whole = Range(match.range, in: text) {
+            record["match"] = String(text[whole])
+        }
+        for index in 1..<match.numberOfRanges {
+            guard let range = Range(match.range(at: index), in: text) else { continue }
+            record["\(index)"] = String(text[range])
+        }
+        for name in names {
+            guard let range = Range(match.range(withName: name), in: text) else { continue }
+            record[name] = String(text[range])
+        }
+        return record
+    }
+
+    /// Named groups in a pattern, in source order.
+    ///
+    /// `NSRegularExpression` will hand back a range for a name it knows, but
+    /// will not enumerate the names — so they are read off the pattern.
+    private static func groupNames(in pattern: String) -> [String] {
+        guard let finder = try? NSRegularExpression(pattern: "\\(\\?<([A-Za-z_][A-Za-z0-9_]*)>") else {
+            return []
+        }
+        let range = NSRange(pattern.startIndex..., in: pattern)
+        return finder.matches(in: pattern, range: range).compactMap { match in
+            guard let r = Range(match.range(at: 1), in: pattern) else { return nil }
+            return String(pattern[r])
+        }
+    }
+
+    /// `Compute the <parts: captures> from the <line> by /(?<k>\w+)=(?<v>.*)/.`
+    ///
+    /// Binds the first match's capture groups. **A non-match binds an empty
+    /// record**, it does not fail — the same call ARO-0006 makes for a
+    /// `Retrieve` that matches nothing (GitLab #835): finding nothing is an
+    /// answer, and the program guards on it.
+    private static func opCaptures(_ input: any Sendable,
+                                   _ context: ExecutionContext) throws -> any Sendable {
+        let text = asText(input)
+        let regex = try byClauseRegex(context, qualifier: "captures")
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = regex.firstMatch(in: text, range: range) else {
+            return [String: any Sendable]()
+        }
+        return captureRecord(match, in: text, names: groupNames(in: regex.pattern))
+    }
+
+    /// Every match, as a list of the records `captures` binds.
+    /// No match binds an empty list, for the same reason.
+    private static func opAllCaptures(_ input: any Sendable,
+                                      _ context: ExecutionContext) throws -> any Sendable {
+        let text = asText(input)
+        let regex = try byClauseRegex(context, qualifier: "all-captures")
+        let range = NSRange(text.startIndex..., in: text)
+        let names = groupNames(in: regex.pattern)
+        return regex.matches(in: text, range: range).map {
+            captureRecord($0, in: text, names: names) as any Sendable
+        }
     }
 
     // MARK: - Collection / text primitives (GitLab #486)
@@ -593,6 +805,59 @@ public struct ComputeAction: SynchronousAction {
             variable: "random")
     }
 
+    /// A number rounded to a fixed number of decimal places — money,
+    /// without the IEEE noise (GitLab #517).
+    ///
+    /// Console output already absorbs binary artifacts: 15 significant
+    /// digits turns `19.99 * 5` into `99.95` for a human reader
+    /// (`AroNumberFormatting`). Files do not, and must not — `Write` and
+    /// HTTP bodies serialize at full precision, so a data product built
+    /// from float arithmetic ships `99.94999999999999` in its revenue
+    /// column and the analyst who opens it has a question.
+    ///
+    /// The fix is to make the *value* the one a person would write, not
+    /// to prettify it on the way out. Rounding through the decimal
+    /// rendering (`%.2f`, then parsed back) yields the `Double` nearest
+    /// to `99.95`, which every downstream path — JSON, CSV, console,
+    /// further arithmetic — then agrees about.
+    ///
+    /// The result stays numeric. Returning a string would render
+    /// correctly and then quote itself into a JSON data product, which
+    /// is a different wrong answer.
+    private static func opFixed(_ input: any Sendable, _ context: ExecutionContext) throws -> any Sendable {
+        var places = 2
+        if let config = context.resolveAny("_with_") as? [String: any Sendable] {
+            if let p = config["places"] as? Int { places = p }
+            else if let p = config["places"] as? Double { places = Int(p) }
+        } else if let p = context.resolveAny("_with_") as? Int {
+            // `with 3` — the bare form reads fine for one obvious parameter.
+            places = p
+        } else if let p = context.resolveAny("_with_") as? Double {
+            places = Int(p)
+        }
+        guard places >= 0, places <= 15 else {
+            throw ActionError.validationFailed(
+                "fixed expects 0…15 decimal places, got \(places)")
+        }
+
+        let value: Double
+        if let d = input as? Double { value = d }
+        else if let i = input as? Int { value = Double(i) }
+        else if let s = input as? String, let d = Double(s) { value = d }
+        else {
+            throw ActionError.typeMismatch(
+                expected: "Number", actual: String(describing: type(of: input)),
+                variable: "fixed")
+        }
+        // NaN and the infinities have no fixed-point form; passing them
+        // through beats inventing one.
+        guard value.isFinite else { return value }
+        guard let rounded = Double(String(format: "%.\(places)f", value)) else {
+            return value
+        }
+        return rounded
+    }
+
     private static func opClip(_ input: any Sendable, _ context: ExecutionContext) throws -> any Sendable {
         let str = input as? String ?? String(describing: input)
         var width = 80
@@ -624,9 +889,34 @@ public struct ComputeAction: SynchronousAction {
         guard let date = ComputeAction().getARODate(from: input) else {
             throw ActionError.typeMismatch(expected: "ARODate or ISO 8601 String", actual: String(describing: type(of: input)))
         }
-        let pattern = context.resolveAny("_expression_") as? String ?? DateFormatPattern.fullDate
+        // The pattern comes from the statement's `with` clause:
+        //
+        //     Compute the <f: format> from <date> with "dd.MM.yyyy".
+        //
+        // It used to be read from `_expression_`, which is the *object* —
+        // `<date>` — so the `as? String` cast failed and every call silently
+        // fell back to `fullDate`. Whatever pattern you asked for, you got
+        // "January 15, 2026", with no diagnostic (GitLab #577). `opDistance`
+        // reads `_to_` and `opIntersect` reads `_with_`; this one was the
+        // outlier.
+        //
+        // `_with_` and `_literal_` are both consulted because a bare string
+        // literal and an object literal land in different slots, and
+        // `_expression_` is kept last so a pattern that did arrive there
+        // still works.
+        let pattern = Self.formatPattern(from: context) ?? DateFormatPattern.fullDate
         let dateService = context.service(DateService.self) ?? DefaultDateService()
         return dateService.format(date, pattern: pattern)
+    }
+
+    /// The date pattern a `format` statement asked for, if it asked for one.
+    private static func formatPattern(from context: ExecutionContext) -> String? {
+        for slot in ["_with_", "_literal_", "_expression_"] {
+            if let pattern = context.resolveAny(slot) as? String, !pattern.isEmpty {
+                return pattern
+            }
+        }
+        return nil
     }
 
     private static func opDistance(_ input: any Sendable, _ context: ExecutionContext) throws -> any Sendable {
@@ -663,6 +953,28 @@ public struct ComputeAction: SynchronousAction {
         return try ComputeAction().computeUnion(input, with: secondOperand)
     }
 
+    /// Everything in exactly one of the two (ARO-0042 §3.7, GitLab #864).
+    ///
+    /// Written as two differences and a union until this existed — three
+    /// statements and two intermediate bindings for one question, which is
+    /// "what changed".
+    private static func opSymmetricDifference(_ input: any Sendable,
+                                              _ context: ExecutionContext) throws -> any Sendable {
+        guard let secondOperand = context.resolveAny("_with_") else {
+            throw ActionError.missingRequiredField(
+                field: "a 'with' clause", action: "Compute symmetric-difference")
+        }
+        let helper = ComputeAction()
+        // (A - B) ∪ (B - A), built from the operations ARO-0042 already
+        // defines, so it inherits their per-type behaviour exactly: multiset
+        // for lists, character-wise for strings, deep for objects. Defining it
+        // independently would be a second answer to "what does difference mean
+        // for an object", and one of the two would drift.
+        let onlyInA = try helper.computeDifference(input, minus: secondOperand)
+        let onlyInB = try helper.computeDifference(secondOperand, minus: input)
+        return try helper.computeUnion(onlyInA, with: onlyInB)
+    }
+
     /// Built-in markdown → HTML so apps don't need a plugin for
     /// routine CMS-style content. Subset is intentionally small
     /// (ATX headings, paragraphs, fenced code, **bold**, *italic*,
@@ -689,9 +1001,7 @@ public struct ComputeAction: SynchronousAction {
         }
 
         try validatePreposition(object.preposition)
-        guard let input = context.resolveAny(object.base) else {
-            throw ActionError.undefinedVariable(object.base)
-        }
+        let input = try resolveObjectValue(object, context: context)
         // Fold over an unread body without building it (GitLab #477).
         // The bytes go past once; the digest, the count or the lines come out
         // the other side, and the body's size never becomes the process's.
@@ -707,10 +1017,40 @@ public struct ComputeAction: SynchronousAction {
             return try await fold.apply(to: chunks)
         }
 
+        // Qualifier chain over a streamed input (GitLab #492). A stage
+        // that can fold folds (`lines` over an unread body stays a
+        // chunk at a time); a stage that needs the value materializes
+        // exactly what the previous stage produced, then the chain
+        // continues through the ordinary ladder. `lines|length` over a
+        // body therefore counts lines without the body ever being one
+        // value in memory.
+        if asyncComputationName.contains("|") {
+            var current: any Sendable = input
+            for stage in try Self.chainStages(of: asyncComputationName) {
+                if let body = current as? any UnreadBody,
+                   let fold = BodyFold.forQualifier(stage) {
+                    let statement = "Compute the <\(result.fullName)> from the <\(object.fullName)>"
+                    current = try await fold.apply(to: body.chunkStream(consumer: statement))
+                    continue
+                }
+                if let streaming = current as? AnyStreamingValue {
+                    current = try await streaming.materialize()
+                }
+                current = try Self.applyStage(
+                    stage, to: current, chain: asyncComputationName, context: context)
+            }
+            return ResultTypeCoercion.coerce(current, to: result.asType)
+        }
+
         // ARO-0051: Streaming count — materialize and rebind
         if let anyStreaming = input as? AnyStreamingValue {
             let materialized = try await anyStreaming.materialize()
-            context.bind(object.base, value: materialized, allowRebind: true)
+            // Only when the object *is* the base. With specifiers the value is
+            // a field of it, and rebinding the base to its own field would
+            // replace the record with one of its members.
+            if object.specifiers.isEmpty {
+                context.bind(object.base, value: materialized, allowRebind: true)
+            }
             return materialized.count
         }
 
@@ -1349,7 +1689,9 @@ public struct CreateAction: ActionImplementation {
         } else if let literal = context.resolveAny("_literal_") {
             sourceValue = literal
         } else {
-            sourceValue = context.resolveAny(object.base)
+            // `<record: field>` means the field (GitLab #594), the same as it
+            // does on the expression side of the very same statement.
+            sourceValue = try resolveObjectValue(object, context: context)
         }
 
         if let value = sourceValue {
@@ -1442,204 +1784,6 @@ public struct CreateAction: ActionImplementation {
     }
 }
 
-/// Updates an existing entity
-public struct UpdateAction: SynchronousAction {
-    public static let role: ActionRole = .own
-    public static let verbs: Set<String> = ["update", "modify", "change", "set", "configure"]
-    public static let validPrepositions: Set<Preposition> = [.with, .to, .for, .from]
-
-    public init() {}
-
-    public func executeSynchronously(
-        result: ResultDescriptor,
-        object: ObjectDescriptor,
-        context: ExecutionContext
-    ) throws -> any Sendable {
-        try validatePreposition(object.preposition)
-
-        // Repository configuration path needs async — fall back to Task path
-        if InMemoryRepositoryStorage.isRepositoryName(result.base), result.specifiers.first != nil {
-            throw NeedsAsyncExecution()
-        }
-
-        // `Configure the <http-server: max-body> with "1MB".` (ARO-0035,
-        // GitLab #477). The default ceiling for routes whose contract declares
-        // no `x-aro-max-body`; a route's own declaration still wins, because a
-        // limit belongs with the route it protects.
-        if result.base == "http-server", let setting = result.specifiers.first {
-            let raw = context.resolveAny("_literal_")
-                ?? context.resolveAny(object.base)
-                ?? object.base
-            if let bytes = Self.bodyLimitBytes(from: raw) {
-                switch setting {
-                case "max-body", "max-request-body", "maxBody":
-                    RuntimeDefaults.maxMaterializedBody = bytes
-                    return ["max-body": bytes] as [String: any Sendable]
-                default:
-                    break
-                }
-            } else if setting.hasPrefix("max-body") || setting == "max-request-body" {
-                throw ActionError.invalidInput(
-                    "Configure the <http-server: \(setting)>: a size like \"1MB\", "
-                    + "\"512KB\", or a byte count",
-                    received: String(describing: raw))
-            }
-        }
-
-        // For "configure" verb, allow creating new configuration if it doesn't exist
-        // This enables: <Configure> the <validation: timeout> with <value>.
-        let entity: any Sendable
-        if let existingEntity = context.resolveAny(result.base) {
-            entity = existingEntity
-        } else {
-            // Create empty dictionary for new configuration
-            entity = [String: any Sendable]()
-        }
-
-        // Get update value - check _literal_ first (for "draft"), then resolve from object
-        let updateValue: any Sendable
-        if let literal = context.resolveAny("_literal_") {
-            updateValue = literal
-        } else if let resolved = context.resolveAny(object.base) {
-            // If object has specifiers, extract the nested property
-            if !object.specifiers.isEmpty {
-                if let dict = resolved as? [String: any Sendable] {
-                    // Extract nested property from the source object
-                    var current: any Sendable = dict
-                    for specifier in object.specifiers {
-                        if let currentDict = current as? [String: any Sendable],
-                           let nested = currentDict[specifier] {
-                            current = nested
-                        } else {
-                            throw ActionError.propertyNotFound(property: specifier, on: object.base)
-                        }
-                    }
-                    updateValue = current
-                } else {
-                    throw ActionError.propertyNotFound(property: object.specifiers.first ?? "", on: object.base)
-                }
-            } else {
-                updateValue = resolved
-            }
-        } else {
-            // Treat as literal value
-            updateValue = object.base
-        }
-
-        // Check if we're updating a specific field (e.g., <order: status>)
-        if let fieldName = result.specifiers.first {
-            // Update specific field in the entity
-            var updatedEntity: [String: any Sendable]
-
-            if let dict = entity as? [String: any Sendable] {
-                updatedEntity = dict
-            } else if let dict = entity as? [String: Any] {
-                // Convert to Sendable dictionary
-                updatedEntity = [:]
-                for (key, value) in dict {
-                    updatedEntity[key] = convertToSendable(value)
-                }
-            } else {
-                // Create dictionary from entity using reflection
-                updatedEntity = [:]
-                let mirror = Mirror(reflecting: entity)
-                for child in mirror.children {
-                    if let label = child.label {
-                        updatedEntity[label] = convertToSendable(child.value)
-                    }
-                }
-            }
-
-            // Update the field
-            updatedEntity[fieldName] = updateValue
-
-            // Bind the updated entity with allowRebind: true
-            // Update action is allowed to rebind for state transitions
-            context.bind(result.base, value: updatedEntity, allowRebind: true)
-            return updatedEntity
-        }
-
-        // No field specifier - merge updates into entity or replace
-        if let entityDict = entity as? [String: any Sendable],
-           let updateDict = updateValue as? [String: any Sendable] {
-            var merged = entityDict
-            for (key, value) in updateDict {
-                merged[key] = value
-            }
-            context.bind(result.base, value: merged, allowRebind: true)
-            return merged
-        }
-
-        // Fallback: return the update value
-        return updateValue
-    }
-
-    /// Override to handle the repository-configuration path that needs `await`.
-    public func execute(
-        result: ResultDescriptor,
-        object: ObjectDescriptor,
-        context: ExecutionContext
-    ) async throws -> any Sendable {
-        do {
-            return try executeSynchronously(result: result, object: object, context: context)
-        } catch is NeedsAsyncExecution {
-            // Fall through to async repository-configuration path
-        }
-
-        // Repository configuration: Configure the <repo: ttl> with <value>.
-        try validatePreposition(object.preposition)
-        let entity: any Sendable = context.resolveAny(result.base) ?? [String: any Sendable]()
-
-        let updateValue: any Sendable
-        if let literal = context.resolveAny("_literal_") {
-            updateValue = literal
-        } else if let resolved = context.resolveAny(object.base) {
-            updateValue = resolved
-        } else {
-            updateValue = object.base
-        }
-
-        guard let fieldName = result.specifiers.first else { return entity }
-        let storage = context.service(RepositoryStorageService.self) ?? context.container.repositoryStorage
-
-        var currentTTL: TimeInterval? = nil
-        var currentMaxSize: Int? = nil
-        if let existing = context.resolveAny(result.base) as? [String: any Sendable] {
-            if let t = existing["ttl"] as? TimeInterval { currentTTL = t }
-            else if let t = existing["ttl"] as? Double { currentTTL = t }
-            else if let t = existing["ttl"] as? Int { currentTTL = TimeInterval(t) }
-            if let m = existing["maxSize"] as? Int { currentMaxSize = m }
-            else if let m = existing["maxSize"] as? Double { currentMaxSize = Int(m) }
-        }
-        switch fieldName {
-        case "ttl":
-            if let v = updateValue as? Double { currentTTL = v }
-            else if let v = updateValue as? Int { currentTTL = TimeInterval(v) }
-        case "maxSize":
-            if let v = updateValue as? Int { currentMaxSize = v }
-            else if let v = updateValue as? Double { currentMaxSize = Int(v) }
-        default: break
-        }
-        await storage.configure(repository: result.base, ttl: currentTTL, maxSize: currentMaxSize)
-        var configDict = context.resolveAny(result.base) as? [String: any Sendable] ?? [:]
-        configDict[fieldName] = updateValue
-        context.bind(result.base, value: configDict, allowRebind: true)
-        return configDict
-    }
-
-    private func convertToSendable(_ value: Any) -> any Sendable {
-        SendableConverter.fromJSON(value)
-    }
-
-    /// A body limit written as `"1MB"`, `"512KB"` or a plain byte count.
-    static func bodyLimitBytes(from value: any Sendable) -> Int? {
-        if let text = value as? String { return ByteSize.parse(text) }
-        if let number = value as? Int, number > 0 { return number }
-        if let number = value as? Double, number > 0 { return Int(number) }
-        return nil
-    }
-}
-
 // MARK: - Supporting Types
 
 /// Result of a validation operation
@@ -1655,40 +1799,12 @@ public struct ValidationResult: Sendable, Equatable {
     }
 }
 
-/// Result of a comparison operation
-public struct ComparisonResult: Sendable, Equatable {
-    public let matches: Bool
-    public let result: ComparisonOutcome
-
-    public init(matches: Bool, result: ComparisonOutcome) {
-        self.matches = matches
-        self.result = result
-    }
-}
-
 /// Outcome of a comparison
 public enum ComparisonOutcome: String, Sendable {
     case equal
     case notEqual
     case less
     case greater
-}
-
-/// Entity created by CreateAction
-public struct CreatedEntity: Sendable {
-    public let type: String
-    public let data: [String: any Sendable]
-
-    public init(type: String, data: [String: any Sendable]) {
-        self.type = type
-        self.data = data
-    }
-}
-
-extension CreatedEntity: Equatable {
-    public static func == (lhs: CreatedEntity, rhs: CreatedEntity) -> Bool {
-        lhs.type == rhs.type
-    }
 }
 
 // MARK: - Additional OWN Actions (ARO-0001)
@@ -1699,7 +1815,7 @@ extension CreatedEntity: Equatable {
 public struct SortAction: ActionImplementation {
     public static let role: ActionRole = .own
     public static let verbs: Set<String> = ["sort", "order", "arrange"]
-    public static let validPrepositions: Set<Preposition> = [.for, .with]
+    public static let validPrepositions: Set<Preposition> = [.for, .with, .from]
 
     public init() {}
 
@@ -1715,10 +1831,28 @@ public struct SortAction: ActionImplementation {
             throw ActionError.undefinedVariable(object.base)
         }
 
-        // Sort order from result specifiers or base (for backward compatibility)
+        // Sort order: trailing `by <field> descending` (ARO-0002
+        // §Ordering) wins over the result qualifier form
+        // `<sorted: descending>`; both default ascending.
         let knownOrders: Set<String> = ["ascending", "descending"]
-        let order = resolveOperationName(from: result, knownOperations: knownOrders, fallback: "ascending")
+        let qualifierOrder = resolveOperationName(from: result, knownOperations: knownOrders, fallback: "ascending")
+        let order = (context.resolveAny("_by_order_") as? String) ?? qualifierOrder
         let ascending = order.lowercased() != "descending"
+
+        // Field-based sort (GitLab #491), both spellings:
+        //     Sort the <sorted> from the <users> by "score".
+        //     Sort the <sorted> from the <users> by <score>.
+        // The string form arrives as `_by_field_` (the channel Group
+        // uses). The angle form arrives as `_by_var_`: a bound string
+        // variable names the field dynamically, an unbound name IS the
+        // field — that is what ARO-0002's `by <name>` means.
+        if let byField = context.resolveAny("_by_field_") as? String {
+            return try Self.sortRecords(collection, by: byField, ascending: ascending)
+        }
+        if let byVar = context.resolveAny("_by_var_") as? String {
+            let field = (context.resolveAny(byVar) as? String) ?? byVar
+            return try Self.sortRecords(collection, by: field, ascending: ascending)
+        }
 
         // `Array(...)` around the descending branch is load-bearing
         // (GitLab #466): `sorted().reversed()` is a lazy
@@ -1759,8 +1893,98 @@ public struct SortAction: ActionImplementation {
             }
         }
 
-        // Return original if not sortable
-        return collection
+        // A record list without `by` reads as "sort these somehow" —
+        // there is no natural order on records, so say what would work.
+        if let array = collection as? [any Sendable],
+           array.contains(where: { $0 is [String: any Sendable] }) {
+            throw ActionError.validationFailed(
+                "Sort: a record list needs a field to sort by — add `by \"<field>\"` (GitLab #491)."
+            )
+        }
+
+        // Anything else used to be returned untouched, which made an
+        // `aro check`-green program compute wrong results (GitLab #491).
+        // A silent no-op is the worst failure mode; name the contract.
+        throw ActionError.validationFailed(
+            "Sort: '\(object.base)' is not sortable — expected a list of strings, "
+            + "numbers, or records (records need `by \"<field>\"`), got \(type(of: collection))."
+        )
+    }
+
+    /// Sorts a list of records by one field's value (GitLab #491).
+    ///
+    /// Field values must be uniformly comparable: all numeric (Int and
+    /// Double may mix) or all strings. A missing field or a mixed/other
+    /// type is an error, never a silent pass-through — that is the
+    /// failure mode this exists to remove.
+    public static func sortRecords(_ collection: any Sendable, by field: String, ascending: Bool) throws -> any Sendable {
+        guard let array = collection as? [any Sendable] else {
+            throw ActionError.validationFailed(
+                "Sort by \"\(field)\": expected a list of records, got \(type(of: collection))."
+            )
+        }
+
+        var keyed: [(key: SortKey, element: any Sendable)] = []
+        keyed.reserveCapacity(array.count)
+        for (index, element) in array.enumerated() {
+            guard let record = element as? [String: any Sendable] else {
+                throw ActionError.validationFailed(
+                    "Sort by \"\(field)\": element \(index + 1) is not a record (got \(type(of: element)))."
+                )
+            }
+            guard let value = record[field] else {
+                let available = record.keys.sorted().joined(separator: ", ")
+                throw ActionError.validationFailed(
+                    "Sort by \"\(field)\": record \(index + 1) has no field '\(field)' (fields: \(available))."
+                )
+            }
+            switch value {
+            case let number as Int:
+                keyed.append((.number(Double(number)), element))
+            case let number as Double:
+                keyed.append((.number(number), element))
+            case let text as String:
+                keyed.append((.text(text), element))
+            default:
+                throw ActionError.validationFailed(
+                    "Sort by \"\(field)\": record \(index + 1) holds a \(type(of: value)) — "
+                    + "only numbers and strings order."
+                )
+            }
+        }
+
+        let allNumbers = keyed.allSatisfy { if case .number = $0.key { return true } else { return false } }
+        let allTexts = keyed.allSatisfy { if case .text = $0.key { return true } else { return false } }
+        guard allNumbers || allTexts else {
+            throw ActionError.validationFailed(
+                "Sort by \"\(field)\": values mix numbers and strings, which do not order against each other."
+            )
+        }
+
+        // `enumerated` + index tiebreak keeps the sort stable — equal
+        // keys preserve input order, which record lists rely on.
+        let sorted = keyed.enumerated().sorted { lhs, rhs in
+            if lhs.element.key == rhs.element.key { return lhs.offset < rhs.offset }
+            return ascending
+                ? lhs.element.key < rhs.element.key
+                : rhs.element.key < lhs.element.key
+        }
+        return sorted.map { $0.element.element }
+    }
+
+    private enum SortKey: Comparable {
+        case number(Double)
+        case text(String)
+
+        static func < (lhs: SortKey, rhs: SortKey) -> Bool {
+            switch (lhs, rhs) {
+            case (.number(let l), .number(let r)): return l < r
+            case (.text(let l), .text(let r)): return l < r
+            // Unreachable: execute() rejects mixed key types first.
+            case (.number, .text): return true
+            case (.text, .number): return false
+            }
+        }
     }
 }
 
@@ -1979,12 +2203,15 @@ public struct MergeAction: ActionImplementation {
 /// - Dictionaries: removes the key
 /// - Arrays: removes by index
 /// - Repositories: removes items matching the where clause
+/// - Files and directories: removes the item at the path (ARO-0036 §7)
 ///
 /// ## Examples
 /// ```
 /// <Delete> the <key> from the <dictionary>.
 /// <Delete> the <0> from the <array>.
 /// <Delete> the <user> from the <user-repository> where id = <userId>.
+/// <Delete> the <gone> from "./scratch.txt".
+/// <Delete> the <gone> from the <file: "./scratch.txt">.
 /// ```
 public struct DeleteAction: ActionImplementation {
     public static let role: ActionRole = .own
@@ -2011,9 +2238,30 @@ public struct DeleteAction: ActionImplementation {
             )
         }
 
+        // File deletion via qualified object (ARO-0036 §7, GitLab #493):
+        // `from the <file: path>` / `from the <directory: path>` carry the
+        // path in the qualifier, like every other ARO-0036 action.
+        if targetName == "file" || targetName == "directory" {
+            let path = try context.resolveString(
+                base: object.base,
+                specifiers: object.specifiers,
+                excluding: ["file", "directory"],
+                field: "a file or directory path",
+                action: "Delete"
+            )
+            return try await deleteFile(at: path, resultName: result.base, context: context)
+        }
+
         // Get the source containing the item to delete
         guard let source = context.resolveAny(targetName) else {
             throw ActionError.undefinedVariable(targetName)
+        }
+
+        // A string object is a path (GitLab #493): `Delete the <gone> from
+        // "./f.txt"` arrives here as an `_expression_` binding, and a string
+        // variable behaves the same way Write's and Read's path objects do.
+        if let path = source as? String {
+            return try await deleteFile(at: path, resultName: result.base, context: context)
         }
 
         // Key to delete from result specifiers
@@ -2031,10 +2279,32 @@ public struct DeleteAction: ActionImplementation {
             return array
         }
 
-        // Emit delete event
-        context.emit(DataDeletedEvent(target: result.base, source: targetName))
+        // No recognized target. Answering ok while deleting nothing is the
+        // failure GitLab #493 exists to prevent — a destructive-sounding
+        // statement must delete or error, never silently succeed.
+        throw ActionError.typeMismatch(
+            expected: "a repository, dictionary, array, or file path",
+            actual: "\(type(of: source))",
+            variable: targetName
+        )
+    }
 
-        return DeleteResult(target: result.base, success: true)
+    /// Delete the file or directory at `path` via the file system service.
+    ///
+    /// A missing path is a hard error (FileSystemError.fileNotFound), matching
+    /// Copy and Move on a missing source (ARO-0006): rerunning a delete fails
+    /// loudly instead of pretending the file was just removed (GitLab #493).
+    /// Directories are removed recursively; the service publishes
+    /// FileDeletedEvent on success.
+    private func deleteFile(at path: String, resultName: String,
+                            context: ExecutionContext) async throws -> any Sendable {
+        guard let fileService = context.service(FileSystemService.self) else {
+            throw ActionError.missingService("FileSystemService")
+        }
+        try await fileService.delete(path: path)
+        let outcome = DeleteResult(target: path, success: true, count: 1)
+        context.bind(resultName, value: outcome.asDictionary, allowRebind: true)
+        return outcome.asDictionary
     }
 
     private func deleteFromRepository(
@@ -2042,6 +2312,17 @@ public struct DeleteAction: ActionImplementation {
         repositoryName: String,
         context: ExecutionContext
     ) async throws -> any Sendable {
+        // GitLab #498: a compound where (and/or chaining) has no
+        // single-field delete path in storage — and treating it as "no
+        // where clause" would fall through to clearing the entire
+        // repository. `aro check` rejects the shape; this guard covers
+        // programs that reach the runtime without the analyzer.
+        if context.resolveAny("_where_tree_") != nil {
+            throw ActionError.missingRequiredField(
+                field: "a single-predicate 'where' clause — and/or chaining is not supported for Delete",
+                action: "Delete from \(repositoryName)")
+        }
+
         // Check for where clause (bound by FeatureSetExecutor)
         let whereField: String? = context.resolve("_where_field_")
         let whereValue = context.resolveAny("_where_value_")
@@ -2049,11 +2330,14 @@ public struct DeleteAction: ActionImplementation {
         // If no where clause, clear the entire repository
         // This supports: <Clear> the <all> from the <message-repository>.
         if whereField == nil || whereValue == nil {
-            if let storage = context.service(RepositoryStorageService.self) {
-                await storage.clear(repository: repositoryName, businessActivity: context.businessActivity)
-            } else {
-                await context.container.repositoryStorage.clear(repository: repositoryName, businessActivity: context.businessActivity)
-            }
+            let storage = context.service(RepositoryStorageService.self)
+                ?? context.container.repositoryStorage
+            // Counted before the clear, because afterwards there is nothing to
+            // count and "cleared 0" would be indistinguishable from "cleared
+            // everything" — which is the distinction GitLab #866 is about.
+            let cleared = await storage.retrieve(
+                from: repositoryName, businessActivity: context.businessActivity).count
+            await storage.clear(repository: repositoryName, businessActivity: context.businessActivity)
             // Emit repository cleared event
             context.emit(RepositoryChangedEvent(
                 repositoryName: repositoryName,
@@ -2062,7 +2346,9 @@ public struct DeleteAction: ActionImplementation {
                 newValue: nil,
                 oldValue: nil
             ))
-            return DeleteResult(target: result.base, success: true)
+            let outcome = DeleteResult(target: result.base, success: true, count: cleared)
+            context.bind(result.base, value: outcome.asDictionary, allowRebind: true)
+            return outcome.asDictionary
         }
 
         guard let field = whereField, let matchValue = whereValue else {
@@ -2109,21 +2395,66 @@ public struct DeleteAction: ActionImplementation {
         // Emit legacy delete event
         context.emit(DataDeletedEvent(target: result.base, source: repositoryName))
 
-        // Bind the deleted items to the result variable
-        if deleteResult.deletedItems.count == 1 {
-            context.bind(result.base, value: deleteResult.deletedItems[0])
-        } else {
-            context.bind(result.base, value: deleteResult.deletedItems)
-        }
+        // Bind the record the statement's result names. The rows used to be
+        // bound here and then overwritten by the returned struct, so `<gone>`
+        // held a `DeleteResult` with nothing an ARO program could read
+        // (GitLab #866). They are a field of the record now:
+        //
+        //   <gone: count>    how many rows went — 0 when nothing matched
+        //   <gone: deleted>  the rows themselves
+        //
+        // A `where` that matches exactly one row still puts that row in
+        // `deleted` as a one-element list, rather than as the row: a result
+        // whose shape depends on how many things it found is the trap
+        // ARO-0038's indexing rules already exist to avoid.
+        let outcome = DeleteResult(
+            target: result.base,
+            success: deleteResult.count > 0,
+            count: deleteResult.count,
+            deleted: deleteResult.deletedItems
+        )
+        context.bind(result.base, value: outcome.asDictionary, allowRebind: true)
 
-        return DeleteResult(target: result.base, success: deleteResult.count > 0)
+        return outcome.asDictionary
     }
 }
 
-/// Result of a delete operation
+/// Result of a delete operation.
+///
+/// `count` and `deleted` exist because the struct alone had nothing an ARO
+/// program could read (GitLab #866): `Delete the <gone> from the
+/// <orders-repository> where <id> is <id>.` bound `<gone>`, and a handler
+/// could not report "deleted 3" or tell a delete that matched nothing from one
+/// that matched.
 public struct DeleteResult: Sendable, Equatable {
     public let target: String
     public let success: Bool
+    /// How many entries were removed. `0` for a delete that matched nothing.
+    public let count: Int
+    /// The removed entries, where the operation had them to hand.
+    ///
+    /// A repository delete already holds the rows — storage returns them so
+    /// the change events can carry each one — so passing them on costs
+    /// nothing that was not already paid for. Clearing a whole repository
+    /// does not hold them, and says so by leaving this empty rather than by
+    /// reading the repository back first.
+    public let deleted: [any Sendable]
+
+    public init(target: String, success: Bool, count: Int = 0, deleted: [any Sendable] = []) {
+        self.target = target
+        self.success = success
+        self.count = count
+        self.deleted = deleted
+    }
+
+    public static func == (lhs: DeleteResult, rhs: DeleteResult) -> Bool {
+        lhs.target == rhs.target && lhs.success == rhs.success && lhs.count == rhs.count
+    }
+
+    /// What an ARO program reads off the statement's result.
+    public var asDictionary: [String: any Sendable] {
+        ["target": target, "success": success, "count": count, "deleted": deleted]
+    }
 }
 
 /// Event emitted when data is deleted

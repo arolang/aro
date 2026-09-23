@@ -1,72 +1,85 @@
 // ============================================================
 // DynamicLoadingTests.swift
-// ARORuntime — the fully-static plugin contract (GitLab #459)
+// ARORuntime - Link mode decides plugin loadability (GitLab #618)
 // ============================================================
 //
-// A fully static binary has no dynamic loader in it, so `dlopen`
-// fails for every path it is handed — including paths that exist
-// and libraries that are perfectly good. The loader's own message
-// does not say that; it reads like a broken plugin.
-//
-// The cause is a build-mode decision the user made several commands
-// earlier and has no reason to connect to a plugin failing. The
-// error has to close that gap itself, which is the only thing these
-// tests can check from a normally-linked test binary.
+// The rule is exercised through `canLoadPlugin(ofType:linkedAs:)` rather than
+// through the process-wide recorded mode: swift-testing runs a suite's tests in
+// parallel, so a test that had to record a link mode first would race every
+// sibling that reads one.
 
-import Foundation
 import Testing
+import Foundation
 @testable import ARORuntime
 
-@Suite("Dynamic loading availability (#459)")
+@Suite("DynamicLoading — link mode, not a dlopen probe (#618)")
 struct DynamicLoadingTests {
 
-    @Test("The test binary can dlopen")
-    func testBinaryHasALoader() {
-        // Not a tautology: it pins that the probe answers *true* for a
-        // normal build. A probe that returned false everywhere would
-        // make every plugin failure claim to be a static-linking
-        // problem, which is worse than the message it replaced.
-        #expect(DynamicLoading.isAvailable)
+    private static let nativePluginTypes = ["c-plugin", "cpp-plugin", "rust-plugin"]
+
+    @Test("the interpreter loads every kind of plugin")
+    func interpreterLoadsEverything() {
+        for type in Self.nativePluginTypes + ["swift-plugin"] {
+            #expect(DynamicLoading.canLoadPlugin(ofType: type, linkedAs: .interpreter))
+        }
     }
 
-    @Test("Repeated probes agree")
-    func probeIsStable() {
-        // It is cached, so a plugin load failing in a loop does not
-        // re-probe. Caching the wrong answer once would be permanent.
-        #expect(DynamicLoading.isAvailable == DynamicLoading.isAvailable)
+    @Test("a --dynamic binary loads every kind of plugin")
+    func dynamicBinaryLoadsEverything() {
+        for type in Self.nativePluginTypes + ["swift-plugin"] {
+            #expect(DynamicLoading.canLoadPlugin(ofType: type, linkedAs: .dynamic))
+        }
     }
 
-    @Test("The explanation names the plugin")
-    func explanationNamesPlugin() {
-        let message = DynamicLoading.unavailableExplanation(pluginName: "markdown")
-        #expect(message.contains("markdown"))
+    @Test("a --static binary refuses a Swift plugin")
+    func staticBinaryRefusesSwiftPlugin() {
+        // The host baked libswiftCore in; the plugin's shared object links it
+        // dynamically. Loading it would put two Swift runtimes in one process.
+        #expect(!DynamicLoading.canLoadPlugin(ofType: "swift-plugin", linkedAs: .static))
     }
 
-    @Test("The explanation says the cause is the build, not the plugin")
-    func explanationBlamesTheBuild() {
-        // The whole point. A user reading this should stop debugging
-        // their plugin.
-        let message = DynamicLoading.unavailableExplanation(pluginName: "p")
-        #expect(message.contains("fully static"))
-        #expect(message.contains("no dynamic loader"))
+    @Test("a --static binary still loads plugins that bring no Swift runtime")
+    func staticBinaryLoadsCAndRustPlugins() {
+        for type in Self.nativePluginTypes {
+            #expect(
+                DynamicLoading.canLoadPlugin(ofType: type, linkedAs: .static),
+                "expected a \(type) to remain loadable from a static binary"
+            )
+        }
     }
 
-    @Test("The explanation gives both ways out")
-    func explanationOffersBothFixes() {
-        // Build differently, or install the plugin before building so
-        // it is baked in. Naming only the first would read as "static
-        // binaries cannot use plugins", which is not true.
-        let message = DynamicLoading.unavailableExplanation(pluginName: "p")
+    @Test("the default link mode is the interpreter")
+    func defaultsToInterpreter() {
+        // Nothing but a compiled binary's generated main records a mode, so a
+        // test process is the interpreter.
+        #expect(DynamicLoading.linkMode == .interpreter)
+    }
+
+    @Test("aro_set_build_link_mode accepts exactly the names the compiler emits")
+    func linkModeRawValues() {
+        #expect(AROLinkMode(rawValue: "static") == .static)
+        #expect(AROLinkMode(rawValue: "dynamic") == .dynamic)
+        #expect(AROLinkMode(rawValue: "interpreter") == .interpreter)
+        // Anything else leaves the recorded mode alone rather than guessing.
+        #expect(AROLinkMode(rawValue: "staticLink") == nil)
+        #expect(AROLinkMode(rawValue: "") == nil)
+    }
+
+    @Test("the refusal names the plugin and points at --dynamic")
+    func refusalIsActionable() {
+        let message = DynamicLoading.unavailableReason(
+            plugin: "plugin-swift-hello", pluginType: "swift-plugin"
+        )
+        #expect(message.contains("plugin-swift-hello"))
+        #expect(message.contains("swift-plugin"))
         #expect(message.contains("--dynamic"))
-        #expect(message.contains("before building"))
-    }
-
-    @Test("The explanation says baked-in plugins are unaffected")
-    func explanationScopesTheLimitation() {
-        // Plugins present at `aro build` time are linked into the
-        // executable and work normally. Without this sentence the
-        // message overstates the problem.
-        let message = DynamicLoading.unavailableExplanation(pluginName: "p")
-        #expect(message.contains("baked into the binary"))
+        // It must describe this platform's shared object, not the other one.
+        #if os(macOS)
+        #expect(message.contains(".dylib"))
+        #expect(!message.contains(".so"))
+        #else
+        #expect(message.contains(".so"))
+        #expect(!message.contains(".dylib"))
+        #endif
     }
 }

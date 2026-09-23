@@ -42,13 +42,27 @@ server's `StdioTransport` — not LSP's `Content-Length`.
 
 | `type` | Fields | Answer |
 |--------|--------|--------|
-| `execute` | `code` | `status: ok` with optional `display`, or `status: error` |
+| `execute` | `code`, optional `cellId` | `status: ok` with optional `display`, or `status: error` |
 | `is_complete` | `code` | `status: complete` / `incomplete` (+`indent`) / `invalid` |
-| `complete` | `code`, `cursor` | `matches`, `cursorStart`, `cursorEnd` |
+| `complete` | `code`, `cursor` | `matches`, `items`, `cursorStart`, `cursorEnd` |
 | `inspect` | `code`, `cursor` | `found`, `text` |
 | `info` | — | `info` (version, feature sets, variables) |
 | `reset` | — | `status: ok`; session cleared |
 | `shutdown` | — | `status: ok`; server exits |
+
+**`cellId` — re-running a cell.** A front-end that has stable cell
+identity sends it with `execute`. Re-running a cell then releases the
+bindings *that cell* made before running it again, so the ordinary
+notebook loop — fix a typo, run again — works instead of failing as a
+rebind (GitLab #544).
+
+Immutability is unchanged everywhere else. A *different* cell binding a
+name an earlier cell bound is still refused, and a client that sends no
+`cellId` (a terminal REPL line, where each line is a new statement in
+the session's program) keeps the session-wide rule. A cell that binds
+fewer names on its second run leaves nothing behind: the names it no
+longer binds are released with it, so the session reflects the cells as
+they are now.
 
 Every request carries an `id`. Every request gets exactly one `result` message
 with the same `id`.
@@ -79,6 +93,15 @@ because a one-column table is noise.
 ARO's error text is already the message (ARO-0006): a block naming the
 feature, the statement, and the trace. It is split, not rewritten — first line
 as `evalue`, whole block as `traceback`.
+
+Because the first line is the headline, compile diagnostics arrive **ranked**
+(GitLab #509): errors before warnings before notes, and within a severity,
+root-cause findings before consequential ones — hygiene fallout of a failed
+statement, such as `Variable 'x' is defined but never used` or
+`Feature set '…' has no Return or Throw statement`. Emission order is
+preserved within each class and nothing is dropped or reworded, so `evalue`
+names the diagnostic worth acting on (e.g. `Unknown Compute qualifier
+'sparkle'`) and the fallout stays visible in `traceback`.
 
 ## Cell semantics
 
@@ -120,6 +143,35 @@ explanation. They block until the process is signalled, which in a cell is a
 spinner that never stops. Services started by an earlier statement keep
 running without them. `ARO_REPL_ALLOW_BLOCKING=1` overrides.
 
+### Event dispatch
+
+A `{EventName} Handler` feature set defined in the session is live: an
+`Emit` in a later input dispatches to it, with the same routing an
+application gets — event type from the business activity, state guards
+(ARO-0022), payload bound as `event` / `event:key`. The session's own
+`EventBus` carries the dispatch; no event loop is required, because
+domain events have no external source to wait on.
+
+Ordering holds. After each executed input the session waits for every
+handler it triggered — cascades included, where a handler emits an event
+of its own — so handler output lands with the input that caused it, and
+a cell's `stream` messages still all precede its `result`. A handler
+that outlives the wait (the runtime's handler timeout) is reported as a
+warning on stderr rather than an error: the emitting statement itself
+succeeded. Handler errors likewise arrive on stderr in ARO's own error
+text (ARO-0006) — they never retroactively fail the emitting cell.
+
+Redefining a handler replaces its subscription, and `reset` (or `:clear`)
+drops it — a cleared definition must not keep answering events. Both
+front-ends behave identically because the dispatch lives in
+`REPLSession`; the terminal REPL benefits equally.
+
+Service-bound handler families — `Socket Event Handler`,
+`WebSocket Event Handler`, `File Event Handler`, `KeyPress Handler` —
+are *not* subscribed. Their events come from a server the session never
+runs; subscribing them would promise dispatch that cannot arrive. Use
+`aro run` for those.
+
 ## Output capture
 
 `Log` writes to stdout directly, as do assorted warnings and `print`s in the
@@ -140,39 +192,133 @@ guarantee true across a real pipe rather than merely likely.
 
 On Windows only (1) is available; `Log` is captured, stray `print`s are not.
 
-## The kernel
+## The kernels
 
-`Editor/jupyter-aro` is an `ipykernel` subclass owning one `aro repl --json`
-subprocess. `jupyter_client` handles ZMQ, message signing, and heartbeat; the
-package translates Jupyter messages to protocol requests and back. It does no
-ARO parsing — everything language-shaped stays on the ARO side, so every
-client of the protocol behaves identically.
+Two kernels reach notebooks; both run cells through the same
+`REPLCellEngine`, so a cell behaves identically under either.
 
-A native Swift kernel would need a libzmq binding, a new C dependency pulling
-against the fully-static binary work. The shim reaches notebooks now and can
-be replaced later without notebook-visible change.
+### `aro kernel` — native (the default)
+
+`aro kernel` speaks Jupyter's wire protocol (5.3) over ZeroMQ directly —
+no Python anywhere. `aro kernel install` writes the kernelspec into the
+user's Jupyter data dir; the front-end then launches
+`aro kernel --connection-file …` itself. libzmq is a system dependency
+(`brew install zeromq` / `libzmq3-dev`), declared the same way libgit2
+already is; message signing is HMAC-SHA256 via swift-crypto, and a
+message whose signature does not verify is dropped, not answered.
+
+Threading follows libzmq's one-socket-one-thread rule: heartbeat echoes
+on its own thread, control has its own so shutdown stays answerable
+mid-cell, shell recv/handle/reply sequentially (one request at a time
+*is* the protocol), and iopub — written by both the shell thread and the
+output-capture readers — is serialized by a lock. Output capture is the
+same descriptor-redirection machinery the JSON server uses, sentinel
+drain included, so every `stream` for a cell is on iopub before that
+cell's reply.
+
+Windows is excluded — the kernel shares the REPL's POSIX capture
+machinery. Use the Python shim there.
+
+### `Editor/jupyter-aro` — the Python shim
+
+An `ipykernel` subclass owning one `aro repl --json` subprocess;
+`jupyter_client` handles ZMQ, signing, heartbeat. It predates the native
+kernel and remains the Windows path and the reference client for the
+JSON protocol. It does no ARO parsing — everything language-shaped stays
+on the ARO side.
 
 ### Interrupt
 
-A cell blocked inside the runtime cannot be unwound from Python. Interrupt
-kills and replaces the process, and says so — the session's variables and
-definitions are gone. An honest restart beats a hang or a silent amnesia.
+A cell blocked inside the runtime cannot be unwound — from Python or
+in-process. Both kernels declare signal interrupt: the process is killed
+and replaced, and says so — the session's variables and definitions are
+gone. An honest restart beats a hang or a silent amnesia.
+
+### Widgets (comms)
+
+The native kernel implements Jupyter's comm protocol — `comm_open` /
+`comm_msg` / `comm_close` / `comm_info_request` — and on it, an
+`ipywidgets` subset: **controls bound to session variables**.
+
+```
+:widget slider <volume> 0 11      IntSlider bound to <volume>
+:widget text <name>               Text field bound to <name>
+:widget list                      what's bound in this session
+```
+
+Creating a control opens the ipywidgets-8 model comms (a LayoutModel, a
+style model, the control referencing both) and publishes a
+`display_data` carrying `application/vnd.jupyter.widget-view+json`.
+Dragging the slider sends the standard `update` — the kernel writes the
+session variable, so the next cell computes with the new value. The
+binding is the *only* writer a session variable has: ARO's immutability
+still holds for code, which is exactly what makes a slider-fed variable
+coherent.
+
+`:widget` exists only under `aro kernel` — the widget lives in the comm
+layer only that transport has. In `aro repl` it reports itself as
+unavailable, like any unknown meta-command.
+
+### Debug protocol
+
+`debug_request` on the control channel tunnels DAP. The kernel serves
+the subset that is true for ARO today: `inspectVariables` /
+`richInspectVariables` / `variables` (JupyterLab's variable inspector),
+`evaluate` against the live session, `dumpCell` with Murmur2 path
+naming (`debugInfo` publishes prefix/suffix/seed), and the lifecycle
+handshake. Breakpoints answer `verified: false` with the reason in the
+message: ARO cells run to completion, and pausing mid-cell needs the
+runtime's pause engine wired into the kernel — promising a stop that
+never comes would be worse than the hollow dot JupyterLab renders for
+the honest answer.
+
+### Rebinding across cells
+
+The semantic analyzer catches duplicate bindings within one program; a
+cell compiled alone cannot see that an earlier cell bound the name, and
+the runtime treats that miss as a fatal compiler bug — which killed the
+kernel. The cell engine now answers with ARO's own immutability message
+(bind a new name, or reset the session) before execution, on every
+front-end.
 
 ## Limits
 
-- **Event handlers do not fire.** A `… Handler` feature set is registered but
-  never dispatched; the kernel runs no event loop. Same as `aro repl` — use
-  `aro run` for event-driven applications.
+- **Service-bound handlers do not fire.** Domain event handlers dispatch
+  (see *Event dispatch* above), but `Socket` / `WebSocket` / `File` /
+  `KeyPress` handler families need a running service the session never
+  starts — use `aro run` for those.
 - **One request at a time.** `REPLSession` is not internally synchronised, and
   the protocol is request/response; concurrent requests are not supported.
-- **Completion is local.** Actions, qualifiers, session variables, feature
-  sets, and meta-commands — not the LSP's full context-aware completion, which
-  assumes a document and a compilation a half-typed cell does not have.
+
+## Completion & inspection
+
+`complete` and `inspect` are LSP-backed. The input is framed exactly the
+way `execute` frames it — wrapped in a temporary feature set unless it
+already defines one, the session's definitions appended after — compiled,
+and handed to the same `CompletionHandler` / `HoverHandler` that
+`aro lsp` serves. A cell therefore completes the way a document does, by
+construction: context classification (statement opener, `<identifier`,
+qualifier slot, feature-set header) and compilation-derived symbols
+included.
+
+What the LSP cannot know is merged in from the session: its live
+variables — whose current *values* answer `inspect`, ahead of static
+hover — its defined feature sets, and the `:` meta-commands. On Windows,
+where `AROLSP` does not build, this session-local layer answers alone.
+
+The `complete` result carries two shapes: `matches`, a flat name list
+that replaces `[cursorStart, cursorEnd)` verbatim (what Jupyter's
+`complete_reply` wants), and `items`, richer `label` / `kind` / `detail`
+entries in the LSP's kind vocabulary for clients that can render them.
+Snippet items appear only in `items` — their placeholder syntax is not a
+verbatim replacement.
+
+The terminal REPL's Tab key routes through the same engine, so Tab in
+`aro repl` and Tab in a notebook agree.
 
 ## Future directions
 
-- LSP-backed completion and hover, once `AROLSP` is a SwiftPM product.
-- Event dispatch in interactive sessions, which would make `Emit` in a cell
-  meaningful and benefits `aro repl` equally.
-- A native `aro kernel` speaking ZMQ directly, removing the Python dependency.
-- `ipywidgets` and the Jupyter debug protocol.
+- Pausing cells: wiring the runtime's pause engine (`aro debug`) into the
+  kernel's debug adapter, so breakpoints verify and `stopped` events fire.
+- More widget controls (dropdowns, buttons wired to feature-set
+  invocations) on the same comm layer.

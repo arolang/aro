@@ -26,6 +26,20 @@ struct WelcomeView: View {
     /// below shows the newest one the user hasn't acknowledged.
     @State private var crashes = CrashReportStore()
     @State private var crashBannerDismissed = false
+    /// The Learning notebook course. Shared with the Help-menu
+    /// window so both surfaces show one download in flight.
+    @State private var learning = LearningCourseStore.shared
+    /// Remembers that the first-run offer was answered — declining
+    /// has to stick, or the offer is nagging rather than onboarding.
+    @AppStorage(SolaroPrefs.learningPromptAnswered.rawValue)
+    private var learningPromptAnswered: Bool = false
+    /// Whether the course card is on screen right now. Latched at
+    /// `onAppear` from the first-run test, and set by the Learn
+    /// tile afterwards. A latch rather than a live predicate,
+    /// because installing the course flips the predicate false and
+    /// the card must not vanish out from under the click that
+    /// started the download.
+    @State private var showLearningCard = false
 
     var body: some View {
         ZStack {
@@ -46,36 +60,104 @@ struct WelcomeView: View {
                     .allowsHitTesting(false)
                 )
 
-            VStack(spacing: SolaroSpace.xxl) {
-                Spacer()
-                wordmark
-                if let crash = unseenCrash {
-                    crashBanner(crash)
+            // The welcome content is centred, and it grows: a crash
+            // banner, the Learn ARO card and a long recents list can
+            // together outrun a window shorter than the content. A
+            // centred overflow is clipped at *both* ends, so the card
+            // — which sits above the tiles — went off the top edge
+            // where no amount of resizing would reveal it. Scrolling
+            // keeps every part reachable at any window or screen size;
+            // minHeight keeps it centred while it still fits, so the
+            // ordinary case looks exactly as it did.
+            GeometryReader { geo in
+                ScrollView(.vertical) {
+                    ScrollViewReader { proxy in
+                        welcomeContent
+                            .frame(minWidth: geo.size.width,
+                                   minHeight: geo.size.height)
+                            .onChange(of: showLearningCard) { _, shown in
+                                // Bring the card to the user rather than
+                                // leaving them to find it.
+                                guard shown else { return }
+                                withAnimation(.easeOut(duration: 0.25)) {
+                                    proxy.scrollTo(Self.learningCardID, anchor: .center)
+                                }
+                            }
+                    }
                 }
-                actionTiles
-                if !recents.isEmpty {
-                    recentsSection
-                }
-                Spacer()
-                if let errorText {
-                    Text(errorText)
-                        .font(SolaroFont.caption)
-                        .foregroundStyle(SolaroColor.stateError)
-                        .padding(.bottom, SolaroSpace.m)
-                }
-                VStack(spacing: SolaroSpace.xs) {
-                    Text("v\(runtimeVersion)  ·  ARO runtime embedded")
-                        .font(SolaroFont.caption)
-                        .foregroundStyle(SolaroColor.textTertiary)
-                    updateFooter
-                }
-                .padding(.bottom, SolaroSpace.l)
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .frame(maxWidth: 760)
-            .padding(.horizontal, SolaroSpace.xl)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear { crashes.reload() }
+        .onAppear {
+            crashes.reload()
+            learning.refreshInstalled()
+            // First launch, nothing opened before, no course on
+            // disk — that is the one moment we raise the offer
+            // without being asked.
+            showLearningCard = LearningCourse.shouldPromptOnLaunch(
+                answered: learningPromptAnswered,
+                hasRecentProjects: !recents.isEmpty,
+                isInstalled: learning.isInstalled)
+        }
+    }
+
+    /// Anchor for scrolling the Learn ARO card into view.
+    private static let learningCardID = "learning-card"
+
+    /// The centred column. Lifted out of `body` so the scroll
+    /// container above can measure and centre it.
+    private var welcomeContent: some View {
+        VStack(spacing: SolaroSpace.xxl) {
+            Spacer()
+            wordmark
+            if let crash = unseenCrash {
+                crashBanner(crash)
+            }
+            if showLearningCard {
+                learningCard
+                    .id(Self.learningCardID)
+            }
+            actionTiles
+            if !recents.isEmpty {
+                recentsSection
+            }
+            Spacer()
+            if let errorText {
+                Text(errorText)
+                    .font(SolaroFont.caption)
+                    .foregroundStyle(SolaroColor.stateError)
+                    .padding(.bottom, SolaroSpace.m)
+            }
+            VStack(spacing: SolaroSpace.xs) {
+                Text("v\(runtimeVersion)  ·  ARO runtime embedded")
+                    .font(SolaroFont.caption)
+                    .foregroundStyle(SolaroColor.textTertiary)
+                updateFooter
+            }
+            .padding(.bottom, SolaroSpace.l)
+        }
+        // 860, not the original 760: three action tiles are
+        // 262pt each once their padding is counted, and at 760
+        // the third one (Learn ARO) got squeezed out of the row.
+        .frame(maxWidth: 860)
+        .padding(.horizontal, SolaroSpace.xl)
+    }
+
+    // MARK: - Learning notebooks
+
+    private var learningCard: some View {
+        LearningCourseCard(
+            store: learning,
+            onOpen: { directory in
+                openLearningCourse(at: directory) { project in
+                    recents = RecentProjects.load()
+                    onOpen(project)
+                }
+            },
+            onAnswered: { learningPromptAnswered = true },
+            onDecline: { showLearningCard = false }
+        )
     }
 
     // MARK: - Recent crash (#275)
@@ -233,6 +315,20 @@ struct WelcomeView: View {
             ) {
                 createProject()
             }
+            // The course stays one click away for the whole life of
+            // the install, so declining the first-run offer costs
+            // nothing but the prompt.
+            WelcomeActionTile(
+                icon: "graduationcap",
+                title: learning.isInstalled
+                    ? "Learning notebooks"
+                    : "Learn ARO…",
+                subtitle: learning.isInstalled
+                    ? "Open the notebook course"
+                    : "Download the notebook course"
+            ) {
+                showLearningCard = true
+            }
         }
     }
 
@@ -338,6 +434,26 @@ struct WelcomeView: View {
             entrypoint: main.aro
             """
             try yamlStub.write(to: aroYaml, atomically: true, encoding: .utf8)
+
+            // SOLARO writes into the project as you use it: `.solaro/` holds
+            // the run's event log, the OpenAPI try-it-out history and saved
+            // environments, and `.layout.json` holds this user's canvas
+            // coordinates. None of it belongs to the project — the first
+            // `git add -A` in a new project committed all of it (GitLab #777).
+            let gitignore = url.appendingPathComponent(".gitignore")
+            if !FileManager.default.fileExists(atPath: gitignore.path) {
+                let ignoreStub = """
+                # SOLARO working files — per-user, per-machine, not the project
+                .solaro/
+                .layout.json
+
+                # `aro build` output
+                \(url.lastPathComponent)
+                .build/
+                """
+                try ignoreStub.write(to: gitignore, atomically: true, encoding: .utf8)
+            }
+
             let project = Project(rootPath: url)
             RecentProjects.remember(project)
             onOpen(project)

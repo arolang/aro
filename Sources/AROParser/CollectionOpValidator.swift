@@ -40,7 +40,79 @@ public struct CollectionOpValidator {
         for aro in collectAROStatements(featureSet.statements) {
             validateComputeQualifier(aro)
             validateMapWithClause(aro)
+            validateSplitWithClause(aro)
+            validateDeleteWhereCondition(aro)
+            validateListModifiers(aro)
         }
+    }
+
+    // MARK: - List modifiers
+
+    /// Verbs that read `matching` / `recursively` (ARO-0036 §6).
+    private static let listVerbs: Set<String> = ["list"]
+
+    /// Errors when `matching` or `recursively` sits on a verb that never
+    /// reads it (GitLab #518).
+    ///
+    /// Both are directory-listing clauses: `ListAction` is the only action
+    /// that binds them. Anywhere else the runtime would bind the framework
+    /// variable, the action would ignore it, and the statement would return
+    /// the *unfiltered* value — the exact silent-wrong-answer shape this
+    /// validator exists to stop.
+    private func validateListModifiers(_ statement: AROStatement) {
+        let verb = statement.action.verb
+        guard !Self.listVerbs.contains(verb.lowercased()) else { return }
+
+        let result = statement.result.base
+        let source = statement.object.noun.base
+
+        if statement.queryModifiers.matchingPattern != nil {
+            diagnostics.error(
+                "'matching' is a List clause — \(verb) ignores it",
+                at: statement.span.start,
+                hints: [
+                    "Filter the listing at the source: List the <\(result)> from the <directory: \(source)> matching \"*.csv\".",
+                    "To filter a collection by a field, use where: Filter the <\(result)> from the <\(source)> where <status> is \"open\".",
+                ]
+            )
+        }
+
+        if statement.queryModifiers.recursive {
+            diagnostics.error(
+                "'recursively' is a List clause — \(verb) ignores it",
+                at: statement.span.start,
+                hints: [
+                    "List the <\(result)> from the <directory: \(source)> recursively. (ARO-0036 §6.3)",
+                ]
+            )
+        }
+    }
+
+    // MARK: - Delete where-conditions
+
+    /// Errors when a delete verb carries a compound where condition.
+    ///
+    /// Repository deletes go through storage's field-equals API, which
+    /// takes exactly one field/value pair. A compound condition
+    /// (`where <a> is 1 and <b> is 2`, GitLab #498) has no runtime
+    /// path there — worse, before this check the runtime treated the
+    /// unrecognized shape as "no where clause" and `Delete … from the
+    /// <x-repository>` with no where CLEARS THE WHOLE REPOSITORY. So
+    /// the shape is rejected here, where it can still name the fix.
+    private func validateDeleteWhereCondition(_ statement: AROStatement) {
+        let deleteVerbs: Set<String> = ["delete", "remove", "destroy", "clear"]
+        guard deleteVerbs.contains(statement.action.verb.lowercased()) else { return }
+        guard let condition = statement.queryModifiers.whereCondition,
+              condition.singlePredicate == nil else { return }
+
+        diagnostics.error(
+            "Delete supports a single where predicate — and/or chaining is not available for repository deletes",
+            at: condition.span.start,
+            hints: [
+                "Chain deletes: one Delete statement per predicate (AND semantics).",
+                "Or Filter what should remain and Store it back.",
+            ]
+        )
     }
 
     // MARK: - Compute qualifiers
@@ -69,8 +141,44 @@ public struct CollectionOpValidator {
         // is not this check's business.
         guard let qualifier = result.typeAnnotation, !qualifier.isEmpty else { return }
 
+        // A chain (`a|b`, ARO-0019 §3.3) is judged stage by stage
+        // (GitLab #492): each stage follows the same rules as a lone
+        // qualifier, so `trim|bogus` is rejected here naming `bogus`,
+        // while `stats.sort|take` stays accepted — the namespaced
+        // stage is unknowable without loading plugins, and `take` is
+        // a built-in.
+        if let stages = ComputeQualifierCatalog.chainStages(qualifier) {
+            if stages.contains("") {
+                diagnostics.error(
+                    "Empty stage in Compute qualifier chain '\(qualifier)'",
+                    at: result.span.start,
+                    hints: ["Every '|' needs a qualifier on both sides, "
+                          + "e.g. <\(result.base): trim|uppercase>"]
+                )
+                return
+            }
+            for stage in stages {
+                guard !ComputeQualifierCatalog.isUncheckable(stage),
+                      !ComputeQualifierCatalog.isBuiltIn(stage) else { continue }
+                reportUnknownQualifier(stage, chain: qualifier, statement: statement)
+            }
+            return
+        }
+
         guard !ComputeQualifierCatalog.isUncheckable(qualifier) else { return }
         guard !ComputeQualifierCatalog.isBuiltIn(qualifier) else { return }
+
+        reportUnknownQualifier(qualifier, chain: nil, statement: statement)
+    }
+
+    /// Emits the unknown-qualifier diagnostic, for a lone qualifier or
+    /// for one stage of a chain.
+    private func reportUnknownQualifier(
+        _ qualifier: String,
+        chain: String?,
+        statement: AROStatement
+    ) {
+        let result = statement.result
 
         var hints: [String] = []
         if let redirect = ComputeQualifierCatalog.redirect(
@@ -87,8 +195,9 @@ public struct CollectionOpValidator {
         hints.append("Plugin qualifiers are namespaced: <\(result.base): handle.\(qualifier)>")
         hints.append("Run `aro actions --qualifiers` for the full set")
 
+        let context = chain.map { " (stage of the chain '\($0)')" } ?? ""
         diagnostics.error(
-            "Unknown Compute qualifier '\(qualifier)'",
+            "Unknown Compute qualifier '\(qualifier)'\(context)",
             at: result.span.start,
             hints: hints
         )
@@ -122,6 +231,32 @@ public struct CollectionOpValidator {
                 "Project a field: Map the <\(result)> from the <\(source)> with fieldName.",
                 "Or on the result: Map the <\(result): fieldName> from the <\(source)>.",
                 "To compute per element, iterate: for each <item> in <\(source)> { … }",
+            ]
+        )
+    }
+
+    /// Errors when Split is handed its delimiter through `with`
+    /// (GitLab #513).
+    ///
+    /// The delimiter goes after `by` (ARO-0037): a string, a variable,
+    /// or a /regex/. But `with` is the payload preposition everywhere
+    /// else in the language, so it is the first thing people try — and
+    /// it used to parse, run, and fail at runtime with "Cannot split",
+    /// long after the mistake was made. Reject it where the mistake
+    /// is, naming the spelling that works.
+    private func validateSplitWithClause(_ statement: AROStatement) {
+        guard statement.action.verb.lowercased() == "split" else { return }
+        guard statement.rangeModifiers.withClause != nil else { return }
+        guard statement.queryModifiers.byClause == nil else { return }
+
+        let result = statement.result.base
+
+        diagnostics.error(
+            "Split takes its delimiter after 'by', not 'with'",
+            at: statement.span.start,
+            hints: [
+                "Split the <\(result)> from <text> by \",\".",
+                "A variable or /regex/ works too: by <delimiter>, by /,\\s*/ (ARO-0037).",
             ]
         )
     }

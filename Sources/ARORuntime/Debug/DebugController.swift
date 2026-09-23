@@ -38,6 +38,26 @@ public actor DebugController {
     private var sampleStride: Int = 1
     private var sampleCounter: Int = 0
 
+    /// The live context of the most recent checkpoint, for evaluating watches.
+    ///
+    /// A watch used to be resolved by exact-matching `<name>` against the pause
+    /// snapshot, so anything with a qualifier — `<user: id>`,
+    /// `<users-repository: count>` — could never match and printed
+    /// `(unresolved)` at every pause (GitLab #567). Conditional breakpoints
+    /// already evaluate arbitrary ARO expressions against this same context;
+    /// holding on to it lets watches use the one evaluator instead of a second,
+    /// weaker one.
+    private var lastContext: ExecutionContext?
+
+    /// Feature set / activity / file of the most recent statement checkpoint.
+    ///
+    /// An event pause used to be reported with `featureSetName: ""` and
+    /// `businessActivity: ""`, so the banner had no context — it said which
+    /// event, never where the `Emit` was. Every publish path in the runtime is
+    /// reached from a statement, and that statement checkpointed immediately
+    /// before, so the last one we saw *is* the emitting statement (GitLab #557).
+    private var lastStatementContext: (featureSet: String, activity: String, file: String, line: Int) = ("", "", "", 0)
+
     // MARK: - Init
 
     public init(frontend: any DebugFrontend) {
@@ -90,6 +110,39 @@ public actor DebugController {
         watchExpressions.removeAll { $0 == expression }
     }
 
+    /// Each watch expression with its rendered value at this pause.
+    ///
+    /// Evaluated through `PredicateEvaluator`, the same
+    /// `Lexer → Parser → ExpressionEvaluator` pipeline a conditional
+    /// breakpoint uses, so a watch accepts whatever `b 5 if …` accepts:
+    /// `<user>`, `<user: id>`, `<a> == <b>`, `<users-repository: count>`.
+    ///
+    /// Falls back to the pause snapshot when there is no live context — the
+    /// harness path `checkpoint` supports without one — which is exactly the
+    /// old behaviour, bare names only.
+    public func resolvedWatches(pause: PauseInfo) async -> [(expression: String, value: String)] {
+        var out: [(expression: String, value: String)] = []
+        for expression in watchExpressions {
+            if let context = lastContext,
+               let value = await PredicateEvaluator.value(expression, context: context) {
+                out.append((expression, Self.renderWatchValue(value)))
+                continue
+            }
+            // Snapshot fallback: bare `<name>` only.
+            let snapshot = pause.symbols.first { "<\($0.name)>" == expression }?.valuePreview
+            out.append((expression, snapshot ?? "(unresolved)"))
+        }
+        return out
+    }
+
+    /// Render a watch value for one console line.
+    static func renderWatchValue(_ value: any Sendable) -> String {
+        let rendered = String(describing: value)
+        let limit = 120
+        guard rendered.count > limit else { return rendered }
+        return rendered.prefix(limit) + "…"
+    }
+
     public func listWatches() -> [String] {
         watchExpressions
     }
@@ -127,10 +180,12 @@ public actor DebugController {
             throw DebuggerQuit()
         }
 
+        lastContext = context
         let (line, column, summary, verb) = describe(statement)
         let basename = sourceFile.isEmpty
             ? ""
             : URL(fileURLWithPath: sourceFile).lastPathComponent
+        lastStatementContext = (featureSetName, businessActivity, basename, line)
 
         // Match breakpoints first — they override the step mode.
         // Conditional predicates evaluate against the live context when
@@ -234,12 +289,16 @@ public actor DebugController {
     public func eventCheckpoint(name: String, featureSetName: String, businessActivity: String, payloadPreview: String) async {
         let matched = breakpoints.first { if case .event(let n) = $0 { return n == name } else { return false } }
         guard let bp = matched else { return }
+        // Callers pass "" for the context they do not have; fall back to the
+        // statement that got us here, so the pause names the emitting feature
+        // set and line instead of nothing at all (GitLab #557).
+        let ctx = lastStatementContext
         let info = PauseInfo(
             reason: .event(name),
-            featureSetName: featureSetName,
-            businessActivity: businessActivity,
-            file: "",
-            line: 0,
+            featureSetName: featureSetName.isEmpty ? ctx.featureSet : featureSetName,
+            businessActivity: businessActivity.isEmpty ? ctx.activity : businessActivity,
+            file: ctx.file,
+            line: ctx.line,
             column: 0,
             statementSummary: "Emit \(name) \(payloadPreview)",
             verb: "Emit",

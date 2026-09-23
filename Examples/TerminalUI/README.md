@@ -1,6 +1,6 @@
 # Terminal UI Examples
 
-These examples demonstrate ARO's Terminal UI system (ARO-0052) with reactive Watch patterns.
+These examples demonstrate ARO's Terminal UI system (ARO-0083) with reactive Watch patterns.
 
 ## Examples
 
@@ -55,7 +55,7 @@ The Watch pattern is a **feature set pattern** (not an action) that combines wit
     Clear the <screen> for the <terminal>.
     Transform the <output> from the <template: dashboard.screen>.
     Log <output> to the <console>.
-    Return an <OK: status>.
+    Return an <OK: status> for the <output>.
 }
 ```
 
@@ -66,7 +66,7 @@ The Watch pattern is a **feature set pattern** (not an action) that combines wit
     Retrieve the <data> from the <repository-name>.
     Transform the <output> from the <template: view.screen>.
     Log <output> to the <console>.
-    Return an <OK: status>.
+    Return an <OK: status> for the <output>.
 }
 ```
 
@@ -108,7 +108,7 @@ Access terminal capabilities in templates:
 
 ## See Also
 
-- **ARO-0052**: Terminal UI Proposal
+- **ARO-0083**: Terminal UI
 - **ARO-0007**: Event-Driven Architecture
 - **ARO-0050**: Template Engine
 - **Chapter 41**: Terminal UI (The Language Guide)

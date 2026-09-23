@@ -1,18 +1,26 @@
 # Action Reference
 
-ARO provides **60 built-in actions** organized by semantic role — the direction data flows through the statement.
+ARO provides **71 built-in actions** organized by semantic role — the direction
+data flows through the statement.
 
-| Role | Direction | Count |
-|------|-----------|-------|
-| **REQUEST** | External → Feature set | 11 |
-| **OWN** | Inside the feature set | 19 |
-| **RESPONSE** | Feature set → Caller | 2 |
-| **EXPORT** | Feature set → Persistent / Event bus | 9 |
-| **FILE** | File system | 3 |
-| **TERMINAL** | Interactive terminal UI | 4 |
-| **SERVICE** | Infrastructure lifecycle | 7 |
-| **TEST** | BDD testing framework | 4 |
-| **SCHEDULE** | Timed events | 1 |
+There are **five** roles, not nine. `ActionRole` declares `request`, `own`,
+`response`, `export` and `server`
+(`Sources/ARORuntime/Actions/ActionProtocol.swift:12`); FILE, TERMINAL,
+SERVICE, TEST and SCHEDULE are groupings this page invented, and file, terminal
+and test actions each carry one of the five real roles. Run `aro actions` for
+the live table, or read ARO-0004 §11, which is generated from the runtime.
+
+| Role | Direction |
+|------|-----------|
+| **REQUEST** | External → feature set |
+| **OWN** | Inside the feature set |
+| **RESPONSE** | Feature set → caller, file, log or repository |
+| **EXPORT** | Feature set → published symbol, event bus or version control |
+| **SERVER** | Service and application lifecycle |
+
+`Store`, `Log`, `Send` and `Write` read as exports and declare RESPONSE. That
+is a known unresolved question (ARO-0004 §2.4, GitLab #480), not an error on
+this page.
 
 ---
 
@@ -274,7 +282,7 @@ Compares two values and binds a Boolean result.
     Retrieve the <user> from the <user-repository> where email = <data: email>.
     Extract the <stored-hash> from the <user: passwordHash>.
     Compute the <input-hash: hash> from the <password>.
-    Compare the <match> against the <stored-hash> with the <input-hash>.
+    Compare the <match> from the <stored-hash> against the <input-hash>.
     Throw a <Unauthorized: error> for the <login> when not <match>.
     Return an <OK: status> with <user>.
 }
@@ -334,7 +342,7 @@ Produces a new object with specified fields changed. The original binding is imm
 (activateUser: User API) {
     Extract the <id> from the <pathParameters: id>.
     Retrieve the <user> from the <user-repository> where id = <id>.
-    Update the <active-user> with { status: "active" } from the <user>.
+    Update the <active-user> from the <user> with { status: "active" }.
     Store the <active-user> into the <user-repository>.
     Return an <OK: status> with <active-user>.
 }
@@ -370,7 +378,7 @@ Merges two collections (concatenates) or two dicts (later keys override).
 (getFullCatalog: Catalog API) {
     Retrieve the <active-items> from the <item-repository> where status = "active".
     Retrieve the <featured-items> from the <featured-repository>.
-    Merge the <catalog> with <featured-items> from <active-items>.
+    Merge the <catalog: active-items> with <featured-items>.
     Return an <OK: status> with <catalog>.
 }
 ```
@@ -528,13 +536,16 @@ Validates and applies a state transition on a repository entity. Emits a `StateT
 **Verbs:** `join`
 **Prepositions:** `from`
 
-Joins the elements of a list into a single string. The qualifier specifies the separator.
+Joins the elements of a list into a single string. The separator is a plain
+string in the `with` clause; it defaults to the empty string. (The `join`
+*Compute qualifier* is the other spelling, and takes
+`with { separator: ", " }`.)
 
 ```aro
 (buildReport: Report API) {
     Retrieve the <log-entries> from the <log-repository>.
     Map the <lines> from the <log-entries: message>.
-    Join the <report: \n> from the <lines>.
+    Join the <report> from the <lines> with "\n".
     Write the <report> to "report.txt".
     Return an <OK: status> for the <report>.
 }
@@ -840,8 +851,8 @@ Creates a new empty file or directory. Use qualifier `directory` or `file` to sp
 
 ```aro
 (Application-Start: File Service) {
-    Make the <uploads: directory> at "uploads/".
-    Make the <temp: directory> at "tmp/".
+    Make the <uploads> at the <directory: "uploads/">.
+    Make the <temp> at the <directory: "tmp/">.
     Log "Directories created" to the <console>.
     Return an <OK: status> for the <startup>.
 }

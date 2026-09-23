@@ -120,6 +120,22 @@ public struct ExpressionEvaluator: Sendable {
                 return ProcessInfo.processInfo.environment[varName] ?? ""
             }
 
+            // ARO-0047: command-line parameters in an expression, so
+            // `Create the <port> with <parameter: port> default 8080.` reads
+            // the argument rather than an unbound name (GitLab #547). A
+            // parameter that was not passed is *absent*, which is what
+            // `default` asks about — hence the throw rather than an empty
+            // string. Extract keeps its own path for the noun spelling.
+            if varRef.noun.base == "parameter" {
+                guard let name = varRef.noun.specifiers.first else {
+                    return context.container.parameterStorage.getAll()
+                }
+                guard let value = context.container.parameterStorage.get(name) else {
+                    throw ExpressionError.undefinedVariable("parameter: \(name)")
+                }
+                return value
+            }
+
             guard var value = context.resolveAny(varRef.noun.base) else {
                 throw ExpressionError.undefinedVariable(varRef.noun.base)
             }
@@ -269,6 +285,17 @@ public struct ExpressionEvaluator: Sendable {
     // MARK: - Binary Expression Evaluation
 
     private func evaluateBinary(_ expr: BinaryExpression, context: ExecutionContext) async throws -> any Sendable {
+        // `<params: count> default 3` (GitLab #547) returns a *value*, so it
+        // cannot go through the eager both-sides evaluation below: a missing
+        // left operand is the normal case, not a failure, and the right operand
+        // must not be evaluated when the left one is there.
+        if expr.op == .defaulting {
+            if let present = try await evaluatePresentValue(expr.left, context: context) {
+                return present
+            }
+            return try await evaluate(expr.right, context: context)
+        }
+
         let left = try await evaluate(expr.left, context: context)
         let right = try await evaluate(expr.right, context: context)
 
@@ -349,16 +376,87 @@ public struct ExpressionEvaluator: Sendable {
         case .or:
             return asBool(left) || asBool(right)
 
+        // Temporal comparison (Book ch. 42 §42.8, GitLab #516).
+        // `compareValues` already orders dates — and ISO strings,
+        // which is how dates arrive from JSON and HTTP — so `before`
+        // and `after` are `<` and `>` said the way the domain says
+        // them. Comparing two non-dates falls through to the numeric
+        // path, and comparing a date with something that is not one
+        // raises there, naming the value.
+        case .before:
+            return try compareValues(left, right, <)
+        case .after:
+            return try compareValues(left, right, >)
+
         // Collection operators
         case .contains:
             return containsValue(left, right)
+        // `a in b` is `b contains a`. `containsValue` already knew about
+        // date ranges and collections; only the guard spelling was missing
+        // (GitLab #558).
+        case .in:
+            return containsValue(right, left)
+        case .notIn:
+            return !containsValue(right, left)
         case .matches:
             return matchesPattern(left, right)
+
+        // Set containment (ARO-0042 §3.6, GitLab #864).
+        case .subset:
+            return isSubset(left, of: right)
+
+        // Affix tests (GitLab #830 item 5). `where` has dispatched
+        // `starts-with` / `ends-with` since ARO-0018; the guard grammar
+        // could not say them, so a prefix test in a `when` was written as
+        // a `matches "^…"` regex — which escapes wrong the moment the
+        // prefix contains a `.` or a `?`.
+        case .startsWith:
+            return affixText(left).hasPrefix(affixText(right))
+        case .endsWith:
+            return affixText(left).hasSuffix(affixText(right))
 
         // Type operators (handled in type check expression)
         case .is, .isNot:
             return false // Should not reach here
+
+        // Handled above, before either operand is evaluated.
+        case .defaulting:
+            return left
         }
+    }
+
+    /// Evaluates an expression for the `default` operator's left side,
+    /// returning `nil` when the value is **absent** rather than failing.
+    ///
+    /// Absent means one of three things, and nothing else (GitLab #547):
+    /// an unbound variable, a missing field on a record, or an explicit
+    /// `nil`/`null`. A present-but-falsy value — `false`, `0`, `""`, `[]` —
+    /// is a value the author wrote, so it wins over the default; defaulting on
+    /// falsiness is the classic footgun and ARO does not do it.
+    ///
+    /// Genuine errors still propagate: a type mismatch (`<count: name>` on an
+    /// Int), an out-of-bounds index or a failing qualifier is a program bug,
+    /// not a missing value, and `default` must not paper over it.
+    private func evaluatePresentValue(
+        _ expression: any AROParser.Expression,
+        context: ExecutionContext
+    ) async throws -> (any Sendable)? {
+        let value: any Sendable
+        do {
+            value = try await evaluate(expression, context: context)
+        } catch ExpressionError.undefinedVariable, ExpressionError.undefinedMember {
+            return nil
+        }
+        return Self.isAbsentValue(value) ? nil : value
+    }
+
+    /// True for the runtime's spellings of "no value": the `NullValue`
+    /// sentinel a `nil`/`null` literal evaluates to, and `NSNull` as it arrives
+    /// from decoded JSON.
+    static func isAbsentValue(_ value: any Sendable) -> Bool {
+        if value is NullValue { return true }
+        if value is NSNull { return true }
+        return false
     }
 
     // MARK: - Unary Expression Evaluation
@@ -668,6 +766,56 @@ public struct ExpressionEvaluator: Sendable {
             return dict[key] != nil
         }
         return false
+    }
+
+    /// `<a> subset of <b>` — is every element of `a` present in `b`?
+    /// (ARO-0042 §3.6, GitLab #864.)
+    ///
+    /// Set semantics, not multiset: `[1, 1]` is a subset of `[1]`, because the
+    /// question is about membership and a duplicate does not make a new
+    /// member. The collection-producing operations of ARO-0042 are multiset,
+    /// and this deliberately is not — "does this list contain everything that
+    /// one does" is the question people ask, and counting duplicates answers a
+    /// different one.
+    ///
+    /// The empty set is a subset of everything, including itself. That is the
+    /// mathematical convention and also the useful one: "the roles this route
+    /// requires" being empty means every caller is allowed.
+    private func isSubset(_ subset: any Sendable, of superset: any Sendable) -> Bool {
+        // Objects: every key of A present in B with an equal value.
+        if let a = subset as? [String: any Sendable] {
+            guard let b = superset as? [String: any Sendable] else { return false }
+            return a.allSatisfy { key, value in
+                guard let other = b[key] else { return false }
+                return areEqual(value, other)
+            }
+        }
+
+        // Strings: every character of A appears somewhere in B.
+        if let a = subset as? String, let b = superset as? String {
+            let characters = Set(b)
+            return a.allSatisfy { characters.contains($0) }
+        }
+
+        // Lists — and a bare scalar as a one-element list, so
+        // `when "admin" subset of <roles>` reads the way it looks.
+        let elements: [any Sendable] = (subset as? [any Sendable]) ?? [subset]
+        guard superset is [any Sendable] || superset is String
+                || superset is [String: any Sendable] else { return false }
+        return elements.allSatisfy { containsValue(superset, $0) }
+    }
+
+    /// Text for an affix test. A `starts with` on a number is a
+    /// reasonable thing to write (`when <code> starts with "4"`), so the
+    /// operand is rendered rather than required to already be a String.
+    private func affixText(_ value: any Sendable) -> String {
+        if let s = value as? String { return s }
+        if let i = value as? Int { return String(i) }
+        if let d = value as? Double {
+            return d == d.rounded() && abs(d) < 1e15 ? String(Int(d)) : String(d)
+        }
+        if let b = value as? Bool { return b ? "true" : "false" }
+        return String(describing: value)
     }
 
     private func matchesPattern(_ value: any Sendable, _ pattern: any Sendable) -> Bool {

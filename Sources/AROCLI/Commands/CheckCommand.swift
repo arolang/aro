@@ -49,6 +49,17 @@ struct SourceCheckSubcommand: ParsableCommand {
     )
     var syntax: Bool = false
 
+    @Flag(
+        name: [.long, .customShort("r")],
+        help: """
+            Check every application under the path separately instead of \
+            treating them as one. Without it, a directory holding several \
+            applications is an error -- the same answer `aro run` and \
+            `aro build` give.
+            """
+    )
+    var recursive: Bool = false
+
     func run() throws {
         if syntax {
             try runSyntaxOnly()
@@ -63,10 +74,38 @@ struct SourceCheckSubcommand: ParsableCommand {
             throw ExitCode.failure
         }
 
+        if recursive {
+            guard isDirectory.boolValue else {
+                print("Error: --recursive needs a directory, not a file")
+                throw ExitCode.failure
+            }
+            try runRecursive(root: resolvedPath)
+            return
+        }
+
+        let (errors, warnings) = try checkApplication(
+            at: resolvedPath,
+            isDirectory: isDirectory.boolValue
+        )
+
+        if errors > 0 {
+            throw ExitCode.failure
+        }
+        _ = warnings
+    }
+
+    /// Check one path -- a single file, or a directory treated as one
+    /// application -- and print its report.
+    ///
+    /// Split out of `run()` so `--recursive` can call it once per application
+    /// without the summary and the exit code being decided here (GitLab #824).
+    /// - Returns: the error and warning counts for this path.
+    @discardableResult
+    private func checkApplication(at resolvedPath: URL, isDirectory: Bool) throws -> (Int, Int) {
         let sourceFiles: [URL]
 
-        if isDirectory.boolValue {
-            sourceFiles = try findSourceFiles(in: resolvedPath)
+        if isDirectory {
+            sourceFiles = try SourceFiles.find(in: resolvedPath)
         } else {
             sourceFiles = [resolvedPath]
         }
@@ -79,14 +118,59 @@ struct SourceCheckSubcommand: ParsableCommand {
         var totalErrors = 0
         var totalWarnings = 0
 
+        // Which events the application handles, before checking any single
+        // file. An ARO application has no imports — every feature set is
+        // visible to every other — but this command compiles a file at a
+        // time, so on its own the orphan-event check can only see the
+        // handlers that happen to live in the file doing the emitting.
+        //
+        // Every handler in a sibling file was therefore reported missing.
+        // The Crawler example emits SavePage, ExtractLinks and QueueUrl from
+        // crawler.aro and main.aro and handles all three — in storage.aro
+        // and links.aro — and `aro check` called all three unhandled. Acting
+        // on that advice appends a duplicate handler and the real one stops
+        // being the only one.
+        let handledEvents = handledEventTypes(in: sourceFiles)
+
+        // Same seam, same reason, for `Application.<Name>` (GitLab #587): a
+        // user-defined action is visible application-wide, so a call answered
+        // by a declaration in a sibling file was reported unknown — under a
+        // hint that flatly denied any action was declared at all.
+        //
+        // `nil` for a single named file: that file may well be one of many in
+        // an application this invocation was never pointed at, so the
+        // diagnostic must not speak for the application.
+        let declaredActions: UserActionRegistry? = isDirectory
+            ? UserActionRegistry.declared(inFiles: sourceFiles)
+            : nil
+
         for sourceFile in sourceFiles {
-            let (errors, warnings) = try checkFile(sourceFile)
+            let (errors, warnings) = try checkFile(
+                sourceFile,
+                handledEvents: handledEvents,
+                declaredActions: declaredActions
+            )
             totalErrors += errors
             totalWarnings += warnings
         }
 
+        // Transitions the contract does not declare (GitLab #507).
+        // Directory-scoped: the state enums live in `openapi.yaml`, which a
+        // single-file check has no application root to find.
+        if isDirectory {
+            totalErrors += reportUndeclaredTransitions(directory: resolvedPath, sourceFiles: sourceFiles)
+        }
+
+        // Exactly one Application-Start (GitLab #581).
+        // Directory-scoped: a single named file may be one of many in an
+        // application this invocation was never pointed at, so it must not
+        // speak for the application — the same reasoning as `declaredActions`.
+        if isDirectory {
+            totalErrors += reportEntryPoint(directory: resolvedPath, sourceFiles: sourceFiles)
+        }
+
         // Where each route's request body goes (GitLab #477).
-        if isDirectory.boolValue {
+        if isDirectory {
             totalWarnings += reportBodyPolicies(directory: resolvedPath, sourceFiles: sourceFiles)
         }
 
@@ -103,9 +187,50 @@ struct SourceCheckSubcommand: ParsableCommand {
             }
         }
 
-        if totalErrors > 0 {
-            Foundation.exit(1)
+        return (totalErrors, totalWarnings)
+    }
+
+    /// Report `Accept` statements that name a state the contract does not
+    /// declare (GitLab #507).
+    ///
+    /// The runtime checks that the entity is *in* the transition's from-state;
+    /// it never knew which moves exist. The contract does: an entity's states
+    /// are the string `enum` on its state property. Both halves of a
+    /// transition name must be members, and a state that is not declared is
+    /// an error here — before the program runs, before a binary is built.
+    ///
+    /// No contract, or no enum on that property, means no enforcement. That
+    /// is deliberate: contract-first is opt-in everywhere else in ARO (no
+    /// `openapi.yaml`, no HTTP server), and a project that never wrote one
+    /// must keep checking clean.
+    /// - Returns: the number of errors emitted.
+    private func reportUndeclaredTransitions(directory: URL, sourceFiles: [URL]) -> Int {
+        guard let contract = OpenAPILoader.findContract(in: directory),
+              let spec = try? OpenAPILoader.load(from: contract)
+        else { return 0 }
+
+        var errorCount = 0
+        for file in sourceFiles {
+            guard let source = try? String(contentsOfFile: file.path, encoding: .utf8) else { continue }
+            let result = Compiler().compile(source)
+            let diagnostics = TransitionContractValidator.validate(
+                result.program.featureSets,
+                against: spec,
+                contractFilename: contract.lastPathComponent
+            )
+            guard !diagnostics.isEmpty else { continue }
+
+            print("\(file.lastPathComponent):")
+            for diagnostic in diagnostics {
+                print("  \(formatLocation(diagnostic.location)) error: \(diagnostic.message)")
+                for hint in diagnostic.hints {
+                    print("    hint: \(hint)")
+                }
+            }
+            print("  Found \(diagnostics.count) error(s) in \(file.lastPathComponent)")
+            errorCount += diagnostics.count
         }
+        return errorCount
     }
 
     /// Report, per contract route, whether the request body is held in memory
@@ -116,11 +241,185 @@ struct SourceCheckSubcommand: ParsableCommand {
     /// ones are not bounded at all because they never build the body, and
     /// where the contract and the code disagree about which is which.
     /// - Returns: the number of warnings emitted.
+    // MARK: - Entry Point (GitLab #581)
+
+    /// Report an application with no `Application-Start`, or more than one.
+    ///
+    /// The rule itself is `EntryPointCheck` in AROParser, so it is testable
+    /// without driving the CLI; this formats its verdict.
+    /// The first path component of `fileDirectory` below `root`, or `"."` when
+    /// the file sits in `root` itself.
+    static func group(of fileDirectory: URL, under root: URL) -> String {
+        let rootComponents = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let fileComponents = fileDirectory.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+
+        guard fileComponents.count > rootComponents.count,
+              Array(fileComponents.prefix(rootComponents.count)) == rootComponents
+        else { return "." }
+
+        return fileComponents[rootComponents.count]
+    }
+
+    /// Apply `EntryPointCheck` to a directory without printing anything.
+    ///
+    /// `--recursive` needs the same verdict to decide whether a subdirectory
+    /// is one application or a container of them, so the classification is
+    /// shared rather than duplicated (GitLab #824).
+    private func classifyEntryPoints(directory: URL, sourceFiles: [URL]) -> EntryPointCheck.Result {
+        var declarations: [EntryPointCheck.Declaration] = []
+        for file in sourceFiles {
+            guard let source = try? String(contentsOfFile: file.path, encoding: .utf8) else { continue }
+            // The group is the first path component under the directory being
+            // checked, so several entry points in one subdirectory still read
+            // as one application.
+            //
+            // Compared component-wise on symlink-resolved paths, because
+            // trimming `directory.path + "/"` off the file's path as a string
+            // breaks whenever the two spell the same directory differently.
+            // On macOS `/var` is a symlink to `/private/var`, so a project
+            // under `/var/folders/...` had the checked path trimmed out of the
+            // *middle* of the resolved one and every group came back named
+            // `privateAlpha` — one bogus group per application, which then
+            // read as a directory of applications (GitLab #824).
+            let fileDirectory = file.deletingLastPathComponent()
+            let group = Self.group(of: fileDirectory, under: directory)
+            for featureSet in Compiler().compile(source).program.featureSets {
+                declarations.append(EntryPointCheck.Declaration(
+                    name: featureSet.name,
+                    activity: featureSet.businessActivity,
+                    group: group
+                ))
+            }
+        }
+        return EntryPointCheck.classify(declarations)
+    }
+
+    private func reportEntryPoint(directory: URL, sourceFiles: [URL]) -> Int {
+        switch classifyEntryPoints(directory: directory, sourceFiles: sourceFiles) {
+        case .ok:
+            return 0
+
+        case .missing(let swapped):
+            print("\nerror: No \(EntryPointCheck.entryPointName) feature set"
+                  + " — the application has no entry point")
+            if let swapped {
+                print("  hint: (\(swapped.name): \(EntryPointCheck.entryPointName))"
+                      + " has the name and the business activity the other way round")
+                print("  hint: Write: (\(EntryPointCheck.entryPointName): \(swapped.name))")
+            } else {
+                print("  hint: Add: (\(EntryPointCheck.entryPointName): My App) { … }")
+            }
+            return 1
+
+        case .separateApplications(let groups, let multipleWithin):
+            // A directory of applications, not one application. `aro run` and
+            // `aro build` both refuse this path and name a subdirectory to
+            // point at; this used to print a note and exit 0, so a CI job
+            // running `aro check $DIR` passed on a path that cannot run
+            // (GitLab #824).
+            print("\nerror: \(directory.lastPathComponent) contains \(groups.count)"
+                  + " separate applications, not one")
+            for group in groups.prefix(groupsToList) {
+                print("  \(group)")
+            }
+            if groups.count > groupsToList {
+                print("  … and \(groups.count - groupsToList) more")
+            }
+            if let first = groups.first {
+                print("  hint: Check one of them: aro check \(directory.path)/\(first)")
+            }
+            print("  hint: Or check them all: aro check --recursive \(directory.path)")
+            for group in multipleWithin {
+                print("  note: \(group) declares more than one"
+                      + " \(EntryPointCheck.entryPointName); checking it will say so")
+            }
+            return 1
+
+        case .multiple(let starts):
+            print("\nerror: \(starts.count) \(EntryPointCheck.entryPointName) feature sets"
+                  + " — an application must have exactly one")
+            for start in starts {
+                print("  (\(EntryPointCheck.entryPointName): \(start.activity))")
+            }
+            return 1
+        }
+    }
+
+
+    /// How many application names to print before summarising the rest.
+    /// `aro check ./Examples` finds 109; listing them all buries the hint.
+    private var groupsToList: Int { 10 }
+
+    /// Check every application under `root` separately.
+    ///
+    /// "Separately" is the point: without it the command pools every `.aro`
+    /// file under the path into one pseudo-application, so sibling
+    /// applications appear to share feature sets, published symbols and
+    /// entry points. Each directory here gets its own report and its own
+    /// verdict, and a directory that is itself a container is recursed into.
+    private func runRecursive(root: URL) throws {
+        let applications = applicationDirectories(under: root)
+
+        guard !applications.isEmpty else {
+            // No subdirectory holds sources, so the path is one application
+            // (or empty, which `checkApplication` reports).
+            let (errors, _) = try checkApplication(at: root, isDirectory: true)
+            if errors > 0 { throw ExitCode.failure }
+            return
+        }
+
+        var failed: [String] = []
+        for application in applications {
+            print("\n=== \(application.path)")
+            let (errors, _) = try checkApplication(at: application, isDirectory: true)
+            if errors > 0 { failed.append(application.lastPathComponent) }
+        }
+
+        print()
+        if failed.isEmpty {
+            print("✅ \(applications.count) application(s) checked, no errors")
+        } else {
+            print("❌ \(failed.count) of \(applications.count) application(s) have errors:"
+                  + " \(failed.joined(separator: ", "))")
+            throw ExitCode.failure
+        }
+    }
+
+    /// The application directories directly under `root`.
+    ///
+    /// A subdirectory counts when it holds `.aro` files anywhere beneath it.
+    /// One that is itself a directory of applications — `ModulesExample`,
+    /// whose three applications each live one level further down — expands to
+    /// those, so `--recursive` reaches the same units `aro run` accepts.
+    private func applicationDirectories(under root: URL) -> [URL] {
+        let contents = (try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        var found: [URL] = []
+        for entry in contents.sorted(by: { $0.path < $1.path }) {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: entry.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue,
+                  let sources = try? SourceFiles.find(in: entry),
+                  !sources.isEmpty
+            else { continue }
+
+            // Does this subdirectory hold applications of its own? Reuse the
+            // rule rather than guessing from the layout.
+            if case .separateApplications = classifyEntryPoints(directory: entry, sourceFiles: sources) {
+                found.append(contentsOf: applicationDirectories(under: entry))
+            } else {
+                found.append(entry)
+            }
+        }
+        return found
+    }
+
     private func reportBodyPolicies(directory: URL, sourceFiles: [URL]) -> Int {
-        let contract = ["openapi.yaml", "openapi.yml", "openapi.json"]
-            .map { directory.appendingPathComponent($0) }
-            .first { FileManager.default.fileExists(atPath: $0.path) }
-        guard let contract else { return 0 }
+        guard let contract = OpenAPILoader.findContract(in: directory) else { return 0 }
 
         guard let spec = try? OpenAPILoader.load(from: contract) else { return 0 }
 
@@ -218,7 +517,7 @@ struct SourceCheckSubcommand: ParsableCommand {
                 source = try String(contentsOfFile: path, encoding: .utf8)
             } catch {
                 FileHandle.standardError.write(Data("\(label): cannot read file: \(error)\n".utf8))
-                Foundation.exit(1)
+                throw ExitCode.failure
             }
         } else {
             // Treat the argument as the inline snippet itself.
@@ -231,7 +530,7 @@ struct SourceCheckSubcommand: ParsableCommand {
             print("\(label): (empty input)")
             print()
             print("❌ no source to check")
-            Foundation.exit(1)
+            throw ExitCode.failure
         }
 
         // If the snippet is already a full feature set (`(Name: Activity) { … }`),
@@ -324,7 +623,7 @@ struct SourceCheckSubcommand: ParsableCommand {
             }
         }
         if realErrors > 0 {
-            Foundation.exit(1)
+            throw ExitCode.failure
         }
     }
 
@@ -373,35 +672,38 @@ struct SourceCheckSubcommand: ParsableCommand {
             if realErrors > 0 { print("❌ \(realErrors) syntax error(s)") }
             if realWarnings > 0 && warnings { print("⚠️  \(realWarnings) warning(s)") }
         }
-        if realErrors > 0 { Foundation.exit(1) }
+        if realErrors > 0 { throw ExitCode.failure }
     }
 
-    private func findSourceFiles(in directory: URL) throws -> [URL] {
-        let fileManager = FileManager.default
-
-        guard let enumerator = fileManager.enumerator(
-            at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
+    /// Event types handled anywhere in the application.
+    ///
+    /// Parse-only: the business activity is on the feature-set header, so no
+    /// semantic analysis is needed, and a file that does not parse simply
+    /// contributes nothing — its own errors are reported when it is checked.
+    private func handledEventTypes(in files: [URL]) -> Set<String> {
+        var handled: Set<String> = []
+        for file in files {
+            guard let source = try? String(contentsOf: file, encoding: .utf8),
+                  let tokens = try? Lexer.tokenize(source),
+                  let program = try? Parser(tokens: tokens).parse()
+            else { continue }
+            handled.formUnion(EventAnalyzer.handledEventTypes(in: program))
         }
-
-        var sourceFiles: [URL] = []
-
-        for case let fileURL as URL in enumerator {
-            if fileURL.pathExtension == "aro" {
-                sourceFiles.append(fileURL)
-            }
-        }
-
-        return sourceFiles.sorted { $0.path < $1.path }
+        return handled
     }
 
-    private func checkFile(_ file: URL) throws -> (errors: Int, warnings: Int) {
+    private func checkFile(
+        _ file: URL,
+        handledEvents: Set<String> = [],
+        declaredActions: UserActionRegistry? = nil
+    ) throws -> (errors: Int, warnings: Int) {
         let source = try String(contentsOf: file, encoding: .utf8)
         let compiler = Compiler()
-        let result = compiler.compile(source)
+        let result = compiler.compile(
+            source,
+            externallyHandledEvents: handledEvents,
+            declaredUserActions: declaredActions
+        )
 
         let errors = result.diagnostics.filter { $0.severity == .error }
         let warningDiags = result.diagnostics.filter { $0.severity == .warning }
@@ -525,9 +827,10 @@ struct PluginCheckSubcommand: ParsableCommand {
             if !plugins.isEmpty {
                 print("")
                 print("Plugin details:")
+                let lockedPlugins = try pm.lockFile.load()
                 for plugin in plugins {
                     let constraint = plugin.manifest.aroVersion ?? "(any)"
-                    let lock = pm.lockFile.load().entry(for: plugin.manifest.name)
+                    let lock = lockedPlugins.entry(for: plugin.manifest.name)
                     let commit = lock?.commit.map { String($0.prefix(7)) } ?? "not locked"
                     print("   \(plugin.manifest.name) v\(plugin.manifest.version)")
                     print("     aro-version: \(constraint)")

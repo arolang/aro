@@ -15,22 +15,8 @@ You don't think about threads, locks, race conditions, or async/await. You think
 
 Every feature set runs asynchronously when triggered by an event:
 
-```
-+-----------------------------------------------------+
-|                    Event Bus                         |
-|                                                      |
-|  HTTP Request --+---> (listUsers: User API)          |
-|                 |                                    |
-|  Socket Data ---+---> (Handle Data: Socket Handler)  |
-|                 |                                    |
-|  File Changed --+---> (Process File: File Handler)   |
-|                 |                                    |
-|  UserCreated ---+---> (Send Email: Notification)     |
-|                                                      |
-|  (Multiple events trigger multiple feature sets     |
-|   running concurrently)                              |
-+-----------------------------------------------------+
-```
+An HTTP request, socket data, a file change and a `UserCreated` event each
+reach their own feature set, and those executions do not wait for one another.
 
 When multiple events arrive, multiple feature sets execute simultaneously. 100 HTTP requests = 100 concurrent feature set executions.
 
@@ -73,14 +59,14 @@ When multiple events arrive, multiple feature sets execute simultaneously. 100 H
 
   <!-- Sequential bar (gray) spanning all three handlers -->
   <rect x="212" y="150" width="130" height="30" rx="4" fill="#f3f4f6" stroke="#9ca3af" stroke-width="2"/>
-  <text x="277" y="169" text-anchor="middle" font-size="9" fill="#374151">statements execute</text>
+  <text x="277" y="169" text-anchor="middle" font-size="9" fill="#374151">statements overlap</text>
 
   <!-- Title: sequential within each -->
-  <text x="277" y="192" text-anchor="middle" font-size="9" fill="#374151" font-style="italic">ordered within each</text>
+  <text x="277" y="192" text-anchor="middle" font-size="9" fill="#374151" font-style="italic">effects still in source order</text>
 </svg>
 </div>
 
-## Statements Are Ordered
+## Statements Start In Order
 
 Inside a feature set, statements are written and read in order:
 
@@ -103,6 +89,7 @@ A statement's action starts where it is written; the program waits for it at the
 
 ```aro
 (Report: Analytics) {
+    Create the <seed> with 3.
     Read the <content> from "./big.csv".        (* starts *)
     Compute the <token> from <seed> * 7919.     (* starts — does not wait for the read *)
     Compute the <lines: count> from <content>.  (* waits for the read, here *)
@@ -397,7 +384,7 @@ Output (example):
 (* Each request triggers this independently *)
 (getUser: User API) {
     Extract the <id> from the <pathParameters: id>.
-    Retrieve the <user> from the <user-repository> where <id> = <id>.
+    Retrieve the <user> from the <user-repository> where id = <id>.
     Return an <OK: status> with <user>.
 }
 ```
@@ -438,26 +425,28 @@ Output (example):
 }
 ```
 
-## CrawlPage Event Deduplication
+## Handling an Event Once
 
-When building web crawlers or recursive-fetch workflows with `CrawlPage` events, the runtime automatically deduplicates events by URL. If a URL is emitted more than once (because multiple pages link to the same target), only the first emission triggers the handler — subsequent ones are silently dropped.
+A handler that may be told the same thing twice says so, by naming the payload field that identifies an event: `Handler<dedupe:url>`. The first event carrying a given value runs the handler; later events carrying the same value are skipped.
 
 ```aro
-(Crawl Page: Web Crawler) {
+(Crawl Page: CrawlPage Handler<dedupe:url>) {
     Extract the <url> from the <event: url>.
     Fetch the <page> from <url>.
     Extract the <links> from the <page: links>.
 
-    (* The runtime deduplicates: already-visited URLs are skipped *)
+    (* Already-visited URLs are skipped — the handler declared <dedupe:url> *)
     for each <link> in <links> {
-        Emit a <CrawlPage: event> with <link>.
+        Emit a <CrawlPage: event> with { url: <link>, base: <base> }.
     }
 
     Return an <OK: status> for the <crawl>.
 }
 ```
 
-The deduplication store is bounded to **100 000 URLs** (FIFO eviction) so that very large crawls cannot exhaust memory. If your crawl needs to revisit URLs or requires a larger cap, track visited state explicitly in a repository.
+It combines with state guards — `Handler<status:new;dedupe:url>` — and applies to any event, not just crawls: a webhook that retries, a queue that redelivers, a file watcher that reports the same path twice.
+
+Each handler keeps its own store, bounded to **100 000 identities** (oldest evicted first) so that an endless stream cannot exhaust memory. If your crawl needs to revisit URLs or remember more than that, track visited state explicitly in a repository.
 
 ---
 
@@ -466,14 +455,15 @@ The deduplication store is bounded to **100 000 URLs** (FIFO eviction) so that v
 | Concept | Behavior |
 |---------|----------|
 | Feature sets | Run concurrently — every trigger is an independent execution |
-| Statements | Sequential, in source order; independent statements do **not** overlap |
-| `parallel for each` | The one place you ask for concurrency; bounded, non-deterministic order |
+| Statements | Start in source order; each waits at the first read of its result, so independent ones **do** overlap |
+| Effects (`Log`, `Store`, `Emit`, `Send`, `Sleep`, …) | Never defer — observable order is the written order |
+| `parallel for each` | Where you ask for fan-out explicitly; bounded, non-deterministic order |
 | Events | `Emit` does not block; handlers run on their own |
 | Shared state | Repositories and published symbols, each operation atomic |
 | Concurrency primitives | None in the language; the runtime has them all |
-| CrawlPage dedup | Automatic, bounded to 100K URLs |
+| `Handler<dedupe:field>` | Opt-in per handler, bounded to 100K identities |
 
-Write sequential code per feature set. Let events and `parallel for each` provide the concurrency. The full specification is ARO-0088.
+Write your feature sets in the order the story reads. The runtime overlaps what is independent, keeps effects where you put them, and gives you `parallel for each` for the fan-out you want on purpose. `ARO_NO_DEFER=1` turns the overlap off if you need to know whether a bug is order-related. The full specification is ARO-0088.
 
 ---
 

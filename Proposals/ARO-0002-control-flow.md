@@ -36,6 +36,7 @@ Guarded statements execute only when a condition is true.
 
 ```ebnf
 guarded_statement = aro_statement_base , "when" , condition , "." ;
+guarded_block     = "when" , condition , "{" , { statement } , "}" ;
 ```
 
 **Format:**
@@ -58,6 +59,65 @@ Throw a <NotFoundError> for the <user> when <user: record> is null.
 (* Log admin access *)
 Log "Admin access detected" to the <audit> when <user: role> == "admin".
 ```
+
+### Guarded blocks
+
+When several statements share one condition, `when` also takes a block
+(GitLab #516):
+
+```aro
+when <booking-date> before <deadline> {
+    Log "Booking accepted" to the <console>.
+    Store the <booking> into the <booking-repository>.
+}
+```
+
+This is the suffix form said once instead of once per statement, and it
+means exactly that: the block groups statements, it does not open a
+scope, so what it binds is visible afterwards. A `Return` inside it ends
+the feature set as it would anywhere else.
+
+### Temporal comparison
+
+`before` and `after` compare two instants — dates, or the ISO-8601
+strings dates arrive as over HTTP and in JSON — and sit at the same
+precedence as `<` and `>`:
+
+```aro
+when <event-date> after <now> {
+    Log "Event is upcoming" to the <console>.
+}
+
+Filter the <overdue> from the <invoices> where <due> before <now>.
+```
+
+They read as the domain says them and order as the comparisons they
+are; comparing something that is neither a date nor a number raises,
+rather than quietly answering false.
+
+### Membership
+
+`in` tests whether a value belongs to a container, and sits at the same
+precedence as the other comparisons:
+
+```aro
+when <order-date> in <sale-period> {
+    Compute the <discount> from <price> * 0.2.
+}
+
+Log "Priority" to the <console> when <tier> in ["gold", "platinum"].
+```
+
+It is the inverse of `contains` — `<xs> contains <x>` and `<x> in <xs>`
+are the same test — and dispatches on the **right** operand the way
+`contains` dispatches on the left: a `date-range` tests interval
+membership inclusive of both endpoints (ARO-0041 §1.4), a
+list/collection tests element membership, a string tests substring
+containment, and a map/object tests key membership.
+
+`in` is also a delimiter in `for each <x> in <xs>` and an operator in a
+`where` clause. Neither is ambiguous with this one: both consume the
+keyword before any expression is parsed.
 
 ### 1.3 Semantics
 
@@ -89,7 +149,7 @@ comparison       = expression , comparison_op , expression ;
 
 comparison_op    = "is" | "is not" | "==" | "!="
                  | "<" | ">" | "<=" | ">="
-                 | "equals" | "contains" | "matches" ;
+                 | "equals" | "contains" | "matches" | "subset" , [ "of" ] ;
 
 existence_check  = expression , "exists"
                  | expression , "is" , "defined"
@@ -113,13 +173,21 @@ type_check       = expression , "is" , [ "a" | "an" ] , type_name ;
 | `>=` | Greater than or equal | `<score> >= 80` |
 | `equals` | Deep equality | `<obj-a> equals <obj-b>` |
 | `contains` | Membership / substring (dispatches on left operand) | `<roles> contains "admin"`, `<text> contains "error"` |
+| `in` | Membership, the inverse of `contains` (dispatches on right operand) | `<order-date> in <sale-period>`, `"admin" in <roles>` |
 | `matches` | Regex match | `<email> matches /.*@.*\.com/` |
+| `subset of` | Set containment — every element of the left is in the right (ARO-0042 §3.6) | `<required-roles> subset of <user-roles>` |
 
 The `contains` operator picks its comparison from the **runtime type of the
 left operand**: a list/collection tests element membership, a string tests
 substring containment (right operand must also be a string), and a map/object
 tests key membership. All other left-operand types evaluate to `false`. See
-ARO-0001 (Pattern Matching) for the full dispatch table.
+ARO-0001 §Pattern Matching for the full dispatch table.
+
+`subset of` asks the same question of a whole collection rather than one
+element, and answers it with **set** semantics — a duplicate on the left does
+not make a new member, and the empty set is a subset of everything. ARO-0042
+§3.6 has the per-type table and the reason it is an operator rather than a
+Compute qualifier. The `of` may be omitted; the proposals write it.
 
 ### 2.3 Existence Checks
 
@@ -235,18 +303,18 @@ Guards add conditions to case clauses using `where`:
 ```aro
 match <user: subscription> {
     case <premium> where <user: credits> > 0 {
-        Grant the <premium-features> for the <user>.
-        Deduct the <credit> from the <user: account>.
+        Update the <user> with { tier: "premium" }.
+        Compute the <balance> from <user: credit> - 1.
     }
     case <premium> {
         Log "Low credits for premium user" to the <console>.
-        Grant the <basic-features> for the <user>.
+        Update the <user> with { tier: "basic" }.
     }
     case <basic> {
-        Grant the <basic-features> for the <user>.
+        Update the <user> with { tier: "basic" }.
     }
     otherwise {
-        Redirect the <user> to the <subscription-page>.
+        Return an <Error: status> with { redirect: "/subscribe" }.
     }
 }
 ```
@@ -337,13 +405,13 @@ ARO provides bounded, deterministic iteration over collections.
 ```ebnf
 foreach_loop = "for" , "each" , "<" , item_name , ">" ,
                [ "at" , "<" , index_name , ">" ] ,
-               "in" , "<" , collection , ">" ,
+               "in" , collection ,
                [ "where" , condition ] ,
                block ;
 
 item_name    = compound_identifier ;
 index_name   = compound_identifier ;
-collection   = qualified_noun ;
+collection   = "<" , qualified_noun , ">" | expression ;
 ```
 
 **Format:**
@@ -361,6 +429,38 @@ for each <item> at <index> in <collection> {
 }
 ```
 
+#### The Collection Slot
+
+The collection is either a **noun** — `<items>`, or `<team: members>` for a
+field — or any **expression**:
+
+```aro
+for each <n> in [1, 2, 3] {                 (* list literal — no Create needed *)
+    Log <n> to the <console>.
+}
+
+for each <line> in <order>.lines { … }      (* field access *)
+for each <n> in (<offsets>) { … }           (* parenthesised expression *)
+for each <n> in [<base>, <base-plus-one>] { … }   (* elements are expressions too *)
+```
+
+The expression is evaluated **once**, before the first iteration — never per
+element. A `where` filter and an `at <index>` clause apply either way.
+
+The noun form is not sugar for a one-element expression: only a name can carry
+specifiers, and only a name reaches the lazy-stream iteration path
+([ARO-0051](ARO-0051-streaming-execution.md)) that iterates a stream in O(1)
+memory. An expression that *evaluates* to a stream streams as well; a list
+literal is a value and is iterated as one.
+
+There is no range literal *yet*. `for each <n> in [1..10]` is not ARO — count
+with the range loop, `for <n> from 1 to 10 { … }`, whose upper bound is
+exclusive (it binds 1…9). A `..` / `..<` range syntax is not part of this
+proposal; it is specified separately in
+[ARO-0089](ARO-0089-ranges.md), which also explains why `[1..10]` stays an
+error once ranges exist and how the two counting forms differ at their upper
+bound.
+
 #### Basic Iteration
 
 ```aro
@@ -369,7 +469,7 @@ for each <item> at <index> in <collection> {
 
     for each <item> in <items> {
         Validate the <availability> for the <item>.
-        Reserve the <quantity> for the <item>.
+        Store the <reservation> into the <reservation-repository> with { item: <item> }.
     }
 
     Return an <OK: status> for the <order>.
@@ -424,7 +524,7 @@ Access the current index with `at`:
             <Add> the <score> to the <department: metrics>.
         }
 
-        Generate the <report> for the <department>.
+        Render the <report> to the <template: "department.tpl"> with <department>.
     }
 
     Return an <OK: status> for the <analytics>.
@@ -439,7 +539,7 @@ For concurrent processing of independent items:
 
 ```ebnf
 parallel_foreach = "parallel" , "for" , "each" , "<" , item_name , ">" ,
-                   "in" , "<" , collection , ">" ,
+                   "in" , collection ,
                    [ "with" , "<" , "concurrency" , ":" , number , ">" ] ,
                    [ "where" , condition ] ,
                    block ;
@@ -448,13 +548,21 @@ parallel_foreach = "parallel" , "for" , "each" , "<" , item_name , ">" ,
 **Format:**
 ```aro
 parallel for each <item> in <items> {
-    Process the <result> for the <item>.
+    Compute the <result: uppercase> from the <item>.
 }
 
 parallel for each <item> in <items> with <concurrency: 4> {
     Fetch the <data> from the <external-api>.
 }
+
+parallel for each <n> in [1, 2, 3] with <concurrency: 2> {
+    Send the <ping> to the <host>.
+}
 ```
+
+The collection slot is the same one the sequential form takes — a noun or an
+expression — and it is likewise evaluated once, on the loop's own thread,
+before any iteration starts.
 
 #### Parallel Processing
 
@@ -680,11 +788,22 @@ Extract the <selected: 0,2,4> from the <letters>.
 
 | Access Type | Returns |
 |-------------|---------|
-| Single element (first, last, numeric) | Single value or empty string if out of bounds |
-| Range (3-5) | Array of elements |
+| Single element (first, last, numeric) | Single value; see below when out of bounds |
+| Range (3-5) | Array of elements, clamped to the list |
 | Pick (3,5,7) | Array of elements |
 
-Out-of-bounds indices are silently ignored.
+**Out of bounds is currently an accident, not a rule.** A numeric specifier
+past the end falls through to the "unknown specifier" branch and binds the
+**whole collection** — `Extract the <item: 5> from the <short>.` on a two-element
+list binds `[1, 2]`, not an empty string and not a null. The subscript form
+`<items>[99]` behaves differently again, and differently between modes: the
+interpreter throws, the compiled binary returns `""`. ARO-0038 §6 says `nil` and
+this table used to say empty string; none of the three descriptions matched.
+Tracked as GitLab #843, which has to settle the behaviour before either document
+can state one.
+
+Empty-list access (`<empty: first>`) does bind an empty value, as ARO-0038 §6.2
+says.
 
 ---
 
@@ -845,7 +964,7 @@ condition_atom    = comparison | existence | type_check
 comparison        = expression , comp_op , expression ;
 comp_op           = "is" | "is" , "not" | "==" | "!="
                   | "<" | ">" | "<=" | ">="
-                  | "equals" | "contains" | "matches" ;
+                  | "equals" | "contains" | "matches" | "subset" , [ "of" ] ;
 
 existence         = expression , ( "exists" | "is" , "defined"
                                  | "is" , "null" | "is" , "empty" ) ;
@@ -879,7 +998,7 @@ keyword          += "when" | "match" | "case" | "otherwise" | "where"
             case true {
                 (* Reserve inventory for all items *)
                 for each <item> in <items> {
-                    Reserve the <quantity> from the <inventory> for the <item>.
+                    Store the <reservation> into the <reservation-repository> with <item>.
                 }
 
                 (* Update order status *)
@@ -936,7 +1055,7 @@ keyword          += "when" | "match" | "case" | "otherwise" | "where"
                     Return an <OK: status> with the <session-token>.
                 }
                 otherwise {
-                    Increment the <failed-attempts> for the <user>.
+                    Compute the <failed-attempts> from <user: attempts> + 1.
                     <Lock> the <user: account> for the <security-policy>
                         when <failed-attempts> >= 5.
                     Return an <Unauthorized: error> for the <request>.

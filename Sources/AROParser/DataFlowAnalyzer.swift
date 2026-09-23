@@ -117,7 +117,11 @@ public struct DataFlowAnalyzer {
             if !usedVariables.contains(name) {
                 diagnostics.warning(
                     "Variable '\(name)' is defined but never used",
-                    at: symbol.definedAt.start
+                    at: symbol.definedAt.start,
+                    // Consequential (GitLab #509): when the statement that
+                    // was meant to use the variable itself errored, this is
+                    // fallout, not the finding — rank it below root causes.
+                    category: .consequential
                 )
             }
         }
@@ -218,7 +222,15 @@ public struct DataFlowAnalyzer {
         }
 
         func visit(_ node: RequireStatement) -> Result {
-            analyzer.analyzeRequireStatement(node, builder: builder)
+            analyzer.analyzeRequireStatement(
+                node, builder: builder, definedSymbols: &definedSymbols
+            )
+        }
+
+        func visit(_ node: WhenStatement) -> Result {
+            analyzer.analyzeWhenStatement(
+                node, builder: builder, definedSymbols: &definedSymbols
+            )
         }
 
         func visit(_ node: MatchStatement) -> Result {
@@ -243,9 +255,14 @@ public struct DataFlowAnalyzer {
             (DataFlowInfo(), [])
         }
 
+        func visit(_ node: RangeLoop) -> Result {
+            analyzer.analyzeRangeLoop(
+                node, builder: builder, definedSymbols: &definedSymbols
+            )
+        }
+
         // Fallback nodes — the old `as?`-chain matched none of these and so
         // returned the empty default. Keep that behaviour explicit.
-        func visit(_ node: RangeLoop) -> Result { (DataFlowInfo(), []) }
         func visit(_ node: PipelineStatement) -> Result { (DataFlowInfo(), []) }
         func visit(_ node: ErrorStatement) -> Result { (DataFlowInfo(), []) }
     }
@@ -267,15 +284,18 @@ public struct DataFlowAnalyzer {
         let resultName = statement.result.base
         let objectName = statement.object.noun.base
 
-        // `with 2 seconds.` / `with 1 minute.` stores the time unit as the
+        // `with 2 seconds.` / `for 300ms.` stores the time unit as the
         // object base (the runtime reads it as an interval multiplier — see
-        // ScheduleAction). The unit word is not a variable reference:
-        // without this guard the analyzer reports "Variable 'seconds' used
-        // before definition" and records a phantom external dependency for
-        // every `Schedule … with N <unit>` statement.
+        // ScheduleAction and SleepAction). The unit word is not a variable
+        // reference: without this guard the analyzer reports
+        // "Variable 'seconds' used before definition" and records a phantom
+        // external dependency for every `Schedule … with N <unit>` statement.
+        // The vocabulary is DurationUnitCatalog (GitLab #502) — a partial
+        // copy here missed `milliseconds`, `ms`, `s`, `m`, `min` and `h`,
+        // so exactly the short suffixes the Sleep fix recommends drew the
+        // phantom warning.
         let objectIsTimeUnit: Bool = {
-            guard ["second", "seconds", "minute", "minutes", "hour", "hours"]
-                .contains(objectName) else { return false }
+            guard DurationUnitCatalog.isUnit(objectName) else { return false }
             switch statement.valueSource {
             case .literal(.integer), .literal(.float):
                 return true
@@ -314,10 +334,25 @@ public struct DataFlowAnalyzer {
             }
         }
 
-        // ARO-0018: Extract variables from where clause if present
-        if let whereClause = statement.queryModifiers.whereClause {
-            let whereVars = extractVariables(from: whereClause.value)
-            for varName in whereVars {
+        // ARO-0018: Extract variables from every where predicate (GitLab #498:
+        // a compound condition carries one value expression per predicate)
+        if let whereCondition = statement.queryModifiers.whereCondition {
+            for predicate in whereCondition.predicates {
+                let whereVars = extractVariables(from: predicate.value)
+                for varName in whereVars {
+                    if !definedSymbols.contains(varName) && !isKnownExternal(varName) {
+                        dependencies.insert(varName)
+                    }
+                    inputs.insert(varName)
+                }
+            }
+        }
+
+        // ARO-0036: `matching <pattern>` reads the glob out of a variable, so
+        // that variable is an input like any other (GitLab #518).
+        if let matching = statement.queryModifiers.matchingPattern {
+            let matchVars = extractVariables(from: matching)
+            for varName in matchVars {
                 if !definedSymbols.contains(varName) && !isKnownExternal(varName) {
                     dependencies.insert(varName)
                 }
@@ -334,6 +369,48 @@ public struct DataFlowAnalyzer {
                 }
                 inputs.insert(varName)
             }
+        }
+
+        // A verb whose *result slot* names content to read, when that name is
+        // already bound.
+        //
+        // `Append the <log-line> to the <file: "./app.log">.` is
+        // `AppendAction`'s own documented primary form, and the action does
+        // read the content from the result slot:
+        //
+        //     } else if let value: String = context.resolve(result.base) {
+        //         content = value
+        //
+        // But the analyzer treated the slot as a *binding*, so the variable
+        // holding the content was being rebound and the immutability check
+        // rejected the statement before the action could run — with a hint
+        // suggesting `<log-line-updated>`, which is unbound and would append
+        // the empty string (GitLab #580).
+        //
+        // `store`, `write`, `emit`, `save`, `persist` and `send` already had
+        // this rule inside the `.response` branch; `append` belongs with them.
+        // It is applied here rather than there so it holds regardless of which
+        // role branch the verb takes — `append` classifies as `.own` today and
+        // `.response` once the role taxonomy is unified (GitLab #585).
+        //
+        // Scoped twice. The name must be *already defined* — the same guard
+        // the `.response` branch uses — and the statement must carry no `with`
+        // clause: `Append the <entry> to the <file: …> with "…"` takes its
+        // content from the literal, exactly as `AppendAction` prefers
+        // `_literal_` over the result slot, so there the slot really is an
+        // output and binds an `AppendResult`.
+        if Self.resultIsContentVerbs.contains(statement.action.verb.lowercased()),
+           definedSymbols.contains(resultName),
+           statement.rangeModifiers.withClause == nil {
+            inputs.insert(resultName)
+            if definedSymbols.contains(objectName) || isKnownExternal(objectName) {
+                inputs.insert(objectName)
+            }
+            sideEffects.append("\(statement.action.verb):\(resultName)")
+            return (
+                DataFlowInfo(inputs: inputs, outputs: outputs, sideEffects: sideEffects),
+                dependencies
+            )
         }
 
         // Determine data flow based on action semantic role
@@ -394,13 +471,55 @@ public struct DataFlowAnalyzer {
             if definedSymbols.contains(objectName) || isKnownExternal(objectName) {
                 inputs.insert(objectName)
             }
-            let exportDataVerbs = ["store", "write", "emit", "save", "persist", "send"]
-            if exportDataVerbs.contains(statement.action.verb.lowercased()) {
+            if Self.resultIsContentVerbs.contains(statement.action.verb.lowercased()) {
                 if definedSymbols.contains(resultName) {
                     inputs.insert(resultName)
                 }
             }
             sideEffects.append("\(statement.action.verb):\(resultName)")
+
+            // GitLab #515: `Store the <ticket> into the <ticket-repository>
+            // with { … }` binds the stored record to <ticket> — the payload is
+            // the value, so the result slot is an output here, not a read of
+            // something defined earlier. Without this the record is invisible
+            // to the analyzer and every later use reports "External dependency
+            // 'ticket' is not published by any feature set".
+            //
+            // Scoped to the payload form: the `<stored: user>` spelling reads a
+            // variable that already exists, and the bare spelling stores one, so
+            // neither defines a name.
+            // StoreAction.verbs, mirrored here because AROParser cannot see it.
+            // `append` joins them: the block above hands the `with` form to
+            // this branch precisely because the slot is an output there, and
+            // an output that names an existing variable is a rebind. Before
+            // the role taxonomy was unified `append` classified as `.own`, so
+            // that branch ran the check and this one never had to — the two
+            // changes are individually correct and silently drop the check
+            // when combined (GitLab #580, #585).
+            let storeVerbs = ["store", "save", "persist", "append"]
+            if storeVerbs.contains(statement.action.verb.lowercased()),
+               statement.rangeModifiers.withClause != nil,
+               statement.result.typeAnnotation == nil,
+               statement.object.preposition == .into || statement.object.preposition == .to {
+                // A name that already holds a value cannot also hold the stored
+                // record — the runtime refuses the rebind, so say so here where
+                // it is cheap to fix (ARO-0001 immutability).
+                checkImmutabilityViolation(
+                    name: resultName, verb: statement.action.verb,
+                    objectName: objectName, preposition: statement.object.preposition,
+                    span: statement.result.span,
+                    definedSymbols: definedSymbols, inMutableScope: inMutableScope
+                )
+                outputs.insert(resultName)
+                builder.define(
+                    name: resultName,
+                    definedAt: statement.span,
+                    visibility: .internal,
+                    source: .computed,
+                    dataType: TypeInferencer.inferResultType(statement)
+                )
+                definedSymbols.insert(resultName)
+            }
 
         case .export:
             break
@@ -439,6 +558,17 @@ public struct DataFlowAnalyzer {
         )
     }
 
+    /// Verbs that read the value in their **result slot** rather than binding
+    /// one there.
+    ///
+    /// `Store the <a> into the <repo>.`, `Write the <text> to the <file>.`,
+    /// `Append the <line> to the <file>.` — the slot names what to write. The
+    /// first five have always been handled; `append` was missing, which made
+    /// its own documented primary form a rebinding error (GitLab #580).
+    static let resultIsContentVerbs: Set<String> = [
+        "store", "write", "emit", "save", "persist", "send", "append",
+    ]
+
     // MARK: - Immutability Check
 
     /// Checks whether rebinding a variable would violate immutability rules
@@ -455,13 +585,48 @@ public struct DataFlowAnalyzer {
             diagnostics.error(
                 "Cannot rebind variable '\(name)' - variables are immutable",
                 at: span.start,
-                hints: [
-                    "Variable '\(name)' was already defined earlier in this feature set",
-                    "Create a new variable with a different name instead",
-                    "Example: <\(verb)> the <\(name)-updated> \(preposition.rawValue) the <\(objectName)>"
-                ]
+                hints: hintsForRebinding(
+                    name: name, verb: verb, objectName: objectName, preposition: preposition)
             )
         }
+    }
+
+
+    /// Hints for an immutability violation.
+    ///
+    /// The generic advice — bind a differently-named variable — is right for a
+    /// value and wrong for `Configure`, whose result names a *thing being
+    /// configured* rather than a value being produced. Two settings on one
+    /// repository is the natural spelling and reads as a rebinding:
+    ///
+    ///     Configure the <cache-repository: ttl> with 60.
+    ///     Configure the <cache-repository: maxSize> with 500.
+    ///
+    /// Advising `<cache-repository-updated>` there is nonsense: that names a
+    /// different repository, so the program would compile and configure the
+    /// wrong thing. The object form sets both at once and is what to write
+    /// (GitLab #564).
+    private func hintsForRebinding(
+        name: String,
+        verb: String,
+        objectName: String,
+        preposition: Preposition
+    ) -> [String] {
+        let alreadyDefined = "Variable '\(name)' was already defined earlier in this feature set"
+
+        if verb.lowercased() == "configure" {
+            return [
+                alreadyDefined,
+                "Configure takes every setting at once, in one object",
+                "Example: <Configure> the <\(name)> with { setting: value, other: value }",
+            ]
+        }
+
+        return [
+            alreadyDefined,
+            "Create a new variable with a different name instead",
+            "Example: <\(verb)> the <\(name)-updated> \(preposition.rawValue) the <\(objectName)>",
+        ]
     }
 
     // MARK: - Publish Statement
@@ -498,8 +663,15 @@ public struct DataFlowAnalyzer {
 
     private func analyzeRequireStatement(
         _ statement: RequireStatement,
-        builder: SymbolTableBuilder
+        builder: SymbolTableBuilder,
+        definedSymbols: inout Set<String>
     ) -> (DataFlowInfo, Set<String>) {
+        // A Require introduces the name, so later statements read a symbol that
+        // is defined rather than an unresolved one. Without this every use of a
+        // Required variable was reported as an unpublished external dependency,
+        // which is the opposite of what the statement declares (GitLab #828).
+        definedSymbols.insert(statement.variableName)
+
         builder.define(
             name: statement.variableName,
             definedAt: statement.span,
@@ -612,14 +784,33 @@ public struct DataFlowAnalyzer {
         var sideEffects: [String] = []
         var dependencies: Set<String> = []
 
-        let collectionName = statement.collection.base
-        if !definedSymbols.contains(collectionName) && !isKnownExternal(collectionName) {
-            diagnostics.warning(
-                "Collection '\(collectionName)' used in for-each before definition",
-                at: statement.collection.span.start
-            )
+        // The collection is either a noun or an expression (GitLab #519). A noun
+        // is one input and can be reported as undefined by name; an expression
+        // contributes every variable it reads.
+        let collectionName: String
+        if let noun = statement.collection {
+            collectionName = noun.base
+            if !definedSymbols.contains(collectionName) && !isKnownExternal(collectionName) {
+                diagnostics.warning(
+                    "Collection '\(collectionName)' used in for-each before definition",
+                    at: noun.span.start
+                )
+            }
+            inputs.insert(collectionName)
+        } else {
+            collectionName = statement.collectionLabel
+            if let expression = statement.collectionExpression {
+                for varName in extractVariables(from: expression) {
+                    if !definedSymbols.contains(varName) && !isKnownExternal(varName) {
+                        diagnostics.warning(
+                            "Collection '\(varName)' used in for-each before definition",
+                            at: expression.span.start
+                        )
+                    }
+                    inputs.insert(varName)
+                }
+            }
         }
-        inputs.insert(collectionName)
 
         if let filter = statement.filter {
             let filterVars = extractVariables(from: filter)
@@ -684,6 +875,76 @@ public struct DataFlowAnalyzer {
         )
     }
 
+    // MARK: - Range Loop (ARO-0002)
+
+    /// `for <i> from <a> to <b> { … }`.
+    ///
+    /// This node used to fall through to the visitor's empty default, so the
+    /// analysis never saw it at all: variables read in the bounds or anywhere
+    /// in the body were missing from `usedVariables`, and the LAST binding of
+    /// a loop bound was reported "defined but never used" while the loop
+    /// right below it read the value. The Crawler hit exactly that —
+    /// `for <pass> from 0 to <max-iters>` did not count as a read of
+    /// `max-iters`, and a repair tool acting on the false warning would have
+    /// deleted a live binding.
+    private func analyzeRangeLoop(
+        _ statement: RangeLoop,
+        builder: SymbolTableBuilder,
+        definedSymbols: inout Set<String>
+    ) -> (DataFlowInfo, Set<String>) {
+        var inputs: Set<String> = []
+        var outputs: Set<String> = []
+        var sideEffects: [String] = []
+        var dependencies: Set<String> = []
+
+        // The bounds are reads.
+        for bound in [statement.from, statement.to] {
+            for varName in extractVariables(from: bound) {
+                if !definedSymbols.contains(varName) && !isKnownExternal(varName) {
+                    dependencies.insert(varName)
+                }
+                inputs.insert(varName)
+            }
+        }
+
+        // The loop variable is scoped to the body, like for-each's item.
+        var loopDefinedSymbols = definedSymbols
+        builder.define(
+            name: statement.variable,
+            definedAt: statement.span,
+            visibility: .internal,
+            source: .computed,
+            dataType: .integer
+        )
+        loopDefinedSymbols.insert(statement.variable)
+
+        // The loop machinery itself reads the counter on every iteration to
+        // advance and compare against the bound, so it is never "unused" —
+        // and `for <pass> from 0 to <n>` with an unread counter is the
+        // idiomatic way to repeat n times; there is no bare repeat form to
+        // point the warning at.
+        inputs.insert(statement.variable)
+
+        for bodyStatement in statement.body {
+            let (flow, newDeps) = analyzeStatement(
+                bodyStatement,
+                builder: builder,
+                definedSymbols: &loopDefinedSymbols
+            )
+            inputs.formUnion(flow.inputs)
+            outputs.formUnion(flow.outputs)
+            sideEffects.append(contentsOf: flow.sideEffects)
+            dependencies.formUnion(newDeps)
+        }
+
+        outputs.remove(statement.variable)
+
+        return (
+            DataFlowInfo(inputs: inputs, outputs: outputs, sideEffects: sideEffects),
+            dependencies
+        )
+    }
+
     // MARK: - While Loop
 
     private func analyzeWhileLoop(
@@ -723,13 +984,54 @@ public struct DataFlowAnalyzer {
         )
     }
 
+    /// A guarded block reads its condition and whatever its body
+    /// reads; its body's bindings are conditional, so they are
+    /// treated like a loop body's — visible, but produced under a
+    /// guard (GitLab #516).
+    private func analyzeWhenStatement(
+        _ statement: WhenStatement,
+        builder: SymbolTableBuilder,
+        definedSymbols: inout Set<String>
+    ) -> (DataFlowInfo, Set<String>) {
+        var inputs: Set<String> = []
+        var outputs: Set<String> = []
+        var sideEffects: [String] = []
+        var dependencies: Set<String> = []
+
+        for varName in extractVariables(from: statement.condition) {
+            if !definedSymbols.contains(varName) && !isKnownExternal(varName) {
+                dependencies.insert(varName)
+            }
+            inputs.insert(varName)
+        }
+
+        for bodyStatement in statement.body {
+            let (flow, newDeps) = analyzeStatement(
+                bodyStatement,
+                builder: builder,
+                definedSymbols: &definedSymbols,
+                inMutableScope: true
+            )
+            inputs.formUnion(flow.inputs)
+            outputs.formUnion(flow.outputs)
+            sideEffects.append(contentsOf: flow.sideEffects)
+            dependencies.formUnion(newDeps)
+        }
+
+        return (
+            DataFlowInfo(inputs: inputs, outputs: outputs, sideEffects: sideEffects),
+            dependencies
+        )
+    }
+
     // MARK: - Dependency Verification
 
     /// Verifies that external dependencies are published by some feature set
     public func verifyDependencies(_ analyzed: AnalyzedFeatureSet, globalRegistry: GlobalSymbolRegistry) {
         for dependency in analyzed.dependencies {
             if globalRegistry.lookup(dependency) == nil {
-                if !isKnownExternal(dependency) {
+                if !isKnownExternal(dependency)
+                    && !isDeclaredRuntimeProvided(dependency, in: analyzed.symbolTable) {
                     diagnostics.warning(
                         "External dependency '\(dependency)' is not published by any feature set",
                         hints: ["Consider adding a <Publish> statement or marking it as framework-provided"]
@@ -856,9 +1158,18 @@ public struct DataFlowAnalyzer {
         expression.accept(VariableCollector())
     }
 
+    /// Variable base-names referenced anywhere in an expression tree.
+    ///
+    /// Module-internal so other analyses that meet a bare expression — the
+    /// for-each collection slot in `BodyMaterializationAnalyzer`, GitLab #519 —
+    /// read variables the same way rather than growing a second walker.
+    static func variables(in expression: any Expression) -> Set<String> {
+        expression.accept(VariableCollector())
+    }
+
     /// Collects the variable base-names referenced anywhere in an expression
     /// tree. Behaviour matches the previous `collectVariables` switch 1:1.
-    private struct VariableCollector: ExpressionVisitor {
+    struct VariableCollector: ExpressionVisitor {
         typealias Result = Set<String>
 
         func visit(_ node: LiteralExpression) -> Set<String> { [] }
@@ -952,6 +1263,24 @@ public struct DataFlowAnalyzer {
         SystemObjectCatalog.isSystemObject(name)
     }
 
+    /// True when the feature set declared this name with
+    /// `Require … from the <framework>` or `… from the <environment>`.
+    ///
+    /// Both sources are supplied by the runtime, so the Require statement is
+    /// itself the declaration `verifyDependencies` would otherwise ask for --
+    /// its hint literally reads "consider … marking it as framework-provided".
+    /// Warning anyway made the only statement that declares an external
+    /// dependency the one statement that could not satisfy the check
+    /// (GitLab #828).
+    ///
+    /// A Require naming a feature set is left alone: that one really does need
+    /// someone to `Publish`, and saying so is the point of the warning.
+    private func isDeclaredRuntimeProvided(_ name: String, in symbolTable: SymbolTable) -> Bool {
+        guard let symbol = symbolTable.lookup(name) else { return false }
+        guard case .extracted(let from) = symbol.source else { return false }
+        return from == "\(RequireSource.framework)" || from == "\(RequireSource.environment)"
+    }
+
     private func isServiceObject(_ name: String) -> Bool {
         let serviceObjects: Set<String> = [
             "http-server", "socket-server", "file-monitor", "websocket-server",
@@ -996,6 +1325,15 @@ public struct DataFlowAnalyzer {
                 }
                 out.append(contentsOf: collectAROStatements(m.otherwise ?? []))
             } else if let loop = stmt as? ForEachLoop {
+                out.append(contentsOf: collectAROStatements(loop.body))
+            } else if let loop = stmt as? RangeLoop {
+                // Missing from the walk while RangeLoop was invisible to the
+                // data-flow visitor. Once the visitor analyzed its body, a
+                // `Delete the <drained> …` inside a range loop started warning
+                // "defined but never used" — the exemption list is built from
+                // this walk and never saw the statement.
+                out.append(contentsOf: collectAROStatements(loop.body))
+            } else if let loop = stmt as? WhileLoop {
                 out.append(contentsOf: collectAROStatements(loop.body))
             }
         }

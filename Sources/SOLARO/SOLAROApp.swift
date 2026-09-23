@@ -24,6 +24,21 @@ struct SOLAROApp: App {
     /// the version shown in the About panel comes from `AROVersion`.
     let runtimeVersion: String = AROVersion.shortVersion
 
+    /// 1400×900 is the size the workspace wants, but it is a ceiling
+    /// rather than a promise: on a 1440×900 display the menu bar
+    /// alone makes a 900pt window taller than the screen, and the
+    /// welcome column then hangs off both edges. Clamp to what the
+    /// screen actually shows, leaving a small margin so the window
+    /// reads as a window rather than as full screen.
+    @MainActor
+    static var defaultWindowSize: CGSize {
+        guard let visible = NSScreen.main?.visibleFrame else {
+            return CGSize(width: 1400, height: 900)
+        }
+        return CGSize(width: min(1400, visible.width - 40),
+                      height: min(900, visible.height - 40))
+    }
+
     init() {
         // Per ADR-007 / ADR-010: install a local crash logger so
         // we can write a report to disk on fatal signals. No
@@ -48,7 +63,8 @@ struct SOLAROApp: App {
         WindowGroup("Solaro", id: SolaroWindowID.workspace) {
             RootView(runtimeVersion: runtimeVersion)
         }
-        .defaultSize(width: 1400, height: 900)
+        .defaultSize(width: Self.defaultWindowSize.width,
+                     height: Self.defaultWindowSize.height)
         .commands {
             // Custom Undo / Redo (see comment on SolaroUndoCommand
             // — routes between the focused NSTextView's UndoManager
@@ -77,6 +93,10 @@ struct SOLAROApp: App {
                     Label("Books", systemImage: "books.vertical")
                 }
                 .keyboardShortcut("?", modifiers: [.command])
+                // The notebook course. Reachable for the whole life
+                // of the install, not only from the first-run offer
+                // on the welcome screen.
+                LearningNotebooksCommand()
                 Divider()
                 Button {
                     CrashReporter.openReportBugPage()
@@ -130,19 +150,26 @@ struct SOLAROApp: App {
                 Label("Rename…", systemImage: "pencil")
             }
             Divider()
+            Button {
+                postSolaroMenuAction(.fileReload)
+            } label: {
+                Label("Reload from Disk", systemImage: "arrow.clockwise")
+            }
+            .solaroShortcut("file.reload")
+            Divider()
             Button(role: .destructive) {
                 postSolaroMenuAction(.fileMoveToTrash)
             } label: {
                 Label("Move to Trash", systemImage: "trash")
             }
-            .keyboardShortcut(.delete, modifiers: [.command])
+            .solaroShortcut("editing.deleteFile")
             Divider()
             Button {
                 postSolaroMenuAction(.fileCloseTab)
             } label: {
                 Label("Close Tab", systemImage: "xmark")
             }
-            .keyboardShortcut("w", modifiers: [.command])
+            .solaroShortcut("navigation.closeTab")
         }
     }
 
@@ -157,32 +184,32 @@ struct SOLAROApp: App {
             } label: {
                 Label("Find in File…", systemImage: "magnifyingglass")
             }
-            .keyboardShortcut("f", modifiers: [.command])
+            .solaroShortcut("search.findInFile")
             Button {
                 postSolaroMenuAction(.editFindInProject)
             } label: {
                 Label("Find in Project…", systemImage: "text.magnifyingglass")
             }
-            .keyboardShortcut("f", modifiers: [.command, .shift])
+            .solaroShortcut("navigation.findInProject")
             Divider()
             Button {
                 postSolaroMenuAction(.editFormatDocument)
             } label: {
                 Label("Format Document", systemImage: "text.alignleft")
             }
-            .keyboardShortcut("f", modifiers: [.option, .shift])
+            .solaroShortcut("editing.formatDocument")
             Button {
                 postSolaroMenuAction(.editRenameRefactor)
             } label: {
                 Label("Rename Symbol…", systemImage: "character.cursor.ibeam")
             }
-            .keyboardShortcut("r", modifiers: [.control, .command])
+            .solaroShortcut("editing.rename")
             Button {
                 postSolaroMenuAction(.editTriggerCompletion)
             } label: {
                 Label("Trigger Completion", systemImage: "text.append")
             }
-            .keyboardShortcut(" ", modifiers: [.control])
+            .solaroShortcut("editing.acceptCompletion")
         }
     }
 
@@ -203,6 +230,25 @@ struct SOLAROApp: App {
                 Label("Toggle Inspector", systemImage: "sidebar.right")
             }
             .keyboardShortcut("0", modifiers: [.command, .option])
+            Divider()
+            Button {
+                postSolaroMenuAction(.viewZoomIn)
+            } label: {
+                Label("Increase Text Size", systemImage: "textformat.size.larger")
+            }
+            .solaroShortcut("view.zoomIn")
+            Button {
+                postSolaroMenuAction(.viewZoomOut)
+            } label: {
+                Label("Decrease Text Size", systemImage: "textformat.size.smaller")
+            }
+            .solaroShortcut("view.zoomOut")
+            Button {
+                postSolaroMenuAction(.viewZoomReset)
+            } label: {
+                Label("Actual Text Size", systemImage: "textformat.size")
+            }
+            .solaroShortcut("view.zoomReset")
         }
         CommandGroup(after: .toolbar) {
             Divider()
@@ -240,7 +286,7 @@ struct SOLAROApp: App {
             } label: {
                 Label("Show Console", systemImage: "terminal")
             }
-            .keyboardShortcut("c", modifiers: [.command, .shift])
+            .solaroShortcut("panels.toggleConsole")
             Button {
                 NotificationCenter.default.post(
                     name: .solaroShowBottomPanel,
@@ -250,7 +296,7 @@ struct SOLAROApp: App {
             } label: {
                 Label("Show Terminal", systemImage: "apple.terminal")
             }
-            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .solaroShortcut("panels.toggleTerminalPane")
             Button {
                 NotificationCenter.default.post(
                     name: .solaroShowBottomPanel,
@@ -260,7 +306,7 @@ struct SOLAROApp: App {
             } label: {
                 Label("Show Tests", systemImage: "checkmark.diamond")
             }
-            .keyboardShortcut("u", modifiers: [.command, .shift])
+            .solaroShortcut("panels.toggleTests")
             Divider()
             Button {
                 InternalLogsWindow.show()
@@ -280,45 +326,53 @@ struct SOLAROApp: App {
             } label: {
                 Label("Go to Definition", systemImage: "arrow.right.circle")
             }
-            .keyboardShortcut("d", modifiers: [.control, .command])
+            .solaroShortcut("navigation.goToDefinition")
+            // The question an event-driven language is built around
+            // (#764): where is this event handled?
+            Button {
+                postSolaroMenuAction(.navFindReferences)
+            } label: {
+                Label("Find References", systemImage: "arrow.triangle.branch")
+            }
+            .solaroShortcut("navigation.findReferences")
             Button {
                 postSolaroMenuAction(.navHover)
             } label: {
                 Label("Show Hover Info", systemImage: "info.circle")
             }
-            .keyboardShortcut("h", modifiers: [.control, .command])
+            .solaroShortcut("navigation.hover")
             Divider()
             Button {
                 postSolaroMenuAction(.viewCommandPalette)
             } label: {
                 Label("Command Palette…", systemImage: "command")
             }
-            .keyboardShortcut("p", modifiers: [.command, .shift])
+            .solaroShortcut("navigation.commandPalette")
             Button {
                 postSolaroMenuAction(.viewQuickOpen)
             } label: {
                 Label("Quick Open…", systemImage: "doc.text.magnifyingglass")
             }
-            .keyboardShortcut("p", modifiers: [.command])
+            .solaroShortcut("navigation.quickOpen")
             Button {
                 postSolaroMenuAction(.viewSymbolPalette)
             } label: {
                 Label("Symbol Palette…", systemImage: "list.bullet.rectangle")
             }
-            .keyboardShortcut("o", modifiers: [.command, .shift])
+            .solaroShortcut("navigation.symbolPalette")
             Divider()
             Button {
                 postSolaroMenuAction(.navNextTab)
             } label: {
                 Label("Next Tab", systemImage: "arrow.right")
             }
-            .keyboardShortcut("]", modifiers: [.command, .shift])
+            .solaroShortcut("navigation.nextTab")
             Button {
                 postSolaroMenuAction(.navPrevTab)
             } label: {
                 Label("Previous Tab", systemImage: "arrow.left")
             }
-            .keyboardShortcut("[", modifiers: [.command, .shift])
+            .solaroShortcut("navigation.previousTab")
         }
     }
 
@@ -331,25 +385,40 @@ struct SOLAROApp: App {
             } label: {
                 Label("Run", systemImage: "play.fill")
             }
-            .keyboardShortcut("r", modifiers: [.command])
+            .solaroShortcut("run.play")
             Button {
                 postSolaroMenuAction(.runDebug)
             } label: {
                 Label("Debug", systemImage: "ant.fill")
             }
-            .keyboardShortcut("y", modifiers: [.command])
+            .solaroShortcut("run.debug")
             Button {
                 postSolaroMenuAction(.runTests)
             } label: {
                 Label("Run Tests", systemImage: "checkmark.diamond")
             }
-            .keyboardShortcut("u", modifiers: [.control, .command])
+            .solaroShortcut("run.tests")
             Button {
                 postSolaroMenuAction(.runStop)
             } label: {
                 Label("Stop", systemImage: "stop.fill")
             }
-            .keyboardShortcut(".", modifiers: [.command])
+            .solaroShortcut("run.stop")
+            Divider()
+            // Shipping a binary is the end of the workflow the book's
+            // own stories describe, and the IDE could not do it (#763).
+            Button {
+                postSolaroMenuAction(.runBuild)
+            } label: {
+                Label("Build…", systemImage: "hammer")
+            }
+            .solaroShortcut("run.build")
+            Button {
+                postSolaroMenuAction(.runCheck)
+            } label: {
+                Label("Check", systemImage: "checkmark.seal")
+            }
+            .solaroShortcut("run.check")
             Divider()
             Button {
                 postSolaroMenuAction(.runAutoLayout)
@@ -380,13 +449,20 @@ struct SOLAROApp: App {
                 Label("Commit Changes…", systemImage: "checkmark.seal")
             }
             .keyboardShortcut("k", modifiers: [.command])
+            // The review view: which feature sets and which wires
+            // between them the working tree changed (#443).
+            Button {
+                postSolaroMenuAction(.gitGraphDiff)
+            } label: {
+                Label("Compare Feature Graph…", systemImage: "arrow.triangle.branch")
+            }
             Divider()
             Button {
                 postSolaroMenuAction(.gitBlame)
             } label: {
                 Label("Blame Current File", systemImage: "person.crop.circle.badge.questionmark")
             }
-            .keyboardShortcut("b", modifiers: [.control, .command])
+            .solaroShortcut("navigation.blame")
             Button(role: .destructive) {
                 postSolaroMenuAction(.gitRevertFile)
             } label: {
@@ -448,11 +524,14 @@ struct RootView: View {
     }
 
     /// macOS Launch Services delivers `open -a Solaro.app <path>`
-    /// invocations as an open-URL event rather than as argv. Two
-    /// shapes land here now (#277):
+    /// invocations as an open-URL event rather than as argv. The
+    /// shapes that land here (#277, project-manifest association):
     ///   * a directory URL — open it as the project root
-    ///   * an .aro file URL — open the *containing* directory and
-    ///     focus the file in the editor
+    ///   * a project manifest (`aro.yaml` / `<name>.aroproject`) —
+    ///     open its *enclosing folder* as the project; the manifest
+    ///     is the project, so nothing is focused
+    ///   * any other file URL (.aro, .repl, …) — open the containing
+    ///     directory and focus the file in the editor
     ///   * a solaro://… deep link — for future use, ignored for now
     private func openURL(_ url: URL) {
         // Deep links (solaro://foo) — keep a stub so they don't
@@ -465,6 +544,15 @@ struct RootView: View {
         }
         if isDir.boolValue {
             workspace = .open(Project(rootPath: url))
+            return
+        }
+        // Double-clicked manifest: the file IS the project — open
+        // the folder it marks and land on the project view, not on
+        // the raw YAML.
+        if ProjectManifestFile.isManifest(url) {
+            let project = Project(rootPath: url.deletingLastPathComponent())
+            RecentProjects.remember(project)
+            workspace = .open(project)
             return
         }
         // File URL — open its enclosing directory as the project
@@ -491,12 +579,16 @@ struct RootView: View {
             .filter { !$0.hasPrefix("-") }
         guard let path = candidates.first else { return .welcome }
         let resolved = path == "." ? FileManager.default.currentDirectoryPath : path
-        let url = URL(fileURLWithPath: resolved)
+        var url = URL(fileURLWithPath: resolved)
         var isDir: ObjCBool = false
-        guard
-            FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
-            isDir.boolValue
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
         else { return .welcome }
+        if !isDir.boolValue {
+            // `solaro path/to/aro.yaml` (or `<name>.aroproject`) —
+            // the manifest stands for its folder.
+            guard ProjectManifestFile.isManifest(url) else { return .welcome }
+            url = url.deletingLastPathComponent()
+        }
         // Only the very first RootView consumes argv; subsequent
         // windows reach this code path too, but argv is the same
         // for the whole process. We use a process-wide "consumed"
@@ -555,6 +647,7 @@ enum SolaroMenuAction: String {
     case fileRename
     case fileMoveToTrash
     case fileCloseTab
+    case fileReload
     // Edit
     case editFindInFile
     case editFindInProject
@@ -569,10 +662,15 @@ enum SolaroMenuAction: String {
     case viewPaneText
     case viewPaneSplit
     case viewCommandPalette
+    case viewZoomIn
+    case viewZoomOut
+    case viewZoomReset
     case viewQuickOpen
     case viewSymbolPalette
     // Navigate
     case navGoToDefinition
+    /// Every use of the symbol under the caret (#764).
+    case navFindReferences
     case navHover
     case navNextTab
     case navPrevTab
@@ -581,11 +679,15 @@ enum SolaroMenuAction: String {
     case runDebug
     case runTests
     case runStop
+    /// Native build and the standalone check (#763).
+    case runBuild
+    case runCheck
     case runAutoLayout
     case runExportCanvas
     case runTimeTravel
     // Git
     case gitCommit
+    case gitGraphDiff
     case gitBlame
     case gitRevertFile
     // AI
@@ -648,7 +750,12 @@ struct SolaroUndoCommand: View {
         _ = registry.tick
         let textMgr = activeTextResponderUndoManager()
         let workspaceMgr = registry.current
-        let active = textMgr ?? workspaceMgr
+        // A focused editor wins — but only while it has something to
+        // undo. Deleting a notebook cell leaves focus wherever it
+        // was, and ⌘Z then hit an empty text-view stack and did
+        // nothing at all; falling through to the workspace manager
+        // is what lets the cell come back (GitLab #537).
+        let active = textMgr?.canUndo == true ? textMgr : (workspaceMgr ?? textMgr)
         return Button {
             active?.undo()
             registry.noteUndoChange()
@@ -666,7 +773,7 @@ struct SolaroRedoCommand: View {
         _ = registry.tick
         let textMgr = activeTextResponderUndoManager()
         let workspaceMgr = registry.current
-        let active = textMgr ?? workspaceMgr
+        let active = textMgr?.canRedo == true ? textMgr : (workspaceMgr ?? textMgr)
         return Button {
             active?.redo()
             registry.noteUndoChange()

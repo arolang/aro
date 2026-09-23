@@ -147,8 +147,7 @@ public final class TemplateExecutor: @unchecked Sendable {
                 let startRow = currentRow
                 let startCol = currentCol
 
-                let (value, filters) = try await evaluateExpressionWithFilters(expression, context: templateContext)
-                let rendered = await applyFilters(formatValue(value), filters: filters, context: templateContext)
+                let rendered = try await renderShorthand(expression, context: templateContext)
 
                 // Compute visible width (strip ANSI codes)
                 let stripped = stripANSI(rendered)
@@ -270,8 +269,7 @@ public final class TemplateExecutor: @unchecked Sendable {
                 index += 1
 
             case .expressionShorthand(let expression):
-                let (value, filters) = try await evaluateExpressionWithFilters(expression, context: templateContext)
-                parts.append(await applyFilters(formatValue(value), filters: filters, context: templateContext))
+                parts.append(try await renderShorthand(expression, context: templateContext))
                 index += 1
 
             case .statements(let statementsSource):
@@ -313,6 +311,38 @@ public final class TemplateExecutor: @unchecked Sendable {
 
     // MARK: - Expression Evaluation
 
+    /// Render one `{{ … }}` shorthand: filters, then the template's escaping.
+    ///
+    /// GitLab #476 made `.html`/`.htm` templates escape by default so that
+    /// `Print … to the <template>` is safe "without the author having to
+    /// remember". The escaping was installed on the template context and
+    /// applied by the Print path only — so `{{ <x> }}`, which ARO-0050 §3 and
+    /// Chapter 44 §44.3 both describe as *equivalent* to the Print form, wrote
+    /// its value through unescaped (GitLab #560). The shorthand is the form
+    /// every example reaches for first, so the short path was the unsafe one:
+    /// the exact inversion #476 set out to fix.
+    ///
+    /// `{{ <x> | raw }}` is the opt-out, mirroring `<template: raw>` on the
+    /// Print form. It is a filter rather than a target qualifier because the
+    /// shorthand has no target, and filters are already its own syntax.
+    ///
+    /// Escaping runs *after* the filters, as Print escapes its finished
+    /// message: a filter that deliberately emits markup (`markdown`) is
+    /// therefore escaped unless `raw` is asked for, which is the safe default
+    /// and the same rule Print follows.
+    private func renderShorthand(
+        _ expression: String,
+        context templateContext: ExecutionContext
+    ) async throws -> String {
+        let (value, filters) = try await evaluateExpressionWithFilters(expression, context: templateContext)
+        let isRaw = filters.contains { TemplateEscaping.isRawQualifier($0.name) }
+        let effective = filters.filter { !TemplateEscaping.isRawQualifier($0.name) }
+        let rendered = await applyFilters(
+            formatValue(value), filters: effective,
+            context: templateContext, original: value)
+        return isRaw ? rendered : templateContext.templateEscaping.apply(to: rendered)
+    }
+
     /// Evaluate an expression with optional filters: <expr | filter: "arg">
     private func evaluateExpressionWithFilters(
         _ expression: String,
@@ -336,15 +366,15 @@ public final class TemplateExecutor: @unchecked Sendable {
         return (value, [])
     }
 
-    /// Find pipe character outside of angle brackets
+    /// Find the pipe that separates an expression from its filters.
+    ///
+    /// Delegates to `TemplateParser.findFilterPipe`, which also skips pipes
+    /// inside a string literal — needed now that a literal may carry filters
+    /// (`{{ "a|b" | bold }}`, GitLab #568). Sharing it keeps the parser's
+    /// classification and the executor's split from disagreeing about where
+    /// the filters start.
     private func findPipeOutsideBrackets(_ str: String) -> String.Index? {
-        var depth = 0
-        for (index, char) in zip(str.indices, str) {
-            if char == "<" { depth += 1 }
-            else if char == ">" { depth -= 1 }
-            else if char == "|" && depth == 0 { return index }
-        }
-        return nil
+        TemplateParser.findFilterPipe(str)
     }
 
     /// Parse filter chain: filter1: "arg1" | filter2
@@ -399,8 +429,29 @@ public final class TemplateExecutor: @unchecked Sendable {
     }
 
     /// Apply filters to a formatted value
-    private func applyFilters(_ value: String, filters: [(name: String, arg: String?)], context: ExecutionContext) async -> String {
+    /// Count the elements a `length` filter should report.
+    ///
+    /// A collection counts its elements and a string its characters, matching
+    /// the `length` Compute qualifier. The rendered string is the fallback for
+    /// a value the filter is handed after another filter has already
+    /// stringified it.
+    static func elementCount(of value: Any?, rendered: String) -> Int {
+        switch value {
+        case let array as [Any]: return array.count
+        case let dict as [String: Any]: return dict.count
+        case let string as String: return string.count
+        default: return rendered.count
+        }
+    }
+
+    private func applyFilters(
+        _ value: String,
+        filters: [(name: String, arg: String?)],
+        context: ExecutionContext,
+        original: Any? = nil
+    ) async -> String {
         var result = value
+        let value = original
 
         for filter in filters {
             switch filter.name {
@@ -412,6 +463,14 @@ public final class TemplateExecutor: @unchecked Sendable {
                 result = result.lowercased()
             case "trim":
                 result = result.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // `{{ <tasks> | length }}` printed the whole collection: the filter
+            // table had only the styling filters, and an unknown filter was
+            // skipped in silence, so the output was simply wrong (GitLab #568).
+            // `count` is the same filter under the other name the Compute
+            // qualifiers use (ARO-0019 §3.2).
+            case "length", "count":
+                result = String(Self.elementCount(of: value, rendered: result))
 
             // Markdown -> HTML via the shared MinimalMarkdown helper. The
             // same subset is also exposed as the `markdown` Compute
@@ -541,6 +600,14 @@ public final class TemplateExecutor: @unchecked Sendable {
     private func evaluateExpression(_ expression: String, context: ExecutionContext) async throws -> Any {
         // Parse the expression: <variable> or <variable: property> or <a> ++ <b>
         let trimmed = expression.trimmingCharacters(in: .whitespaces)
+
+        // A string literal is its own value. The concatenation path below has
+        // always recognised one; the top level did not, so a styled literal
+        // reached `resolveVariableExpression` and failed with
+        // `Variable '"=== Task Manager ==="' is not defined` (GitLab #568).
+        if trimmed.count >= 2, trimmed.hasPrefix("\""), trimmed.hasSuffix("\"") {
+            return String(trimmed.dropFirst().dropLast())
+        }
 
         // Check for operators (concatenation, arithmetic)
         if trimmed.contains(" ++ ") {

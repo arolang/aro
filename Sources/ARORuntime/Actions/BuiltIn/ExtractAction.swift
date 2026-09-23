@@ -21,7 +21,9 @@ import AROParser
 /// ```
 public struct ExtractAction: SynchronousAction {
     public static let role: ActionRole = .request
-    public static let verbs: Set<String> = ["extract", "parse", "get"]
+    /// `parse` moved to `ParseDispatchAction` (GitLab #521): the verb was
+    /// registered by three actions and won by registration order.
+    public static let verbs: Set<String> = ["extract", "get"]
     public static let validPrepositions: Set<Preposition> = [.from, .via]
 
     public init() {}
@@ -34,9 +36,27 @@ public struct ExtractAction: SynchronousAction {
         try validatePreposition(object.preposition)
 
         // Handle environment variable extraction: <env: VAR_NAME>
-        // Returns empty string for unset variables (like shell default behavior)
+        //
+        // An unset variable took the empty string, and there was no way to
+        // say what it should be instead — so every reader wrote
+        // `when <x> == ""` and the books taught that as the idiom
+        // (GitLab #830 item 1). `default` now answers it:
+        //
+        //     Extract the <port> from the <env: PORT> default "8080".
+        //
+        // Only an *unset* variable takes the default. `PORT=` sets it to
+        // the empty string, and that is a value somebody wrote — the same
+        // rule the `default` operator follows for `false`, `0` and `""`
+        // (GitLab #547). Without a default the old empty string stands, so
+        // nothing that worked before reads differently now.
         if object.base == "env", let varName = object.specifiers.first {
-            return ProcessInfo.processInfo.environment[varName] ?? ""
+            if let value = ProcessInfo.processInfo.environment[varName] {
+                return value
+            }
+            if let defaultVal = context.resolveAny("_default_value_") {
+                return defaultVal
+            }
+            return ""
         }
 
         // ARO-0047: Handle command-line parameter extraction: <parameter: NAME>
@@ -44,6 +64,14 @@ public struct ExtractAction: SynchronousAction {
             if let paramName = object.specifiers.first {
                 // Extract specific parameter
                 guard let value = context.container.parameterStorage.get(paramName) else {
+                    // Same clause, same meaning: an absent parameter takes
+                    // the default rather than failing the statement
+                    // (GitLab #830 item 1). Without one it still throws —
+                    // a required parameter that was not passed is an error,
+                    // not an empty string.
+                    if let defaultVal = context.resolveAny("_default_value_") {
+                        return defaultVal
+                    }
                     throw ActionError.undefinedVariable("parameter:\(paramName)")
                 }
                 return value
@@ -76,12 +104,36 @@ public struct ExtractAction: SynchronousAction {
         // First, apply any object specifiers for nested property access
         var resolvedSource = source
         if !object.specifiers.isEmpty {
-            resolvedSource = try extractValue(from: source, path: object.specifiers)
+            do {
+                resolvedSource = try extractValue(from: source, path: object.specifiers)
+            } catch let error as ActionError {
+                // An UNSET setting on a Configure-written category answers
+                // nil (ARO-0035 §3.2) — configuration is optional by
+                // definition; the `when <x> = nil` idiom needs a value to
+                // compare. Data records keep the happy-path error
+                // (GitLab #506).
+                if case .propertyNotFound = error,
+                   contextIsConfigured(context, category: object.base) {
+                    // NullValue is what the expression evaluator's
+                    // `= nil` / `!= nil` comparisons recognise.
+                    return NullValue.null
+                }
+                throw error
+            }
         } else if let stringSource = source as? String {
             // If source is a string containing JSON, parse it
             if let parsed = parseJSONString(stringSource) {
                 resolvedSource = parsed
             }
+        }
+
+        // ARO-0041 §7: timezone conversion, ahead of schema detection because
+        // a zone name looks like a schema name to it — `UTC` is uppercase and
+        // not a property, so `Extract the <utc: UTC> from <date>.` was routed
+        // to schema validation and failed there (GitLab #865).
+        if let converted = try Self.timezoneConversion(
+            result: result, source: resolvedSource, context: context) {
+            return converted
         }
 
         // ARO-0046: Check for schema qualifier for typed event extraction
@@ -151,6 +203,54 @@ public struct ExtractAction: SynchronousAction {
         }
 
         return resolvedSource
+    }
+
+
+    // MARK: - Timezone conversion (ARO-0041 §7, GitLab #865)
+
+    /// `Extract the <local: timezone> from <date> with "Europe/Berlin".`
+    /// `Extract the <berlin: "Europe/Berlin"> from <date>.`
+    ///
+    /// Returns the converted date, or `nil` when the statement is not a
+    /// conversion — in which case the caller falls through to the ordinary
+    /// property lookup.
+    ///
+    /// The instant never moves. Only its rendering does, so two dates in
+    /// different zones still compare as the two moments they are: a comparison
+    /// between instants means the same thing whatever zone each is written in.
+    static func timezoneConversion(
+        result: ResultDescriptor,
+        source: any Sendable,
+        context: ExecutionContext
+    ) throws -> (any Sendable)? {
+        guard let date = source as? ARODate,
+              let specifier = result.specifiers.first else { return nil }
+
+        // Form 1: `<r: timezone>` with the zone in the `with` clause.
+        if specifier.lowercased() == "timezone" {
+            guard let raw = context.resolveAny("_with_") ?? context.resolveAny("_literal_") else {
+                // No zone asked for — this is a read of the date's own zone.
+                return nil
+            }
+            let name = raw as? String ?? String(describing: raw)
+            guard let zone = ARODate.resolveTimezone(name) else {
+                throw ActionError.invalidInput(
+                    "Extract the <\(result.base): timezone>: an IANA zone like "
+                    + "\"Europe/Berlin\", \"UTC\", \"local\", or a UTC offset like \"+02:00\"",
+                    received: name)
+            }
+            return date.converted(to: zone)
+        }
+
+        // Form 2: the zone as the qualifier itself — `<utc: UTC>`,
+        // `<berlin: "Europe/Berlin">`. Only a specifier that is unambiguously
+        // a zone qualifies: every readable property name is rejected first, so
+        // `<d: day>` stays a property read.
+        if date.property(specifier) == nil, let zone = ARODate.resolveTimezone(specifier) {
+            return date.converted(to: zone)
+        }
+
+        return nil
     }
 
     // MARK: - ARO-0046: Schema Qualifier Detection
@@ -453,6 +553,11 @@ public struct ExtractAction: SynchronousAction {
         throw ActionError.propertyNotFound(property: key, on: String(describing: type(of: source)))
     }
 
+    /// Whether `category` was written by Configure in this context chain.
+    private func contextIsConfigured(_ context: ExecutionContext, category: String) -> Bool {
+        (context as? RuntimeContext)?.isConfigured(category) ?? false
+    }
+
     /// Extract a value from a string that might be JSON, form data, or key-value format
     /// Parse a JSON string into a dictionary or array (for Parse action with no key)
     private func parseJSONString(_ source: String) -> (any Sendable)? {
@@ -731,11 +836,44 @@ public struct RetrieveAction: ActionImplementation {
             // Check for where clause (bound by FeatureSetExecutor)
             let whereField: String? = context.resolve("_where_field_")
             let whereValue = context.resolveAny("_where_value_")
+            let whereOp: String? = context.resolve("_where_op_")
+            // Compound and/or condition (GitLab #498): storage only knows
+            // field-equals, so retrieve everything and filter here with the
+            // same matcher Filter uses.
+            var condition: ResolvedWhereCondition? =
+                context.resolveAny("_where_tree_") is String
+                    ? ResolvedWhereCondition.resolve(from: context)
+                    : nil
+
+            // A *single* predicate went straight to `storage.retrieve(where:
+            // equals:)` and dropped `_where_op_` on the floor, so
+            // `where <qty> > 2` silently matched on equality instead — a
+            // clean `aro check`, an `[OK]` exit, and the wrong rows
+            // (GitLab #565). The compound branch never had the bug because it
+            // goes through `matchesElement`, which honours the operator;
+            // hence the asymmetry where adding a second predicate fixed the
+            // first one's answer.
+            //
+            // `is` is the only operator the storage layer can answer, so it
+            // keeps the indexed fast path. Everything else — `<`, `<=`, `>`,
+            // `>=`, `is not`, `in`, `contains`, `matches`, `before`, `after`
+            // (ARO-0018 §2.1) — becomes a one-predicate condition evaluated
+            // by the same matcher the `and`/`or` trees use, so a lone
+            // predicate and a chained one can no longer disagree.
+            let equalityFastPath = whereOp == nil
+                || whereOp?.lowercased() == WhereOperator.equal.rawValue
+            if condition == nil, !equalityFastPath,
+               let field = whereField, let matchValue = whereValue, let op = whereOp {
+                condition = .predicate(field: field, op: op, value: matchValue)
+            }
+            // Below, a non-equality single predicate must retrieve everything
+            // and filter, exactly as a compound condition does.
+            let compoundCondition = condition
 
             // Retrieve from repository storage service
             var values: [any Sendable]
             if let storage = context.service(RepositoryStorageService.self) {
-                if let field = whereField, let matchValue = whereValue {
+                if compoundCondition == nil, let field = whereField, let matchValue = whereValue {
                     // Filtered retrieval with where clause
                     values = await storage.retrieve(
                         from: repoName,
@@ -752,7 +890,7 @@ public struct RetrieveAction: ActionImplementation {
                 }
             } else {
                 // Fallback to container storage if service not registered
-                if let field = whereField, let matchValue = whereValue {
+                if compoundCondition == nil, let field = whereField, let matchValue = whereValue {
                     values = await context.container.repositoryStorage.retrieve(
                         from: repoName,
                         businessActivity: context.businessActivity,
@@ -765,6 +903,10 @@ public struct RetrieveAction: ActionImplementation {
                         businessActivity: context.businessActivity
                     )
                 }
+            }
+
+            if let condition = compoundCondition {
+                values = values.filter { condition.matchesElement($0) }
             }
 
             // Check for specifiers like "first" or "last"
@@ -788,7 +930,7 @@ public struct RetrieveAction: ActionImplementation {
 
             // If where clause was used and we got exactly one result, return it directly
             // (not as an array) since we're looking for a specific entity
-            if whereField != nil && values.count == 1 {
+            if (whereField != nil || compoundCondition != nil) && values.count == 1 {
                 return values[0]
             }
 
@@ -1041,4 +1183,10 @@ public protocol FileSystemService: Sendable {
     func copy(source: String, destination: String) async throws
     func move(source: String, destination: String) async throws
     func append(path: String, content: String) async throws
+
+    // ARO-0036 §7 (GitLab #493): remove the file or directory at `path`.
+    // Missing path throws, matching copy/move on a missing source. Both
+    // platform implementations already provided this; it was just absent
+    // from the protocol, which is why DeleteAction could not reach it.
+    func delete(path: String) async throws
 }

@@ -55,9 +55,14 @@ public final class PluginInstaller: Sendable {
         // Parse URL to get plugin name
         let repoName = git.extractRepoName(from: url)
 
-        // Check if already installed
-        let pluginDir = pluginsDirectory.appendingPathComponent(repoName)
-        if FileManager.default.fileExists(atPath: pluginDir.path) {
+        // Early duplicate check on the URL-derived name — cheap, and
+        // catches the common case (repo named after the plugin)
+        // before paying for a clone. The authoritative check happens
+        // again after the manifest is parsed, because the install
+        // directory is named after `manifest.name`, which need not
+        // match the repository name.
+        let repoNamedDir = pluginsDirectory.appendingPathComponent(repoName)
+        if FileManager.default.fileExists(atPath: repoNamedDir.path) {
             throw InstallerError.alreadyInstalled(repoName)
         }
 
@@ -96,28 +101,26 @@ public final class PluginInstaller: Sendable {
         }
 
         // Update manifest with source info
-        let updatedManifest = PluginManifest(
-            name: manifest.name,
-            version: manifest.version,
-            description: manifest.description,
-            author: manifest.author,
-            license: manifest.license,
-            aroVersion: manifest.aroVersion,
-            source: SourceInfo(
-                git: url,
-                ref: cloneResult.ref,
-                commit: cloneResult.commit
-            ),
-            provides: manifest.provides,
-            dependencies: manifest.dependencies,
-            system: manifest.system,
-            build: manifest.build
-        )
+        let updatedManifest = manifest.with(source: SourceInfo(
+            git: url,
+            ref: cloneResult.ref,
+            commit: cloneResult.commit
+        ))
 
         // Write updated manifest
         try updatedManifest.write(to: manifestPath)
 
-        // Move to plugins directory
+        // Move to the plugins directory under the MANIFEST name — the
+        // name every other layer keys on (the lock file, the runtime
+        // loader's directory map, `:plugin update/remove`). Naming the
+        // directory after the repository instead used to strand
+        // plugins whose repo name differed from their `name:` — the
+        // loader then looked for a directory that didn't exist and
+        // "installed but failed to load" was the user's reward.
+        let pluginDir = pluginsDirectory.appendingPathComponent(manifest.name)
+        if FileManager.default.fileExists(atPath: pluginDir.path) {
+            throw InstallerError.alreadyInstalled(manifest.name)
+        }
         try FileManager.default.moveItem(at: tempDir, to: pluginDir)
 
         // Build if necessary
@@ -263,25 +266,14 @@ public final class PluginInstaller: Sendable {
         let newCommit = try git.getHeadCommit(in: pluginDir)
         let currentRef = ref ?? (try? git.getCurrentBranch(in: pluginDir)) ?? source.ref ?? "HEAD"
 
-        // Update manifest with new commit info
+        // Update manifest with new commit info. Re-read it first: the pull may
+        // have brought a new version, description or handle with it.
         let updatedManifest = try PluginManifest.parse(from: manifestPath)
-        let finalManifest = PluginManifest(
-            name: updatedManifest.name,
-            version: updatedManifest.version,
-            description: updatedManifest.description,
-            author: updatedManifest.author,
-            license: updatedManifest.license,
-            aroVersion: updatedManifest.aroVersion,
-            source: SourceInfo(
-                git: gitURL,
-                ref: currentRef,
-                commit: newCommit
-            ),
-            provides: updatedManifest.provides,
-            dependencies: updatedManifest.dependencies,
-            system: updatedManifest.system,
-            build: updatedManifest.build
-        )
+        let finalManifest = updatedManifest.with(source: SourceInfo(
+            git: gitURL,
+            ref: currentRef,
+            commit: newCommit
+        ))
         try finalManifest.write(to: manifestPath)
 
         // Rebuild if necessary
@@ -371,7 +363,7 @@ public final class PluginInstaller: Sendable {
     /// Build a Swift package
     private func buildSwiftPackage(at path: URL) throws {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/swift")
+        process.executableURL = URL(fileURLWithPath: try ToolchainLocator.require("swift"))
         process.currentDirectoryURL = path
         process.arguments = ["build", "-c", "release"]
 
@@ -389,12 +381,30 @@ public final class PluginInstaller: Sendable {
         }
     }
 
+    /// The current environment without the macOS dynamic-linker overrides.
+    ///
+    /// `aro` points `DYLD_LIBRARY_PATH` at the LLVM it links against, and a
+    /// child inherits it — which makes `rustc` load *our* `libLLVM.dylib`
+    /// instead of its own and crash before compiling. This module has no
+    /// dependency on ARORuntime, so it carries its own copy of the strip;
+    /// `ToolchainEnvironment` there documents the failure in full.
+    private static func environmentForExternalToolchain() -> [String: String] {
+        var environment = ProcessInfo.processInfo.environment
+        for name in ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES"] {
+            environment.removeValue(forKey: name)
+        }
+        return environment
+    }
+
     /// Build a Rust plugin
     private func buildRustPlugin(at path: URL, config: ProvideEntryBuild) throws {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        // `/usr/bin/env cargo` found cargo on PATH but does not exist on
+        // Windows; resolving the tool ourselves works everywhere (GitLab #669).
+        process.executableURL = URL(fileURLWithPath: try ToolchainLocator.require("cargo"))
         process.currentDirectoryURL = path
-        process.arguments = ["cargo", "build", "--release"]
+        process.arguments = ["build", "--release"]
+        process.environment = Self.environmentForExternalToolchain()
 
         let pipe = Pipe()
         process.standardError = pipe
@@ -414,7 +424,10 @@ public final class PluginInstaller: Sendable {
     private func buildCPlugin(at path: URL, config: ProvideEntryBuild, isCpp: Bool) throws {
         let compiler = config.compiler ?? (isCpp ? "clang++" : "clang")
         let flags = config.flags ?? ["-O2", "-shared", "-fPIC"]
-        let output = config.output ?? "libplugin.dylib"
+        // The default used to be `libplugin.dylib` everywhere, so a Linux
+        // build produced an ELF object under a Mach-O name and the runtime's
+        // extension-keyed scan never found it (GitLab #669).
+        let output = config.output ?? PlatformLibrary.defaultPluginLibraryName()
 
         // Find source files
         let sources = try FileManager.default.contentsOfDirectory(at: path, includingPropertiesForKeys: nil)
@@ -425,7 +438,7 @@ public final class PluginInstaller: Sendable {
         }
 
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/\(compiler)")
+        process.executableURL = URL(fileURLWithPath: try ToolchainLocator.require(compiler))
         process.currentDirectoryURL = path
         process.arguments = flags + sources.map { $0.path } + ["-o", output]
 
@@ -446,8 +459,8 @@ public final class PluginInstaller: Sendable {
     /// Install Python dependencies
     private func installPythonDependencies(at requirementsPath: URL) throws {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["pip3", "install", "-r", requirementsPath.path, "--quiet"]
+        process.executableURL = URL(fileURLWithPath: try ToolchainLocator.require("pip3"))
+        process.arguments = ["install", "-r", requirementsPath.path, "--quiet"]
 
         let pipe = Pipe()
         process.standardError = pipe

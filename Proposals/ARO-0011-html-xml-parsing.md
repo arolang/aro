@@ -1,4 +1,4 @@
-# ARO-0011: HTML/XML Parsing
+# ARO-0011: HTML Parsing
 
 * Proposal: ARO-0011
 * Author: ARO Language Team
@@ -7,7 +7,31 @@
 
 ## Abstract
 
-This proposal introduces the `<ParseHtml>` action for extracting structured data from HTML content. Using specifiers, developers can extract links, page content, or text elements from HTML strings retrieved via HTTP requests or read from files.
+**XML is not implemented.** The title said "HTML/XML" while §4.2 listed XML as
+something that "could" be added, so the document promised a parser that does not
+exist (GitLab #833). `Parse` handles HTML — via SwiftSoup — and JSON, and the
+Link header; there is no XPath and no `ParseXml`. Retitled accordingly; the
+filename is left alone so links keep resolving.
+
+This proposal introduces the `Parse` action for extracting structured data from HTML content. Using specifiers, developers can extract links, page content, or text elements from HTML strings retrieved via HTTP requests or read from files.
+
+## Parse dispatch (GitLab #521)
+
+The plain `Parse` verb routes **deterministically by the result
+qualifier** — never by sniffing the input:
+
+| Qualifier | Behavior |
+|---|---|
+| *(none)* | Extract semantics — `Parse` is an alias of Extract |
+| `json` | strict JSON: a structured value, or a descriptive error |
+| `link-header` | RFC 8288 Link header → rel-keyed dictionary |
+| `html`, `page`, `links`, `content`, `text`, `markdown` | HTML parsing per this proposal |
+| anything else | an error naming the valid formats |
+
+`Parse the <links: links> from the <html>.` therefore works with the
+natural verb; the historical `ParseHtml` spelling remains as a legacy
+alias. Field access on already-structured values is `Extract`'s job,
+not a `Parse` format.
 
 ## Introduction
 
@@ -52,7 +76,7 @@ ParseHtml the <text-content: text> from the <html>.
 | Property         | Value                                  |
 +------------------+----------------------------------------+
 | Action           | ParseHtml                              |
-| Verbs            | parsehtml                              |
+| Verbs            | parse (with an HTML qualifier); parsehtml kept as a legacy alias |
 | Semantic Role    | OWN (Internal to Internal)             |
 | Prepositions     | from                                   |
 +------------------+----------------------------------------+
@@ -285,7 +309,7 @@ ParseHtml the <headers: text> from the <html> using "h1, h2, h3".
 
 ### 4.2 XML Parsing Variant
 
-A `<ParseXml>` action could provide similar functionality for XML documents with XPath support:
+A `ParseXml` action **could** provide similar functionality — this is a sketch, not a specification for XML documents with XPath support:
 
 ```aro
 (* Hypothetical future syntax *)

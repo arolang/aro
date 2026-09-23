@@ -19,7 +19,7 @@ public protocol PluginQualifierHost: Sendable {
     /// The name of this plugin host (for error messages)
     var pluginName: String { get }
 
-    /// Execute a qualifier transformation (ARO-0073: with optional parameters)
+    /// Execute a qualifier transformation (ARO-0087: with optional parameters)
     ///
     /// - Parameters:
     ///   - qualifier: The qualifier name (e.g., "pick-random")
@@ -45,7 +45,7 @@ public struct QualifierInput: Codable, Sendable {
     /// The detected type of the value
     public let type: String
 
-    /// Parameters from the `with` clause (ARO-0073)
+    /// Parameters from the `with` clause (ARO-0087)
     public let _with: [String: AnyCodable]?
 
     public init(value: any Sendable, withParams: [String: any Sendable]? = nil) {
@@ -60,11 +60,31 @@ public struct QualifierOutput: Codable, Sendable {
     /// The transformed result (on success)
     public let result: AnyCodable?
 
+    /// The transformed result under the other key the SDKs use.
+    ///
+    /// `result` is the documented key, but the Rust SDK's constructor *named
+    /// after this very case* builds the other one —
+    /// `Output::value(v)` is `{"value": v}` (`output.rs:34`), and its README's
+    /// qualifier example is `Ok(Output::value(json!(value)))`. Nothing
+    /// downstream compensated: `ffi::wrap_qualifier` passes the `Output`
+    /// through verbatim, so a plugin written from the SDK's own README failed
+    /// at run time with *Plugin returned neither result nor error*
+    /// (GitLab #554).
+    ///
+    /// Accepting it here is unambiguous, because this envelope has only ever
+    /// had two keys. A qualifier whose result genuinely *is* an object with a
+    /// `value` field still sends `{"result": {"value": …}}` and is untouched —
+    /// the alias is read at the top level only.
+    public let value: AnyCodable?
+
     /// Error message (on failure)
     public let error: String?
 
+    /// The result, under whichever of the two keys the plugin used.
+    public var resultValue: AnyCodable? { result ?? value }
+
     public var isSuccess: Bool {
-        error == nil && result != nil
+        error == nil && resultValue != nil
     }
 }
 

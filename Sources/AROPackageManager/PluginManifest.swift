@@ -48,6 +48,13 @@ public struct PluginManifest: Codable, Sendable, Equatable {
     /// Plugin version using semver (required)
     public let version: String
 
+    /// Namespace handle (PascalCase, e.g. `Stats`) — how plugin
+    /// actions (`Stats.Sort`) and qualifiers (`<x: Stats.sort>`) are
+    /// addressed. Optional in the schema, but it MUST survive the
+    /// installer's manifest rewrite: dropping it silently renames
+    /// every qualifier the plugin ships.
+    public let handle: String?
+
     /// Human-readable description
     public let description: String?
 
@@ -80,6 +87,7 @@ public struct PluginManifest: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case name
         case version
+        case handle
         case description
         case author
         case license
@@ -96,6 +104,7 @@ public struct PluginManifest: Codable, Sendable, Equatable {
     public init(
         name: String,
         version: String,
+        handle: String? = nil,
         description: String? = nil,
         author: String? = nil,
         license: String? = nil,
@@ -108,6 +117,7 @@ public struct PluginManifest: Codable, Sendable, Equatable {
     ) {
         self.name = name
         self.version = version
+        self.handle = handle
         self.description = description
         self.author = author
         self.license = license
@@ -117,6 +127,37 @@ public struct PluginManifest: Codable, Sendable, Equatable {
         self.dependencies = dependencies
         self.system = system
         self.build = build
+    }
+
+    // MARK: - Copying
+
+    /// A copy of this manifest with different source information.
+    ///
+    /// This is the *only* thing the installer changes about a plugin's
+    /// `plugin.yaml`: it stamps in where the plugin came from. Every call site
+    /// used to do that by rebuilding `PluginManifest(name:version:…)` by hand,
+    /// and `update` left `handle:` off the list — silently renaming every
+    /// qualifier and action the plugin ships, so `Collections.pick-random`
+    /// stopped resolving the moment the user ran `aro plugins update`
+    /// (GitLab #661).
+    ///
+    /// Enumerating the fields once, here, is what keeps that from happening
+    /// again the next time the manifest grows a field.
+    public func with(source newSource: SourceInfo?) -> PluginManifest {
+        PluginManifest(
+            name: name,
+            version: version,
+            handle: handle,
+            description: description,
+            author: author,
+            license: license,
+            aroVersion: aroVersion,
+            source: newSource,
+            provides: provides,
+            dependencies: dependencies,
+            system: system,
+            build: build
+        )
     }
 
     // MARK: - Parsing

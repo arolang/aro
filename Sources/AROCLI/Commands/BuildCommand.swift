@@ -177,6 +177,11 @@ struct BuildCommand: AsyncParsableCommand {
 
         AROLogger.debug("Starting compilation of \(appConfig.sourceFiles.count) files", subsystem: "build")
 
+        // Application-wide user-defined actions, collected before the per-file
+        // compile loop so a cross-file `Application.<Name>` call compiles here
+        // exactly as it runs under `aro run` (#587).
+        let declaredActions = UserActionRegistry.declared(inFiles: appConfig.sourceFiles)
+
         for sourceFile in appConfig.sourceFiles {
             if verbose {
                 print("Parsing: \(sourceFile.lastPathComponent)")
@@ -190,7 +195,7 @@ struct BuildCommand: AsyncParsableCommand {
                 throw ExitCode.failure
             }
 
-            let result = compiler.compile(source)
+            let result = compiler.compile(source, declaredUserActions: declaredActions)
             allDiagnostics.append(contentsOf: result.diagnostics)
 
             if result.isSuccess {
@@ -236,6 +241,35 @@ struct BuildCommand: AsyncParsableCommand {
             throw ExitCode.failure
         }
 
+        // Transitions the contract does not declare (GitLab #507).
+        //
+        // `Accept the <transition: draft_to_shiped> on <order: status>.`
+        // compiles — the runtime only ever checked the from-state, so a
+        // misspelled or simply illegal destination became a new state at
+        // run time. The contract knows better: the entity's states are the
+        // string enum on its state property. Both halves must be declared,
+        // and this is the last moment to say so before the binary exists.
+        //
+        // No `openapi.yaml` (or no enum on that property) means no
+        // enforcement — contract-first is opt-in, and a contract-less
+        // project must keep building exactly as it did.
+        let transitionErrors = TransitionContractValidator.validate(
+            compiledPrograms.flatMap { $0.featureSets.map(\.featureSet) },
+            inDirectory: appConfig.rootPath
+        )
+        if !transitionErrors.isEmpty {
+            AROLogger.error("Undeclared state transitions: \(transitionErrors.count)", subsystem: "build")
+            print("\nUndeclared state transitions:")
+            for error in transitionErrors {
+                let location = error.location.map { "\($0.line):\($0.column): " } ?? ""
+                print("  \(location)error: \(error.message)")
+                for hint in error.hints {
+                    print("    hint: \(hint)")
+                }
+            }
+            throw ExitCode.failure
+        }
+
         // Merge programs
         guard let mergedProgram = mergePrograms(compiledPrograms) else {
             AROLogger.error("No programs to merge", subsystem: "build")
@@ -272,6 +306,19 @@ struct BuildCommand: AsyncParsableCommand {
         await FileOps.createDirectoryIfNeeded(at: buildDir)
         await FileOps.createDirectoryIfNeeded(at: binaryPath.deletingLastPathComponent())
 
+        // Resolve --static / --dynamic once, here, before anything acts on it.
+        // Plugin pre-compilation is the first thing that needs to know (a
+        // `--dynamic` build must not bake plugins as static archives), and it
+        // runs before CompilationStrategy — which is where the flags used to be
+        // read, hence the static-link error a `--dynamic` build could report
+        // (GitLab #815).
+        // The target is resolved first: on a musl target "static" is the only
+        // thing the word can mean, so it takes part in the decision (#454).
+        let buildTarget = try resolveTarget()
+        let effectiveLinkMode = try CompilationStrategy.resolveLinkMode(
+            staticLink: staticLink, dynamicLink: dynamicLink, target: buildTarget
+        )
+
         // Pre-compile managed plugins for inclusion in the binary.
         // Native plugins (C/Rust/Swift) are statically linked via symbol renaming.
         // Python plugins fall back to base64 embedding (they run via subprocess).
@@ -280,6 +327,7 @@ struct BuildCommand: AsyncParsableCommand {
             sourcePluginsDir: sourceManagedPluginsDirEarly,
             outputPluginsDir: outputManagedPluginsDirEarly,
             staticBuildDir: layout.staticPluginsDir,
+            linkMode: effectiveLinkMode,
             verbose: verbose
         )
         let compiledPlugins = try await pluginCompiler.compile(buildDir: buildDir)
@@ -333,9 +381,8 @@ struct BuildCommand: AsyncParsableCommand {
             size: size,
             strip: strip,
             release: release,
-            staticLink: staticLink,
-            dynamicLink: dynamicLink,
-            buildTarget: try resolveTarget(),
+            linkMode: effectiveLinkMode,
+            buildTarget: buildTarget,
             verbose: verbose,
             keepIntermediate: keepIntermediate,
             emitLLVM: emitLLVM
@@ -402,6 +449,27 @@ struct BuildCommand: AsyncParsableCommand {
             }
         }
 
+        // An embeddable CPython was found, so the standard library travels
+        // with the binary: copy the parts a plugin can actually use into
+        // `aro-python<version>/` beside the executable, which is where the
+        // embedded interpreter sets PYTHONHOME (#856).
+        if let staging = compiledPlugins.pythonStdlibToStage {
+            do {
+                let destination = PythonStdlibBundle.pythonHome(
+                    besideExecutable: binaryPath.path, version: staging.version)
+                let report = try PythonStdlibBundle.stage(
+                    stdlibPath: staging.stdlibPath, into: destination)
+                let megabytes = Double(report.byteCount) / 1_048_576.0
+                print("  Python \(staging.version) standard library: \(report.fileCount) files, "
+                      + String(format: "%.1f MB", megabytes))
+                if verbose { print("    → \(report.destination)") }
+            } catch {
+                print("Error: failed to stage the Python standard library: \(error)")
+                print("  The binary would start without one; refusing to call it standalone.")
+                throw ExitCode.failure
+            }
+        }
+
         // Managed plugins were pre-compiled above (before LLVM IR generation) so they
         // could be embedded in the binary. Report the count if verbose.
         if verbose && !embeddedPlugins.isEmpty {
@@ -449,6 +517,8 @@ struct BuildCommand: AsyncParsableCommand {
 
         var allFeatureSets: [AnalyzedFeatureSet] = []
         let globalRegistry = GlobalSymbolRegistry()
+        // Application-wide, like the published symbols beside it (#587).
+        var userActions = UserActionRegistry()
 
         for program in programs {
             allFeatureSets.append(contentsOf: program.featureSets)
@@ -456,6 +526,8 @@ struct BuildCommand: AsyncParsableCommand {
             for (_, info) in program.globalRegistry.allPublished {
                 globalRegistry.register(symbol: info.symbol, fromFeatureSet: info.featureSet)
             }
+
+            userActions = userActions.merging(program.userActions)
         }
 
         // Filter out test feature sets (ARO-0015: Tests run only in interpreter mode)
@@ -485,7 +557,8 @@ struct BuildCommand: AsyncParsableCommand {
         return AnalyzedProgram(
             program: mergedAST,
             featureSets: productionFeatureSets,
-            globalRegistry: globalRegistry
+            globalRegistry: globalRegistry,
+            userActions: userActions
         )
     }
 }

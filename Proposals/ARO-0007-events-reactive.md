@@ -128,7 +128,8 @@ Multiple handlers can subscribe to the same event type:
     Extract the <order> from the <event: order>.
     Extract the <items> from the <order: items>.
     for each <item> in <items> {
-        <Decrement> the <stock> for the <item: productId> with <item: quantity>.
+        Compute the <remaining> from <item: stock> - <item: quantity>.
+        Update the <item> with { stock: <remaining> }.
     }
     Return an <OK: status> for the <inventory>.
 }
@@ -136,7 +137,9 @@ Multiple handlers can subscribe to the same event type:
 (Track Revenue: OrderCreated Handler) {
     Extract the <order> from the <event: order>.
     Extract the <amount> from the <order: total>.
-    Increment the <daily-revenue> by <amount>.
+    Retrieve the <revenue-so-far> from the <revenue-repository: last>.
+    Compute the <daily-revenue> from <revenue-so-far> + <amount>.
+    Store the <daily-revenue> into the <revenue-repository>.
     Return an <OK: status> for the <analytics>.
 }
 ```
@@ -189,7 +192,7 @@ Event handlers can filter events based on payload field values. Guards are speci
 (* Only handle OrderUpdated when status is "paid" *)
 (Process Payment: OrderUpdated Handler<status:paid>) {
     Extract the <order> from the <event: order>.
-    Process the <payment> for the <order>.
+    Send the <payment-request> to the <payment-gateway> with <order>.
     Return an <OK: status> for the <processing>.
 }
 ```
@@ -238,6 +241,44 @@ Use dot notation for nested fields:
 - All guards must match for the handler to execute (AND logic across guards)
 - Field values are compared case-insensitively
 - Non-matching events are silently skipped
+
+### 3.6 Deduplication with `dedupe`
+
+A handler that may be told the same thing twice declares the payload field that
+identifies an event. The first event carrying a given value runs the handler;
+later events carrying the same value are skipped.
+
+```aro
+(* Each URL is crawled once, however many pages link to it *)
+(Crawl Page: CrawlPage Handler<dedupe:url>) {
+    Extract the <url> from the <event: url>.
+    Fetch the <page> from <url>.
+    Extract the <links> from the <page: links>.
+
+    for each <link> in <links> {
+        Emit a <CrawlPage: event> with { url: <link>, base: <base> }.
+    }
+
+    Return an <OK: status> for the <crawl>.
+}
+```
+
+- `dedupe` is a **declaration**, not a comparison, and can be combined with
+  state guards: `Handler<status:new;dedupe:url>`
+- The field is resolved in the event payload, one level down into a nested
+  object, or by dotted path — so it finds `url` whether the emitter spread an
+  object literal or wrapped a named variable
+- An event whose payload does not carry the field has no identity and is never
+  skipped
+- The store belongs to the handler and holds the most recent **100 000**
+  identities, evicting oldest-first, so an endless stream cannot exhaust memory
+- To remember more than that, or to revisit deliberately, keep visited state in
+  a repository instead
+
+Deduplication is opt-in. Before this section existed, the runtime applied it to
+one hard-coded event name (`CrawlPage`) and only when the payload happened to be
+keyed `data` — no other event could ask for it, the compiled runtime did not do
+it at all, and the documented emit shape never triggered it (GitLab #727).
 
 ---
 
@@ -288,6 +329,28 @@ components:
         - status
 ```
 
+This enum is **normative, and checked before the program runs**. Both halves
+of a transition name must be members of it; a state that is not declared is a
+build error, reported by `aro check`, `aro run` and `aro build`
+(GitLab #507). Without
+it the set of states was implicitly "whatever transition names the code
+happened to spell", so `draft_to_teleported` compiled, ran, and left the order
+in a state no contract had ever heard of.
+
+What the enum declares is the **set of states**, not the set of edges. It says
+`shipped` exists; it does not say that only `paid` may reach it. Whether a
+particular move is allowed *from where the entity currently is* stays a
+run-time question, answered by the from-state check in §4.3.
+
+Enforcement follows ARO's contract-first rule: opt-in. A project with no
+`openapi.yaml` — or an entity whose state property carries no string enum —
+is not checked, exactly as it is not given an HTTP server. The contract is
+resolved per `Accept` statement by matching the entity against the schema
+names (`order`, `orders` and `picked-order` all reach `Order`); failing that,
+by the contract's single declaration of that property. If neither identifies
+one schema, nothing is checked — an unactionable build error is worse than
+none.
+
 ### 4.2 The Accept Action
 
 Syntax:
@@ -317,13 +380,30 @@ Accept the <transition: paid_to_shipped> on <order: status>.
 
 ### 4.3 Error Handling
 
-If the current state doesn't match the expected `from` state:
+Two checks, at two different times.
+
+**Build time — is this a state at all?** Each half of the transition name is
+looked up in the declared enum (§4.1). One that is missing stops the build:
+
+```
+main.aro:
+  12:17: error: State 'shiped' is not declared by the contract (transition 'paid_to_shiped' on <order: status>)
+    hint: Checked against components.schemas.Order.status in openapi.yaml
+    hint: Declared states: draft, placed, paid, shipped, delivered, cancelled
+    hint: Closest declared state: shipped
+    hint: Add 'shiped' to that enum, or transition to a declared state
+```
+
+**Run time — is the entity there?** If the current state doesn't match the
+expected `from` state:
 
 ```
 Cannot accept state draft->placed on order: status. Current state is "paid".
 ```
 
-This follows ARO's "Code Is The Error Message" philosophy.
+Both follow ARO's "Code Is The Error Message" philosophy: the diagnostic names
+the state, the transition it came out of, the schema it was checked against,
+and everything that schema does declare.
 
 ### 4.4 Complete State Example
 
@@ -483,6 +563,40 @@ Store the <message> into the <message-repository>.
 Store the <order> to the <order-repository>.
 ```
 
+**Inline payload.** A `with` clause supplies the record directly, so a row
+that exists only to be stored needs no separate binding (GitLab #515):
+
+```aro
+Store the <ticket> into the <ticket-repository> with { id: 1, state: "new" }.
+```
+
+The payload *is* the value stored, and the result slot binds the stored
+record — the same thing `Store the <stored: ticket> …` binds — so `<ticket>`
+is usable afterwards exactly as `Create` then `Store` would have left it,
+identity field and all. This is the shape `Emit` has always accepted for its
+payload; before #515 the clause parsed, evaluated, and was then ignored, and
+the statement failed looking for a variable named after the result.
+
+The payload names the value, so nothing else may:
+
+| Written | Meaning |
+|---------|---------|
+| `Store the <t> into the <r> with { … }.` | Store the payload, bind it to `<t>` |
+| `Store the <t> into the <r>.` | Store the value already bound to `<t>` |
+| `Store the <s: t> into the <r>.` | Store `<t>`, bind the stored record to `<s>` |
+| `Store the <t> into the <r> with { … }.` where `<t>` is already bound | Error — one value, one name |
+| `Store the <s: t> into the <r> with { … }.` | Error — two things name the value |
+
+Both refusals are reported before the write, so a statement that fails leaves
+the repository untouched. The already-bound case is ARO's immutability rule
+(ARO-0001 §Immutability) and `aro check` reports it without running anything.
+
+A list payload stores one row per element, exactly as a bound list does:
+
+```aro
+Store the <rows> into the <audit-repository> with [ { id: 1 }, { id: 2 } ].
+```
+
 ### 5.5 Retrieve Operation
 
 The `<Retrieve>` action fetches data from a repository:
@@ -501,8 +615,17 @@ Filtering:
 Retrieve the <user> from the <user-repository> where <id> is <user-id>.
 ```
 
-The `where` field MUST be written in angle brackets (`where <id> is <user-id>`);
-the unbracketed form `where id = <user-id>` is a parse error. Repository
+The `where` field may be written either way: `where <id> is <user-id>` and
+`where id = <user-id>` parse to the same `WhereClause`
+(`AROParser/Parser.swift:1303`), and hyphenated bare names work too
+(`where customer-id = <id>`). This document said the bare form was a parse error
+until GitLab #831; ARO-0018 §2.0 has the newer and correct account, including
+that the relaxation applies **only** to the query `where` clause — the `where`
+guarding a `for each` header, a `match` case or a feature-set header is an
+ordinary boolean expression and still requires angle brackets around every
+variable.
+
+Repository
 filtering is **equality-only**: the storage matches rows through an equality
 index on the named field, so `where <id> is <user-id>` (or the `=` spelling)
 selects rows whose `id` equals `<user-id>`. Range or substring operators
@@ -551,7 +674,7 @@ Retrieve the <newest> from the <user-repository: 0>.
 (* GET /messages/{id} - Retrieve single message *)
 (getMessage: Chat API) {
     Extract the <id> from the <pathParameters: id>.
-    Retrieve the <message> from the <message-repository> where <id> is <id>.
+    Retrieve the <message> from the <message-repository> where id is <id>.
     Return an <OK: status> with <message>.
 }
 ```
@@ -621,6 +744,44 @@ To delete items and trigger observers:
 ```aro
 Delete the <user> from the <user-repository> where <id> is <userId>.
 ```
+
+The result is a record, so the statement can be *reported on* rather than only
+performed (GitLab #866):
+
+| Field | Meaning |
+|-------|---------|
+| `count` | How many entries were removed. `0` when the `where` matched nothing. |
+| `deleted` | The removed entries, as a list. |
+| `target` | The result name, for the error path. |
+| `success` | `count > 0` — the same question `count` answers, kept for callers that only need the yes/no. |
+
+```aro
+Delete the <gone> from the <order-repository> where <status> is "cancelled".
+Log "removed ${<gone: count>} orders" to the <console>.
+
+for each <order> in <gone: deleted> {
+    Emit an <OrderPurged: event> with { id: <order: id> }.
+}
+```
+
+`count` is what distinguishes a delete that matched nothing from one that
+matched — which nothing in the language could express before, because the
+result held a value with no readable fields at all.
+
+`deleted` is always a list, including when exactly one row matched. A result
+whose *shape* depends on how many things it found is the trap ARO-0038's
+indexing rules exist to avoid, and it would make every reader of a delete
+handle two cases.
+
+Deleting without a `where` clears the repository, and `count` is how many
+entries it held. It is counted before the clear, because afterwards there is
+nothing to count and "cleared 0" would be indistinguishable from "cleared
+everything". `deleted` is empty there: a clear does not hold the rows, and
+reading a whole repository back in order to report on discarding it would be a
+real cost paid for a line of output.
+
+A `where` on a delete keeps exactly one predicate (ARO-0018 §2.2, GitLab #498);
+that is deliberate and unrelated to the result shape.
 
 ### 6.5 Observer Flow
 
@@ -855,7 +1016,7 @@ ARO provides two complementary mechanisms for reacting to state:
 (Notify Shipped: OrderUpdated Handler<status:shipped>) {
     Extract the <order> from the <event: order>.
     Send the <notification> to the <order: email>.
-    Return an <OK: status>.
+    Return an <OK: status> for the <notification>.
 }
 ```
 
@@ -866,7 +1027,7 @@ ARO provides two complementary mechanisms for reacting to state:
 (Track Shipment: status StateObserver<paid_to_shipped>) {
     Extract the <orderId> from the <transition: entityId>.
     Log "Order shipped: ${orderId}" to the <console>.
-    Return an <OK: status>.
+    Return an <OK: status> for the <orderId>.
 }
 ```
 

@@ -4,7 +4,7 @@
 
 ---
 
-*Language version: 0.11.0 · June 2026*
+*Language version: 0.12.0 · September 2026*
 
 ---
 
@@ -33,10 +33,17 @@ useful with it before lunch.
 ## 1. The shape of SOLARO
 
 SOLARO opens to a Welcome view. From there you can open an existing
-ARO project (any folder with a `main.aro` in it), create a new one
-from a template, or jump back into something you had open before.
+ARO project (any folder with a `main.aro` in it), create a new one —
+a folder with a hello-world `main.aro` in it, which you then edit —
+or jump back into something you had open before.
 
 ![Welcome](screenshots/01-welcome.png){ width=85% }
+
+*(A note on the screenshots in this book: they were captured at
+various points and the UI has moved under some of them — a pill has
+changed shape, a tab has been added. Where a screenshot and the prose
+disagree, the prose was checked against the source and the screenshot
+was not.)*
 
 There are four panes. The **sidebar** on the left shows the project
 tree and a search field; the **center pane** swaps between the
@@ -49,12 +56,17 @@ runtime is producing JSONL events, the timeline.
 ![Canvas overview](screenshots/02-canvas.png){ width=85% }
 
 The toolbar at the top groups its buttons into four pills: the
-**pane-mode picker** (canvas / text / split / map), the **search
-field**, the **run cluster** (Run, Debug, Test, status pip), and the
-**view cluster** (fold toggle, minimap toggle, inspector toggle). On
-narrow windows the pills collapse into the system `»` overflow one
-at a time, right-most first, so the run cluster stays visible longer
-than the toggles.
+**pane-mode picker** (map / canvas / text / split, in that order —
+the project overview leads), the **search field**, the **run
+cluster** (Run, Debug, Test, status pip), and the **view cluster**
+(fold toggle, minimap toggle, inspector toggle). On narrow windows
+the pills collapse into the system `»` overflow one at a time,
+right-most first, so the run cluster stays visible longer than the
+toggles.
+
+One file type ignores the picker entirely: a `.repl` notebook is a
+notebook in every pane mode, because cells have nothing a canvas
+could add. §1.6 is the tour.
 
 ### 1.1 The canvas
 
@@ -69,8 +81,8 @@ shows the route / schema graph instead.
 You can pan with two fingers, zoom with a pinch, double-click a node
 to jump to its source line, right-click a feature set container to
 rename or duplicate it, and drag any node anywhere — your positions
-persist in a `.layout.json` next to the file so the picture survives
-a `git pull`.
+persist in one `.layout.json` at the project root, keyed by file, so
+the picture survives a `git pull`.
 
 ### 1.2 The code editor
 
@@ -94,9 +106,15 @@ The inspector is a stack of cards. The top card is the file header
 — name, parse status, LSP status. Below that, when you have a
 canvas node selected, the **Selected Statement** card lets you edit
 the statement inline; the runtime reparses the change on every
-keystroke and reflows the canvas. The **Watches** card lets you pin
-variables; **Problems** lists LSP diagnostics; **Feature Sets**
-shows every FS in the current file with its role and signature.
+keystroke and reflows the canvas. A selected repository node gets a
+**Selected Repository** card instead, showing its rows as a live
+table. The **Watches** card lets you pin variables; **Problems**
+lists LSP diagnostics; **Feature Sets** shows every FS in the
+current file with its role and signature.
+
+The diagnostics come from `aro lsp` — SOLARO spawns the same
+language server VS Code and IntelliJ talk to, so a problem the
+inspector shows is a problem your teammate's editor shows.
 
 ![Inspector](screenshots/03-inspector.png){ width=85% }
 
@@ -106,14 +124,18 @@ writes back into the YAML on every change.
 
 ### 1.4 The console
 
-The console is at the bottom. Three tabs: **Output** (stdout +
-stderr from the running app), **Events** (the runtime's JSONL event
-stream, one line per statement fired), and **Metrics** (a Prometheus-
-style snapshot of the runtime's counters).
+The bottom pane has three tabs: **Console** (stdout + stderr from
+the running app), **Terminal** (a real shell, rooted at the project),
+and **Tests** (the run's pass/fail list — §8).
+
+The runtime's JSONL event stream does not get a tab of its own; it
+drives the canvas directly (§4), and the **time-travel scrubber** —
+opened as a sheet over the workspace — is where you scrub through a
+recorded run frame by frame. Metrics live in the right rail (§6).
 
 ### 1.5 The right rail
 
-The right rail is a four-tab strip above the inspector. Each tab
+The right rail is a five-tab strip above the inspector. Each tab
 swaps the entire right pane for a focused tool:
 
 - **Inspector** (default) — the cards described above.
@@ -122,13 +144,109 @@ swaps the entire right pane for a focused tool:
   built-ins separated from each loaded plugin's contributions. Each
   row is a drag source: drop it on a feature-set container in the
   canvas and SOLARO inserts a placeholder ARO statement at the
-  cursor. The header counts what's loaded ("48 built-in · 12 from 3
+  cursor. The header counts what's loaded ("71 built-in · 12 from 3
   plugins") and a tiny spinner blinks while `aro actions` is in
   flight.
+- **Snippets** — sits next to Actions on purpose: Actions drags one
+  statement, Snippets drags the multi-line pattern around it — a
+  feature-set skeleton, a for-each with a filter, an event handler
+  and its emitter. Same drag-to-insert gesture.
 - **Metrics** — see §6.
 - **Ask** — see §7.
 
 ![Actions panel](screenshots/06-actions-panel.png){ width=85% }
+
+### 1.6 Notebooks
+
+Open a `.repl` file and the centre pane becomes a notebook: markdown
+cells and ARO code cells, each code cell keeping the output it
+produced. The file on disk is JSON — structurally a small cousin of
+`.ipynb`, but with ARO's display bundle as first-class fields instead
+of a MIME dictionary, so a notebook diffs like source rather than
+like a minified blob.
+
+Cells run against `aro repl --json` — one subprocess per notebook,
+the same protocol and the same session engine the Jupyter kernel
+speaks (ARO-0091). So a cell behaves identically in SOLARO and in
+JupyterLab: definitions accumulate down the file, the last value is
+displayed, and a list of records renders as a table. A chip in the
+notebook's header shows the kernel's state and the `aro` version it
+reported.
+
+**Running.** The chords are Jupyter's, from inside a cell:
+
+| Key | Effect |
+|---|---|
+| ⇧⏎ | Run, select the cell below |
+| ⌥⏎ | Run, insert a new cell below |
+| ⌘⏎ | Run in place |
+| Esc | Leave the cell — drop to command mode |
+
+A markdown cell "runs" by rendering. Moving the selection renders any
+markdown cell you leave behind, the way clicking away does in Jupyter.
+The right-click menu adds **Run All Above** and **Run Cell and Below**;
+the notebook toolbar has **Run All**. Runs are queued and serialised —
+the JSON protocol is one request at a time — so Run All feeds cells to
+the kernel in order rather than racing them.
+
+**Command mode.** With a cell selected but not focused, single keys
+act on cells:
+
+| Key | Effect |
+|---|---|
+| ↑ / ↓ | Select the cell above / below |
+| ⏎ | Edit the selected cell |
+| A / B | Insert a cell above / below |
+| D D | Delete the cell (twice, within about a second) |
+| M / Y | Convert the cell to markdown / code |
+| ⇧M | Merge with the cell below |
+| ⌘D | Duplicate the cell |
+| ⌘X / ⌘C / ⌘V | Cut / copy / paste cells |
+
+Every one of those is a command in the keybinding registry, so it is
+remappable in Settings → Keybindings like the rest of the app. The
+clipboard carries whole cells — kind, source, and outputs — under a
+private pasteboard type, with a plain-text flavour alongside, so a
+copied cell pastes as source into any other editor and a copied cell
+from anywhere else pastes in as a code cell.
+
+**Interrupting.** A cell blocked inside the runtime cannot be
+unwound, so interrupt kills and replaces the kernel process, and says
+so. Bindings and definitions from earlier cells are gone; re-run from
+the top. Knowing that before you reach for the stop button on a long
+`Read` is worth the sentence.
+
+**Changing underneath you.** SOLARO watches open files for external
+writes. If a notebook changes on disk while the buffer has no unsaved
+work, it reloads; if both moved, you are asked rather than silently
+overwritten — which is what stops a `git checkout` from being
+autosaved over by the next keystroke.
+
+**The course.** The notebooks that teach ARO itself ship in the
+repository under `Learning/`: a guided sequence that builds one café
+ordering system while walking the language, prose cell by runnable
+cell. It is the best way to learn the ARO essentials, so on a
+genuinely first launch — nothing opened before, no copy on disk — the
+welcome screen offers to install it. Say yes and SOLARO mirrors
+`Learning/` out of GitHub **at the release tag matching the running
+version**, not at `main`, so the course and the runtime under it agree;
+it lands in `~/Documents/ARO Learning` and opens as a project with the
+first notebook focused.
+
+Decline and the offer never returns on its own. It stays on the welcome
+screen's **Learn ARO** tile and under **Help → Learning Notebooks…**,
+which is also where you re-download the course after upgrading SOLARO.
+A copy already on disk is offered for opening rather than overwritten,
+and an update that fails partway — no network, a tag that never shipped
+the course, a file that never arrived — leaves the copy you have been
+working in exactly as it was. A build carrying no release tag (a local
+`swift build` reports `dev`) has nothing to pin to; it says so and
+falls back to `main`.
+
+Use the notebook where the notebook fits: prototyping a stage against
+real data, teaching, a runnable explanation of a feature set. When the
+shape is right, the statements move into a `.aro` file unchanged, and
+the file tree they move into is one pane away.
 
 ---
 
@@ -144,7 +262,7 @@ confirm the developer; SOLARO is signed and notarized.
 If you'd rather build from source:
 
 ```bash
-git clone https://git.ausdertechnik.de/arolang/aro.git
+git clone https://github.com/arolang/aro.git
 cd aro
 swift build -c release --product SolaroApp
 .build/release/SolaroApp
@@ -158,11 +276,11 @@ incremental rebuilds are seconds.
 
 SOLARO is a single application bundle. It needs the `aro` CLI on
 your path for run / debug / test / build — install the matching CLI
-via Homebrew:
+the usual way:
 
-```bash
-brew install arolang/tap/aro
-```
+<!-- ARO:INCLUDE Install.md -->
+*See [the shared installation instructions](../Install.md).*
+<!-- /ARO:INCLUDE -->
 
 …or copy `.build/release/aro` next to `Solaro.app/Contents/MacOS/`
 during a development build. SOLARO probes for a mismatched binary at
@@ -176,8 +294,21 @@ launch and shows a banner if the CLI version disagrees with the app.
 - **Plugins** install from Git URLs via `aro add github:org/repo` or
   from the in-app marketplace (Help → Plugins). The runtime supports
   Swift, Rust, C/C++, and Python plugin SDKs.
+- **Jupyter**, if you want ARO notebooks outside SOLARO. `aro kernel
+  install` registers a kernelspec that runs the `aro` binary directly
+  over ZeroMQ — no Python, no `ipykernel` — and **New → ARO** then
+  appears in JupyterLab, VS Code and DataSpell. The kernelspec records
+  the *absolute path* of the binary that installed it, so run it from
+  the `aro` you want notebooks to use. `libzmq` is a system dependency
+  (`brew install zeromq`). SOLARO's own `.repl` notebooks need none of
+  this: they drive `aro repl --json` directly.
 - **The book viewer** (Help → Books) downloads PDFs of every book in
   this project, including this one, on demand from the latest release.
+- **The Learning notebooks** (Help → Learning Notebooks…, or the
+  welcome screen's **Learn ARO** tile) download the `.repl` course into
+  `~/Documents/ARO Learning`, pinned to the release tag matching this
+  build. SOLARO offers this once, unasked, on a first launch; §1.6 has
+  the details.
 
 ---
 
@@ -190,8 +321,17 @@ in different places.
 
 ### 3.1 Run
 
-`Run` (or Cmd+R) spawns the `aro run` subprocess against the open
-project. The canvas highlights the **Application-Start** feature
+`Run` executes the open project. By default it runs the program
+*inside SOLARO*, linking the same `ARORuntime` the `aro` CLI uses, so
+statement events reach the canvas directly instead of travelling
+through a file. Settings → Backends offers two alternatives: an
+isolated XPC child process, where a crash in your code or a plugin
+takes down the service and not the editor, and an external `aro`
+subprocess, which is what earlier releases always did. (`Run` is
+⌘R, `Debug` is ⌘Y, `Stop` is ⌘., `Build…` is ⌘B and `Check` is ⇧⌘K —
+all remappable in Settings → Keybindings, like every other shortcut.
+When the open file is a notebook, `Run` turns into **Run All** and
+runs its cells instead.) The canvas highlights the **Application-Start** feature
 set, then each statement node lights up briefly as the runtime fires
 it. Values produced by an action (the `<result>` slot) appear under
 the node and stay there until the next run.
@@ -204,12 +344,15 @@ archaeology — the program is the trace.
 
 ### 3.2 Debug
 
-`Debug` (or Cmd+Shift+R) launches the runtime in debug mode. Breakpoints
-toggle by clicking the gutter or pressing F9 on a line. The
-**Selected Statement** card in the inspector shows live
-variable values when paused. **Step Over** (F10) and **Step Into**
-(F11) advance one statement at a time; the canvas's pulse moves with
-the cursor.
+`Debug` launches the runtime in debug mode. Breakpoints toggle by
+clicking the gutter — they live in the project's `.layout.json`,
+alongside the canvas positions, so they survive a restart and travel
+with the project. The
+**Selected Statement** card in the inspector shows live variable
+values when paused, and **Continue**, **Step Over**, **Step Into**
+and **Step Out** appear in the toolbar while the runtime is stopped;
+the canvas's pulse moves with the cursor. They are buttons, not
+function keys — F9/F10/F11 are unbound.
 
 Because ARO statements are coarse compared to imperative steps,
 stepping is more productive than in most debuggers. Each step
@@ -218,7 +361,8 @@ of work — not an arbitrary lexical line.
 
 ### 3.3 Test
 
-`Test` (or Cmd+U) runs `aro test`. Test feature sets — any FS whose
+`Test` (⌃⌘U) runs `aro test`. (⇧⌘U shows the Tests pane at the
+bottom; the two are easy to swap by accident.) Test feature sets — any FS whose
 business activity ends in `Test` or `Tests` — are collected, run in
 isolation, and their pass/fail markers appear next to each FS header
 on the canvas. A test in progress shows a pulsing **T** chip; a
@@ -235,6 +379,8 @@ aro debug  ./Examples/UptimeMonitor
 aro test   ./Examples/UptimeMonitor
 aro check  ./Examples/UptimeMonitor        # syntax / semantic check
 aro build  ./Examples/UptimeMonitor        # compile to a native binary
+aro repl                                   # the prompt behind the notebook
+aro kernel install                         # register the Jupyter kernel
 ```
 
 The CLI's output is the input that drives SOLARO's canvas. SOLARO is
@@ -358,9 +504,9 @@ The whole script is one feature set:
 ```aro
 (Application-Start: Repo Backup) {
     Create the <repos> with [
-        { name: "aro",    url: "https://git.ausdertechnik.de/arolang/aro.git" },
-        { name: "demo-1", url: "https://git.ausdertechnik.de/arolang/aro.git" },
-        { name: "demo-2", url: "https://git.ausdertechnik.de/arolang/aro.git" }
+        { name: "aro",    url: "https://github.com/arolang/aro.git" },
+        { name: "demo-1", url: "https://github.com/arolang/aro.git" },
+        { name: "demo-2", url: "https://github.com/arolang/aro.git" }
     ].
 
     Compute the <today> from <now>.
@@ -425,13 +571,16 @@ For each feature set the panel shows:
 - **Avg ms** — mean wall-clock time spent inside the FS, including
   any awaited futures it forced. Sub-millisecond paths display as
   `<1`; the metric is exact above 1 ms.
-- **p95 ms** — the 95th-percentile latency, computed over a sliding
-  window of the last 200 invocations. The window resets when you
-  hit Run again so a hot-fix iteration doesn't fight the previous
-  run's outliers.
 - **Last ms** — the most recent invocation's latency. Useful when
   you're poking at a single FS via curl and want to see the number
   change per request without averaging.
+
+There is no percentile column and no Reset button; both are on the
+list rather than in the app. One caveat worth knowing under the
+default embedded backend: min, max and average are derived from the
+wall-clock span between a feature set's first and last event, so they
+agree with each other rather than describing a distribution. Under the
+external backend the numbers come from the runtime's own metrics.
 
 The panel updates once a second from the runtime's `/metrics`
 socket, so the numbers tick live while your app runs.
@@ -444,9 +593,10 @@ just finished warming caches and want a clean window for the next
 measurement.
 
 The same data is available externally: the runtime exposes a
-Prometheus-style scrape endpoint on a UNIX socket
-(`$XDG_RUNTIME_DIR/aro-metrics-<pid>.sock` by default) so any
-Grafana or VictoriaMetrics agent can pull from it. SOLARO uses the
+Prometheus-style scrape endpoint on a UNIX socket at
+`$TMPDIR/aro-metrics-<pid>.sock` — every `aro` process prints the
+path on startup — so any Grafana or VictoriaMetrics agent can pull
+from it. SOLARO uses the
 same socket; the Metrics tab is just a thin reader on top.
 
 ---
@@ -480,8 +630,9 @@ What you can ask it for:
   <commit-count: length>` do?" — single-shot Q&A about ARO syntax
   or the project.
 - "Add a CheckPassed event handler that logs to /tmp/passed.log"
-  — the assistant emits a diff against the current file and the
-  panel offers an Apply button.
+  — the assistant edits the open buffer directly, as one undoable
+  step. There is no diff to review first; ⌘Z is the way back, and
+  the panel says as much above the input.
 - "Run aro test" — tool calls. The assistant proposes the command,
   asks for approval (per ADR-006 the gate is binary today; see
   GitLab issue #370 for the proposed severity tiers), and pipes
@@ -510,16 +661,12 @@ once.
   inside it gets a row-coloured marker matching the result —
   green where the test passed, red where the runner pinned the
   failure. Breakpoint dots take precedence.
-- **The inspector.** A `Test results` card lists every FS with
-  its outcome and last-run latency. Failures get the runner's
-  error message inline; passing FSes collapse to a single
-  green row so the list stays readable on a project with dozens
-  of tests.
+- **The inspector's feature-set list**, where each test FS carries
+  the same pass/fail chip. There is no separate results card, and
+  no per-feature-set last-run latency — nothing collects one.
 
-Hitting `Test` (or `Cmd+U`) re-runs the suite. Re-runs are
-incremental — only test FSes whose source file has changed since
-the last green run actually execute. To force a full sweep, use
-View → Tests → Re-run all.
+Hitting `Test` (⌃⌘U) re-runs the suite — all of it, every time.
+Incremental re-runs are not implemented.
 
 Test discovery is purely naming-based: any feature set whose
 business activity is `…Test` or `…Tests` is a test. The Given /
@@ -568,12 +715,20 @@ you exactly which slice of the business logic moved.
 
 ## 10. Settings
 
-Cmd+, opens Settings. The window is five tabs — Editor, Backends,
-Keybindings, Books, Privacy — each focused on one configurable surface;
+Cmd+, opens Settings. The window is six tabs — Editor, Backends,
+Keybindings, Books, Signing, Privacy — each focused on one configurable surface;
 everything is stored under the `solaro.*` keyspace in standard
 `UserDefaults` so backing it up is `defaults export com.arolang.SOLARO`.
 (The Plugins surface in §10.6 is a *separate* window opened from
 Help → Plugins, not a Settings tab.)
+
+**Signing** is the one tab this chapter does not give a section of its
+own, because most readers never open it: it picks the Apple Developer
+Team ID used to sign and notarize a release build, listing the
+codesigning certificates it finds in your login keychain so the
+normal path is "choose your certificate" rather than "go find a
+ten-character string". Manual entry stays available for a CI-only
+Team ID with no local certificate.
 
 ![Settings — Editor tab](screenshots/11-settings-editor.png){ width=85% }
 
@@ -581,9 +736,13 @@ Help → Plugins, not a Settings tab.)
 
 - **Theme** — Light, Dark, or System. Switches the entire app
   including syntax colours; no restart needed.
-- **Font size** (10–22 pt) and **Line height** (1.00–2.00×) — apply
-  to the code editor only; the canvas and inspector follow the
-  system text size.
+- **Font size** and **Line height** — the text size every reading
+  surface resolves against: the code editor, notebook cells, and
+  rendered markdown. ⌘+ and ⌘− step it live, wherever you are
+  reading, along a multiplicative ladder rather than one point at a
+  time (at 9 pt a point is a lot; at 40 pt it is invisible), and
+  ⇧⌘0 returns to the default 13 pt. ⌘0 is *not* the reset — that is
+  Toggle Sidebar.
 - **Default pane mode** — which of Canvas / Text / Split / Map a
   freshly-opened file lands in before its `.layout.json` overrides.
 - **Inspector visible by default** — whether the right rail starts
@@ -601,11 +760,18 @@ Help → Plugins, not a Settings tab.)
 
 ### 10.2 Backends
 
-- **Runtime backend** — embedded (in-process via XPC, fastest for
-  short scripts), subprocess (one `aro` per Run, the conservative
-  default), or external (point at a remote runtime over the
-  control socket). The blurb beneath the picker reminds you which
-  is selected and what it implies.
+- **Runtime backend** — three choices, all of them local.
+  *Embedded* is the default: the program runs inside SOLARO's own
+  process, so statement events reach the canvas directly and there
+  is no `.solaro/events.jsonl` round-trip. *Isolated* runs it in
+  the `AROXPCService` child process instead, which costs roughly
+  50 µs per checkpoint and buys you a crash boundary — user code or
+  a plugin can take the service down and SOLARO keeps every buffer
+  and offers to relaunch. *External* spawns the configured `aro`
+  binary, which is what every release before the embedded runtime
+  did; under it, statement pulses only appear during `aro debug`,
+  because plain `aro run` emits no live events. The blurb beneath
+  the picker repeats this for whichever is selected.
 - **`SOLARO_ARO` override** — empty means autoresolve (repo build
   → `/usr/local` → Homebrew → `$PATH`). Set to a path to pin a
   specific binary; useful when you're hacking on the runtime and
@@ -615,16 +781,19 @@ Help → Plugins, not a Settings tab.)
   OpenAI-compatible URL to use a hosted model instead.
 - **Plugin marketplace** — optional GitHub PAT. Raises the
   marketplace's `topic:aro topic:plugin` API rate limit from 60
-  to 5000 requests / hour. Stored in your local defaults; never
-  uploaded.
+  to 5000 requests / hour. Kept in your login Keychain, not in
+  your defaults, and never uploaded anywhere but GitHub.
 
 ### 10.3 Keybindings
 
-A two-column editor for every command SOLARO exposes. The left
-column is the command name and its current shortcut; the right
-column lets you capture a new one. The Reset button clears a
-binding back to the default. The full mapping is saved to
-`~/.config/solaro/keybindings.json` so it's portable.
+A two-column editor for every command SOLARO exposes, grouped by
+category — navigation, editing, and the notebook's command-mode keys
+from §1.6, which are ordinary registry entries rather than a
+hardwired special case. The left column is the command name and its
+current shortcut; the right column lets you capture a new one. The
+Reset button clears a binding back to the default. Overrides live in
+your defaults under `solaro.keybindings.overrides`, which is also what
+the settings panel itself tells you.
 
 ### 10.4 Books
 
@@ -662,6 +831,11 @@ github:owner/repo` and reloads the runtime.
   own editor integration.
 - **The Plugin Guide** covers writing Swift, Rust, C, and Python
   plugins that show up as native actions in the canvas.
+- **ARO for Data Engineers** builds a medallion pipeline in a
+  notebook and ships it as a directory — the best worked example of
+  the `.repl` editor from §1.6.
+- **The Interactive Dialog** is the tour of `aro repl`, which is the
+  engine those notebook cells run against.
 
 The book viewer (Help → Books) downloads every one of these PDFs on
 demand. They all build from this same repo via `Book/*/build-pdf.sh`
@@ -677,7 +851,7 @@ adding a canvas overlay, or (increasingly) an agent rebuilding the IDE in
 a loop. The macOS dev cycle has a handful of sharp edges that aren't the
 app's fault but bite everyone once. They're documented in full, with
 copy-paste fixes, in
-[`Sources/SOLARO/TROUBLESHOOTING.md`](https://git.ausdertechnik.de/arolang/aro/-/blob/main/Sources/SOLARO/TROUBLESHOOTING.md);
+[`Sources/SOLARO/TROUBLESHOOTING.md`](https://github.com/arolang/aro/blob/main/Sources/SOLARO/TROUBLESHOOTING.md);
 this is the tour.
 
 ### A.1 The pieces
@@ -746,8 +920,9 @@ If a specific file's edits still aren't landing, delete its `.o`
 
 SOLARO is built with SwiftUI on AppKit, talks to a Swift NIO-backed
 runtime, embeds an STTextView code editor, drives an MLX or
-llama-server backend for the `Ask` assistant, and uses libgit2 for
-its Git surface. The canvas is a hand-rolled layout engine because
+llama-server backend for the `Ask` assistant, and shells out to the
+`git` command line for its Git surface — so SOLARO needs `git` on
+your `PATH`, even though ARO's own `<git>` actions do not. The canvas is a hand-rolled layout engine because
 none of the off-the-shelf node-graph libraries did the live-value
 overlay we wanted. The whole thing is open source under MIT.
 

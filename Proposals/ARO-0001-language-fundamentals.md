@@ -268,7 +268,6 @@ Output data externally:
 | `Return` | Send as response |
 | `Throw` | Raise an error |
 | `Send` | Transmit data |
-| `Emit` | Publish event |
 | `Write` | Write to storage |
 | `Store` | Persist data |
 | `Log` | Record for audit |
@@ -276,11 +275,28 @@ Output data externally:
 
 #### Export Actions
 
-Make available to other features:
+Make available beyond the current execution:
 
 | Verb | Description |
 |------|-------------|
-| `Publish` | Export variable |
+| `Publish` | Export a variable to the business activity |
+| `Emit` | Publish a domain event |
+| `Commit`, `Push`, `Tag` | Export to version control |
+| `Schedule` | Hand work to the scheduler |
+
+`Emit` was listed under Response here until GitLab #831; `EmitAction` declares
+`.export`. The reverse mismatch is also real and is *not* fixed here: `Store`,
+`Log`, `Send` and `Write` read as exports but declare `.response`, and roles
+drive data-flow analysis, so changing one is a behavioural change rather than a
+documentation fix. ARO-0004 §2.4 records that decision and GitLab #480 tracks
+it. §11 of ARO-0004 is generated from the code and is the authority on any
+individual action's role.
+
+#### Server Actions
+
+Manage services and the application lifecycle: `Start`, `Stop`, `Listen`,
+`Connect`, `Close`, `WaitForEvents` (`Keepalive`), `Copy`, `Move`, `Make`.
+There are **five** roles, not four.
 
 ---
 
@@ -359,21 +375,48 @@ Special feature sets manage application lifecycle:
 ### String Literals
 
 ```ebnf
-string_literal = '"' , { string_char } , '"'
-               | "'" , { string_char } , "'" ;
+string_literal = '"' , { dq_string_char } , '"'
+               | "'" , { sq_string_char } , "'" ;
 
-string_char    = any_char - ('"' | "'" | "\\" | newline)
+dq_string_char = any_char - ('"' | "\\")          (* newlines are content *)
+               | escape_sequence ;
+
+sq_string_char = any_char - ("'" | "\\" | newline)
                | escape_sequence ;
 
 escape_sequence = "\\" , ( "n" | "r" | "t" | "\\" | '"' | "'" | "0" )
                 | "\\u{" , hex_digit , { hex_digit } , "}" ;
 ```
 
+A double-quoted string may span multiple lines: a newline inside `"…"` is
+content, exactly like any other character (GitLab #523). One delimiter
+serves single-line and multiline strings alike, escape sequences and
+`${…}` interpolation work across lines, and an unterminated string is
+reported at its opening quote. Raw single-quoted strings remain
+single-line.
+
+```aro
+Create the <letter> with "Dear guest,
+
+Welcome to Brew & Bytes.".
+```
+
+Because every character between the quotes is kept, a multiline string is
+written flush with the margin it should have in the output.
+
+Triple-quoted strings (`"""…"""`) were **removed** in GitLab #524; the
+lexer reports them with an error naming the replacement. They used to
+strip the closing delimiter's indentation, so migrating one is a rewrite
+rather than a change of delimiter: the text moves flush against the
+margin it should print at.
+
 **Examples:**
 ```
 "hello world"
 'single quotes also work'
 "line one\nline two"
+"line one
+line two – written across source lines"
 "unicode: \u{1F600}"
 ```
 
@@ -474,6 +517,21 @@ variable_reference = "<" , qualified_noun , ">" ;
 grouped_expression = "(" , expression , ")" ;
 ```
 
+A `variable_reference` operand carries the full `qualified_noun` form: a
+qualified reference is a valid expression operand wherever a bare one is
+(GitLab #496). Its semantics are identical to an Extract into a temporary —
+the qualifier resolves as a field access (or registered qualifier) on the
+base value before the surrounding expression uses it.
+
+```aro
+(* These two are equivalent: *)
+Extract the <qty> from the <item: qty>.
+Extract the <price> from the <item: price>.
+Compute the <line-total> from <qty> * <price>.
+
+Compute the <line-total> from <item: qty> * <item: price>.
+```
+
 ### Member Access
 
 ```ebnf
@@ -520,6 +578,36 @@ comparison_op = "==" | "!=" | "is" | "is not"
 | `<=` | Less than or equal |
 | `>=` | Greater than or equal |
 
+### Membership and Affix Operators
+
+```ebnf
+membership_op = "in" | "not" , "in" ;
+affix_op      = "starts" , "with" | "ends" , "with" ;
+```
+
+| Operator | Meaning | Example |
+|----------|---------|---------|
+| `in` | Member of a collection or date range | `when <tag> in <allowed>` |
+| `not in` | Not a member | `when <tag> not in <banned>` |
+| `starts with` | Literal prefix | `when <path> starts with "/api"` |
+| `ends with` | Literal suffix | `when <name> ends with ".aro"` |
+| `contains` | Substring, or element of a collection | `when <name> contains "test"` |
+| `matches` | Regular expression | `when <name> matches "^a.c"` |
+
+These are the same operators ARO-0018 §2.1 specifies for `where`, and they mean
+the same thing in both places — the two condition grammars had diverged, so a
+predicate that filtered a collection could not guard a statement (GitLab #830).
+
+`starts with` and `ends with` are **literal**, which is the point of having
+them: `matches "^a.c"` accepts `axc` as readily as `a.c`, and every caller who
+wanted a literal prefix had to remember to escape.
+
+`starts` and `ends` are not reserved words. Only a following `with`, in
+operator position, makes either one an operator — so `<starts>`, `<ends>` and
+`<start-date>` stay available as names, for the reason GitLab #497 describes.
+Likewise `not` alone remains the unary negation; only the pair `not in` is
+infix.
+
 ### Logical Operators
 
 ```ebnf
@@ -532,6 +620,51 @@ logical_op = "and" | "or" | "not" ;
 | `or` | Logical OR |
 | `not` | Logical NOT |
 
+The logical operators evaluate truthiness and yield a **boolean**. `or` is
+therefore not a way to supply a fallback value: `<params: port> or 8080` is
+`true`, not the port. Use `default` for that.
+
+Because that misreading is common enough to have been taught by earlier
+editions of the documentation, a **non-boolean literal under `and`/`or` is an
+error** (GitLab #575). Such an operand has a truthiness fixed at parse time, so
+it can only pin the result (`or 8080` is always true, `and 0` always false) or
+contribute nothing — never anything a program wants. The diagnostic names
+`default` and shows the rewrite. Boolean literals are left alone: `<x> or
+false` is redundant but it is not a mistaken fallback, and generated source
+writes it.
+
+### The `default` Operator
+
+```ebnf
+default_expression = expression , "default" , expression ;
+```
+
+Yields the left operand when it is **present**, the right one otherwise:
+
+```aro
+Create the <port> with <params: port> default 8080.
+Create the <host> with <params: host> default "0.0.0.0".
+```
+
+Present has exactly one meaning: the value exists. A missing variable, a
+missing field on a record, and an explicit `nil`/`null` are absent; everything
+else is present, **including `false`, `0`, `""` and `[]`** — those are values
+the author wrote, and defaulting on falsiness rather than on absence is a
+well-known source of bugs. Anything that is a genuine error (a type mismatch,
+an out-of-bounds index) stays an error; `default` does not swallow it.
+
+Defaults chain left-associatively, so the first present value wins:
+
+```aro
+Create the <region> with <params: region> default <config: region> default "eu".
+```
+
+`default` is contextual, not reserved: a variable or field may still be called
+`default`. Inside a `where`-clause it keeps its query meaning as the fallback
+for a lookup that found nothing (ARO-0018) — `Extract the <u> from the
+<user-repository> where <id> is 99 default "nobody".` — because there it
+follows the query, not an expression.
+
 ### String Concatenation
 
 ```ebnf
@@ -543,13 +676,46 @@ string_concat = "++" ;
 | Precedence | Operators | Associativity |
 |------------|-----------|---------------|
 | 1 (highest) | `.` `[]` | Left |
-| 2 | unary `-` `not` | Right |
+| 2 | unary `-` | Right |
 | 3 | `*` `/` `%` | Left |
 | 4 | `+` `-` `++` | Left |
-| 5 | `<` `>` `<=` `>=` | Left |
-| 6 | `==` `!=` `is` `is not` | Left |
-| 7 | `and` | Left |
-| 8 (lowest) | `or` | Left |
+| 5 | `default` | Left |
+| 6 | `<` `>` `<=` `>=` | Left |
+| 7 | `==` `!=` `is` `is not` `contains` `matches` | Left |
+| 8 | `not` | Right |
+| 9 | `and` | Left |
+| 10 (lowest) | `or` | Left |
+
+`default` sits between arithmetic and comparison so that both readings people
+expect hold: `<a> default 1 + 2` defaults to three (the fallback is the whole
+sum), and `<a> default 3 > 2` compares the defaulted value rather than
+defaulting to a boolean.
+
+This table is the whole story. **Grouping depends only on the operators, never
+on the shape of the operands** — a rule that combines a comparison with a
+named boolean fact groups the way it reads aloud:
+
+```
+<order-total> >= 50 or <prime-member>       (* (order-total >= 50) or prime-member *)
+<age> >= 18 and <age> < 65                  (* (age >= 18) and (age < 65)           *)
+<no-stock> or <qty> >= 10 and <express>     (* no-stock or ((qty >= 10) and express) *)
+not <balance> >= 0                          (* not (balance >= 0)                    *)
+```
+
+Parentheses are for the reader, not for the parser. Writing
+`(<order-total> >= 50) or <prime-member>` produces exactly the same tree as
+leaving them out.
+
+`not` deliberately sits *below* the comparisons rather than immediately above
+them: `not <a> == <b>` negates the comparison. Unary `-` is the tight one, so
+`-<a> * <b>` is `(-<a>) * <b>`.
+
+Earlier implementations rewrote `and`/`or` whose left operand was a comparison
+and whose right operand was a bare value, distributing the comparison's subject
+across the connective — `<n> >= 15 or <vip>` became `<n> >= 15 or <n> >= <vip>`,
+which failed with "Cannot convert Bool to number" (GitLab #520). No such
+rewrite exists; a value list is written with `contains` or a repeated
+comparison.
 
 ### Existence and Type Checks
 
@@ -663,23 +829,33 @@ The Publish statement exports a variable for other feature sets:
 
 ```ebnf
 publish_statement = "<Publish>" , "as" , "<" , external_name , ">" ,
-                    "<" , internal_variable , ">" , "." ;
+                    "<" , internal_variable , ">" ,
+                    [ "when" , expression ] , "." ;
 ```
 
 **Syntax:**
 ```aro
 Publish as <external-name> <internal-variable>.
+Publish as <external-name> <internal-variable> when <condition>.
 ```
 
 **Example:**
 ```aro
 Publish as <authenticated-user> <user>.
+Publish as <headline-score> <score> when <score> > 50.
 ```
 
 **Semantics:**
 1. `internal-variable` must be defined in the current feature set
 2. `external-name` becomes accessible to feature sets in the same business activity
 3. Both names can be used (alias created)
+4. With a `when` guard, a false condition skips the publish entirely — the
+   external name stays **unpublished** rather than published with a placeholder,
+   so a reader fails the way an absent binding always fails
+
+Publishing is an effect, and the guard is the same clause every action statement
+takes. Without it the condition had to move to every reader, which is both the
+wrong place and once per reader (GitLab #830).
 
 ### Cross-Feature-Set Access
 
@@ -743,10 +919,23 @@ error: Cannot rebind variable 'value' - variables are immutable
   Example: Create the <value-updated> with "second"
 ```
 
-**Runtime**: A safety check prevents rebinding (should never trigger if compiler works correctly):
+**Runtime**: A safety check refuses the rebind — the existing value stays bound —
+and the statement that attempted it fails with a runtime error (GitLab #495).
+Per ARO-0006, the error is a message the process survives to deliver: a REPL or
+notebook session reports the failing cell and keeps running, and a server keeps
+serving. The check is reachable whenever the analyzer could not see the earlier
+binding — a REPL cell rebinding a previous cell's variable (each cell is its own
+program), a binding made inside a nested scope such as a match arm, or a bind
+performed by a plugin:
 
-```swift
-fatalError("Runtime Error: Cannot rebind immutable variable '\(name)'")
+```
+Runtime Error: Cannot rebind immutable variable 'value'
+
+Variables in ARO are immutable. Once bound, they cannot be changed.
+Create a new variable instead: <Action> the <value-updated> ...
+
+This error indicates the semantic analyzer missed a duplicate binding.
+Please report this as a compiler bug.
 ```
 
 ### Creating Transformed Values

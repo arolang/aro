@@ -272,9 +272,33 @@ public final class Lexer: @unchecked Sendable {
             }
 
         case "\"":
-            // Check for triple-quoted multiline string: """
+            // `"""` was the multiline delimiter until GitLab #523 gave a
+            // plain "…" string the same power; #524 removed it. Detecting
+            // it here is what keeps the diagnostic useful: left alone, the
+            // lexer would read `"""` as an empty string followed by an
+            // unterminated one and report something unrecognisable.
             if peek() == "\"" && peekNext() == "\"" {
-                try scanTripleQuotedString(start: startLocation)
+                _ = advance()  // second "
+                _ = advance()  // third "
+                if let diagnostics {
+                    diagnostics.error(
+                        LexerError.tripleQuotedStringRemoved(at: startLocation).message,
+                        at: startLocation,
+                        hints: [
+                            "Write the text in a plain \"…\" string — newlines inside it are content.",
+                            "The dedent is gone with the delimiter, so the text goes flush against the margin it should print at."
+                        ]
+                    )
+                    // Skip to the closing delimiter, then stand in for the
+                    // literal: one mistake earns one diagnostic. Without the
+                    // placeholder the statement loses its value and the
+                    // parser adds "Expected object" on the closing line,
+                    // which points away from the actual problem.
+                    skipPastTripleQuoteBody()
+                    addToken(.stringLiteral(""), start: startLocation)
+                } else {
+                    throw LexerError.tripleQuotedStringRemoved(at: startLocation)
+                }
             } else {
                 // Double quotes: regular string with full escape processing
                 try scanString(quote: char, start: startLocation)
@@ -307,9 +331,10 @@ public final class Lexer: @unchecked Sendable {
 
         while !isAtEnd && peek() != quote {
             let char = peek()
-            if char == "\n" {
-                throw LexerError.unterminatedString(at: start)
-            }
+            // A newline is content: plain "…" strings span lines
+            // (GitLab #523). An unterminated string is still reported
+            // at its OPENING quote, so the missing-quote typo points
+            // at the right line, not at end of file.
             if char == "\\" {
                 _ = advance()
                 if isAtEnd {
@@ -363,7 +388,7 @@ public final class Lexer: @unchecked Sendable {
                 segments.append((value, location))
             }
             // Emit interpolation tokens
-            emitInterpolationTokens(segments: segments, start: start)
+            try emitInterpolationTokens(segments: segments, start: start)
         } else {
             addToken(.stringLiteral(value), start: start)
         }
@@ -397,120 +422,31 @@ public final class Lexer: @unchecked Sendable {
         addToken(.stringLiteral(value), start: start)
     }
 
-    /// Scans a triple-quoted multiline string literal (GitLab #97).
+    /// Skips the body of a removed `"""…"""` literal (GitLab #524).
     ///
-    /// Syntax:
-    /// ```
-    /// """
-    ///     content line 1
-    ///     content line 2
-    ///     """
-    /// ```
-    ///
-    /// Rules:
-    /// - Opening `"""` must be followed by optional whitespace then a newline.
-    /// - Closing `"""` must be on its own line, preceded only by whitespace.
-    /// - The indentation of the closing `"""` is stripped from all content lines.
-    /// - Standard escape sequences (`\n`, `\t`, `\\`, `\"`, `\u{XXXX}`) are supported.
-    /// - The first newline (after opening `"""`) and last newline (before closing `"""`)
-    ///   are not included in the resulting string value.
-    private func scanTripleQuotedString(start: SourceLocation) throws {
-        // Consume the second and third opening quotes (first was consumed in scanToken)
-        _ = advance() // second "
-        _ = advance() // third "
-
-        // Skip optional whitespace on the opening line (but not past newline)
-        while !isAtEnd && peek() != "\n" && peek().isWhitespace {
-            _ = advance()
-        }
-        // Enforce: opening """ must be followed immediately by a newline
-        guard !isAtEnd && peek() == "\n" else {
-            throw LexerError.unterminatedString(at: start)
-        }
-        _ = advance() // consume the opening newline
-
-        // Collect raw lines until the closing """
-        var rawLines: [String] = []
-        var currentLine = ""
-
+    /// The text is already reported as one error; this walks to the
+    /// closing delimiter (or end of file) so its contents do not lex into
+    /// a second, unrelated complaint.
+    private func skipPastTripleQuoteBody() {
         while !isAtEnd {
-            let ch = peek()
-
-            if ch == "\n" {
-                _ = advance()
-                rawLines.append(currentLine)
-                currentLine = ""
-            } else if ch == "\"" {
-                // Possibly the closing """ — save state for backtracking
-                let savedIndex = pos
+            if peek() == "\"" {
+                let savedPos = pos
                 let savedNext = nextPos
                 let savedLoc = location
-
-                _ = advance() // first "
+                _ = advance()
                 if !isAtEnd && peek() == "\"" {
-                    _ = advance() // second "
+                    _ = advance()
                     if !isAtEnd && peek() == "\"" {
-                        _ = advance() // third " — confirmed closing """
-
-                        // currentLine is the indentation prefix on the closing """ line
-                        let closingIndent = currentLine
-
-                        // Apply dedentation: strip closingIndent from the front of each line
-                        let dedentedLines = rawLines.map { line -> String in
-                            if line.hasPrefix(closingIndent) {
-                                return String(line.dropFirst(closingIndent.count))
-                            }
-                            // Blank / whitespace-only lines are kept as empty
-                            if line.allSatisfy({ $0.isWhitespace }) { return "" }
-                            return line // mismatched indent — leave as-is
-                        }
-
-                        // Drop trailing empty line produced by the newline before closing """
-                        var finalLines = dedentedLines
-                        if finalLines.last == "" {
-                            finalLines.removeLast()
-                        }
-
-                        let value = finalLines.joined(separator: "\n")
-                        addToken(.stringLiteral(value), start: start)
+                        _ = advance()
                         return
                     }
-                    // Two quotes but not three — put them in the current line
-                    currentLine.append("\"")
-                    currentLine.append("\"")
-                } else {
-                    // Just one quote — restore and add it normally
-                    pos = savedIndex
-                    nextPos = savedNext
-                    location = savedLoc
-                    currentLine.append(advance())
                 }
-            } else if ch == "\\" {
-                // Escape sequences inside triple-quoted strings
-                _ = advance()
-                guard !isAtEnd else { throw LexerError.unterminatedString(at: start) }
-                let escaped = advance()
-                switch escaped {
-                case "n": currentLine.append("\n")
-                case "r": currentLine.append("\r")
-                case "t": currentLine.append("\t")
-                case "\\": currentLine.append("\\")
-                case "\"": currentLine.append("\"")
-                case "'": currentLine.append("'")
-                case "0": currentLine.append("\0")
-                case "$": currentLine.append("$")
-                case "u":
-                    let unicodeChar = try scanUnicodeEscape(start: start)
-                    currentLine.append(unicodeChar)
-                default:
-                    throw LexerError.invalidEscapeSequence(escaped, at: location)
-                }
-            } else {
-                currentLine.append(advance())
+                pos = savedPos
+                nextPos = savedNext
+                location = savedLoc
             }
+            _ = advance()
         }
-
-        throw LexerError.unterminatedString(at: start)
     }
 
     /// Scans a unicode escape sequence: \u{XXXX}
@@ -604,7 +540,7 @@ public final class Lexer: @unchecked Sendable {
     }
 
     /// Emits tokens for an interpolated string
-    private func emitInterpolationTokens(segments: [(String, SourceLocation)], start: SourceLocation) {
+    private func emitInterpolationTokens(segments: [(String, SourceLocation)], start: SourceLocation) throws {
         var i = 0
         while i < segments.count {
             let (content, loc) = segments[i]
@@ -615,15 +551,11 @@ public final class Lexer: @unchecked Sendable {
                 i += 1
                 // Next segment is the expression content
                 if i < segments.count {
-                    let (exprContent, _) = segments[i]
+                    let (exprContent, exprStart) = segments[i]
                     if exprContent != "}" {
-                        // Re-lex the expression content to get real tokens
-                        if let exprTokens = try? Lexer.tokenize(exprContent) {
-                            // Add all tokens except EOF
-                            for token in exprTokens where token.kind != .eof {
-                                tokens.append(token)
-                            }
-                        }
+                        // Re-lex the expression content to get real tokens,
+                        // then move their spans onto this document.
+                        tokens.append(contentsOf: try lexInterpolation(exprContent, at: exprStart))
                         i += 1
                     }
                 }
@@ -644,6 +576,80 @@ public final class Lexer: @unchecked Sendable {
                 i += 1
             }
         }
+    }
+
+    // MARK: - Interpolation Sub-Lexing (GitLab #659)
+
+    /// Lexes the inside of a `${…}` interpolation and returns its tokens with
+    /// spans expressed in *this* document's coordinates.
+    ///
+    /// The content is lexed by a second `Lexer` over a substring, so every
+    /// location it produces starts again at 1:1. This used to be run as
+    /// `try? Lexer.tokenize(exprContent)`, which had two consequences: a typo
+    /// inside an interpolation produced an empty interpolation and no
+    /// diagnostic at all, and the tokens that *did* come back carried spans
+    /// into a fragment the editor has never seen — so hover, rename and
+    /// go-to-definition inside an interpolation landed on line 1 of the file.
+    ///
+    /// Both halves are fixed here: the sub-lexer gets the enclosing
+    /// collector's twin so its diagnostics can be re-based and merged, and a
+    /// thrown `LexerError` is re-thrown at the position it actually occupies
+    /// in this file rather than swallowed. The `try?` this replaces is exactly
+    /// the kind CLAUDE.md forbids — a silent fallback that loses data.
+    private func lexInterpolation(_ content: String, at base: SourceLocation) throws -> [Token] {
+        // Mirror the enclosing lexer's error mode: with a collector it
+        // recovers and reports, without one it throws. Its diagnostics land in
+        // a private collector first so they can be re-based before merging.
+        let inner: DiagnosticCollector? = diagnostics == nil ? nil : DiagnosticCollector()
+
+        func drainDiagnostics() {
+            guard let inner, let diagnostics else { return }
+            for diagnostic in inner.diagnostics {
+                diagnostics.add(Diagnostic(
+                    severity: diagnostic.severity,
+                    message: diagnostic.message,
+                    location: diagnostic.location.map { Self.rebase($0, onto: base) },
+                    hints: diagnostic.hints,
+                    category: diagnostic.category
+                ))
+            }
+        }
+
+        do {
+            let innerTokens = try Lexer.tokenize(content, diagnostics: inner)
+            drainDiagnostics()
+            return innerTokens
+                .filter { $0.kind != .eof }
+                .map {
+                    Token(
+                        kind: $0.kind,
+                        span: SourceSpan(
+                            start: Self.rebase($0.span.start, onto: base),
+                            end: Self.rebase($0.span.end, onto: base)
+                        ),
+                        lexeme: intern($0.lexeme)
+                    )
+                }
+        } catch let error as LexerError {
+            // Report whatever the sub-lexer managed to collect before it gave
+            // up, then re-throw at the right place in this file.
+            drainDiagnostics()
+            throw error.relocated(to: Self.rebase(error.location ?? SourceLocation(), onto: base))
+        }
+    }
+
+    /// Maps a location inside an interpolation's content onto the enclosing
+    /// document, given where that content starts.
+    ///
+    /// Column is relative only on the content's *first* line; after a line
+    /// break inside the interpolation the inner column is already absolute.
+    private static func rebase(_ inner: SourceLocation, onto base: SourceLocation) -> SourceLocation {
+        SourceLocation(
+            line: base.line + inner.line - 1,
+            column: inner.line == 1 ? base.column + inner.column - 1 : inner.column,
+            offset: base.offset + inner.offset,
+            byteOffset: base.byteOffset + inner.byteOffset
+        )
     }
 
     // MARK: - Number Scanning

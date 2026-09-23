@@ -191,6 +191,8 @@ public final class Application: @unchecked Sendable {
             let writableStores = storeFiles.filter { $0.isWritable }
             if !writableStores.isEmpty {
                 let flushService = StoreFlushService(storage: InMemoryRepositoryStorage.shared)
+                // Where `Commit the <r> to the <stores>.` finds it (GitLab #863).
+                StoreFlushRegistry.current = flushService
                 await flushService.register(stores: storeFiles)
                 self.storeFlushService = flushService
 
@@ -221,8 +223,14 @@ public final class Application: @unchecked Sendable {
         var programs: [AnalyzedProgram] = []
         var allDiagnostics: [Diagnostic] = []
 
+        // `Application.<Name>` is visible across every file of the application
+        // (ARO-0005, ARO-0081 §2), so the declarations are collected before the
+        // per-file compile loop that would otherwise only see one file's own
+        // actions (#587).
+        let declaredActions = UserActionRegistry.declared(inSources: sources.map { $0.1 })
+
         for (_, source) in sources {
-            let result = compiler.compile(source)
+            let result = compiler.compile(source, declaredUserActions: declaredActions)
             allDiagnostics.append(contentsOf: result.diagnostics)
 
             if result.isSuccess {
@@ -245,6 +253,18 @@ public final class Application: @unchecked Sendable {
         await runtime.register(service: service)
     }
 
+    /// Bind the entry point's declared positional arguments (ARO-0047 §Positional
+    /// Arguments, GitLab #857).
+    ///
+    /// The names come from the `Application-Start` header; the values were
+    /// parsed out of `argv` before the application was built. `ParameterStorage`
+    /// joins the two on read, so this may run either side of the parse.
+    private func declarePositionalParameters(of program: AnalyzedProgram) {
+        guard let entry = program.featureSets.first(where: { $0.featureSet.name == entryPoint }),
+              !entry.featureSet.positionalParameters.isEmpty else { return }
+        ParameterStorage.shared.declarePositionals(entry.featureSet.positionalParameters)
+    }
+
     // MARK: - Execution
 
     /// Run the application
@@ -258,6 +278,12 @@ public final class Application: @unchecked Sendable {
         guard let mainProgram = mergedProgram() else {
             throw ApplicationError.noPrograms
         }
+
+        // ARO-0047: the entry point's `takes` clause names its positional
+        // command-line arguments (GitLab #857). Declared here, once the
+        // programs are merged and before the entry point runs, so
+        // `<parameter: url>` resolves against argv the same way a flag does.
+        declarePositionalParameters(of: mainProgram)
 
         // Validate OpenAPI contract against feature sets before opening port
         if let spec = openAPISpec {
@@ -625,6 +651,28 @@ public final class Application: @unchecked Sendable {
             }
         }
 
+        // A declared query parameter the client omitted takes the `default:`
+        // from the contract (GitLab #591). `required: false` plus `default:`
+        // is how OpenAPI says "optional, and here is the value to use", and
+        // ARO is contract-first — the contract should not have to be restated
+        // in every handler.
+        //
+        // The default is bound as a *string*, which is how the same parameter
+        // arrives when the client does send it: `?limit=25` binds "25", so
+        // an omitted `limit` binds "10" rather than the integer 10. One
+        // parameter changing type depending on whether the client supplied it
+        // would be a worse surprise than the YAML scalar's type being lost.
+        //
+        // Applied after both branches above so it covers the two ways a
+        // parameter can be absent: no query string at all, and a query string
+        // that omits this one.
+        for param in effectiveParameters where param.in == "query" {
+            guard let paramName = param.name,
+                  deserializedQueryParams[paramName] == nil,
+                  let defaultValue = param.schema?.value.defaultValue else { continue }
+            deserializedQueryParams[paramName] = "\(defaultValue.anyValue)"
+        }
+
         // Bind request data to context
         context.bind("request", value: [
             "method": request.method,
@@ -894,32 +942,17 @@ public final class Application: @unchecked Sendable {
         return nil
     }
 
-    /// Map ARO status string to HTTP status code
+    /// Map ARO status string to HTTP status code.
+    ///
+    /// One catalog, shared with the compiled binary and with `aro check`
+    /// (GitLab #830). This used to be a local switch knowing twelve names
+    /// while `ServiceBridge` knew five, and both answered 200 for anything
+    /// else — so `Return a <TooManyRequests: status>` was a 200 with a
+    /// rate-limit body. An unknown name still answers 200 here, because a
+    /// response is already being written and there is nothing better to
+    /// send; `aro check` is where it is caught, before it runs.
     private func mapStatusToHTTPCode(_ status: String) -> Int {
-        switch status.lowercased() {
-        case "ok", "success":
-            return 200
-        case "created":
-            return 201
-        case "accepted":
-            return 202
-        case "nocontent", "no-content":
-            return 204
-        case "badrequest", "bad-request", "invalid":
-            return 400
-        case "unauthorized":
-            return 401
-        case "forbidden":
-            return 403
-        case "notfound", "not-found":
-            return 404
-        case "conflict":
-            return 409
-        case "error", "servererror", "server-error":
-            return 500
-        default:
-            return 200
-        }
+        HTTPStatusCatalog.code(for: status) ?? 200
     }
 
     // MARK: - Private
@@ -954,6 +987,10 @@ public final class Application: @unchecked Sendable {
         // Merge multiple programs into one
         var allFeatureSets: [AnalyzedFeatureSet] = []
         let globalRegistry = GlobalSymbolRegistry()
+        // User-defined actions merge the same way published symbols do, so the
+        // merged program can answer for the whole application rather than for
+        // whichever file happened to be first (#587).
+        var userActions = UserActionRegistry()
 
         for program in programs {
             allFeatureSets.append(contentsOf: program.featureSets)
@@ -962,6 +999,8 @@ public final class Application: @unchecked Sendable {
             for (_, info) in program.globalRegistry.allPublished {
                 globalRegistry.register(symbol: info.symbol, fromFeatureSet: info.featureSet)
             }
+
+            userActions = userActions.merging(program.userActions)
         }
 
         // Create merged AST program
@@ -974,7 +1013,8 @@ public final class Application: @unchecked Sendable {
         return AnalyzedProgram(
             program: mergedAST,
             featureSets: allFeatureSets,
-            globalRegistry: globalRegistry
+            globalRegistry: globalRegistry,
+            userActions: userActions
         )
     }
 

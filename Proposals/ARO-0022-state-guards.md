@@ -19,7 +19,7 @@ Event handlers often need to react only to specific states or conditions within 
     Extract the <status> from the <event: status>.
     Compare the <status> equals "paid".
     (* Only executes if comparison passes *)
-    Process the <payment> for the <event: order>.
+    Send the <payment-request> to the <payment-gateway> with <order>.
     Return an <OK: status> for the <processing>.
 }
 ```
@@ -29,7 +29,7 @@ State guards move this filtering to the handler declaration:
 ```aro
 (* With state guards - declarative filtering *)
 (Process Payment: OrderUpdated Handler<status:paid>) {
-    Process the <payment> for the <event: order>.
+    Send the <payment-request> to the <payment-gateway> with <order>.
     Return an <OK: status> for the <processing>.
 }
 ```
@@ -52,7 +52,7 @@ Example:
 (* Only handles events where status is "paid" *)
 (Process Payment: OrderUpdated Handler<status:paid>) {
     Extract the <order> from the <event: order>.
-    Process the <payment> for the <order>.
+    Send the <payment-request> to the <payment-gateway> with <order>.
     Return an <OK: status> for the <processing>.
 }
 ```
@@ -241,16 +241,29 @@ Non-string field values are converted to strings for comparison:
 (Track Shipment: OrderUpdated Handler<status:shipped>) {
     Extract the <order> from the <event: order>.
     Notify the <customer> for the <order>.
-    Return an <OK: status>.
+    Return an <OK: status> for the <customer>.
 }
 
 (* State Observer: Triggers ONLY when status transitions from paid TO shipped *)
 (Log Transition: status StateObserver<paid_to_shipped>) {
     Extract the <orderId> from the <transition: entityId>.
     Log "Order ${orderId} shipped" to the <console>.
-    Return an <OK: status>.
+    Return an <OK: status> for the <orderId>.
 }
 ```
+
+### 6.3 Both Sides Name Declared States
+
+Guard values and observer transitions name states, and the states an entity
+has are declared once, as a string `enum` on its state property in
+`openapi.yaml` (ARO-0007 §4.1). A transition naming a state that enum does
+not contain is a build error, refused by `aro check`, `aro run` and
+`aro build` alike (GitLab #507) — `paid_to_shiped` no longer
+becomes a seventh order state at run time.
+
+The enum bounds the state *set*, not the edge set: it says `shipped` exists,
+not that only `paid` may reach it. Which edge is legal from where the entity
+stands is still the `Accept` action's run-time from-state check.
 
 ---
 

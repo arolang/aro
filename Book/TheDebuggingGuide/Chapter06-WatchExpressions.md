@@ -29,10 +29,16 @@ You can have several:
 ```
 (aro-dbg) w <count>
 (aro-dbg) w <user>
-(aro-dbg) w <users-repository: count>
+(aro-dbg) w <total>
 ```
 
-Every pause from then on prints each one.
+Every pause from then on prints each one, in the order you added them:
+
+```
+   watch <count> = 42
+   watch <user> = ["id": 530, "name": "Ada"]
+   watch <total> = 99.95
+```
 
 To list:
 
@@ -40,7 +46,7 @@ To list:
 (aro-dbg) w
   0: <count>
   1: <user>
-  2: <users-repository: count>
+  2: <total>
 ```
 
 To delete by index:
@@ -56,23 +62,44 @@ Three workflows show up over and over.
 
 **Tracking a value across many statements.** You suspect `<count>` is being mutated unexpectedly. Step through the feature set; if `<count>` ever changes between two pauses, the watch makes it visible without you having to print on every line.
 
-**Confirming an invariant.** A `<user: role>` should always be `"admin"` in this feature set. Watch it; if it ever isn't, you see at a glance.
+**Confirming an invariant.** A `<role>` should always be `"admin"` in this feature set. Watch it; if it ever isn't, you see at a glance.
 
-**Comparing two values over time.** Watch `<users-repository: count>` and `<expected-count>` simultaneously. If they drift, you see the drift.
+**Comparing two values over time.** Watch `<actual-count>` and `<expected-count>` simultaneously. If they drift, you see the drift.
 
 The watch list is part of the session state — it goes away when you quit. The recording / replay flow in Chapter 9 lets you reproduce a session against an existing trace; the watches you set during replay are independent of the watches you set during the original run.
 
-## 6.3 The current evaluator
+## 6.3 What a watch may be
 
-Phase 1's watch implementation is intentionally simple. A watch expression of the form `<name>` looks up the binding's *string preview* from the most recent snapshot and prints it. The label can include a qualifier (`<user: id>`) but the resolution does not currently walk through ARO's full expression grammar — that lands when watch expressions adopt the same path as conditional-breakpoint predicates (chapter 5).
+A watch is an **ARO expression**, evaluated against the live context at every
+pause — the same `Lexer → Parser → ExpressionEvaluator` pipeline a conditional
+breakpoint uses (chapter 5.4). So a watch accepts whatever `b 5 if …` accepts:
 
-Until then:
+```
+(aro-dbg) w <user>
+(aro-dbg) w <user: id>
+(aro-dbg) w <users-repository: count>
+(aro-dbg) w <limit> > 50
+...
+   watch <user> = ["id": 530, "name": "Ada"]
+   watch <user: id> = 530
+   watch <users-repository: count> = 1
+   watch <limit> > 50 = true
+```
 
-- `<name>` and `<name: qualifier>` work.
-- Arithmetic and comparisons (`<a> == <b>`, `<count> + 1`) do not.
-- Repository navigation (`<users-repository: count>`) works because the snapshot captures it as a string already.
+- **`<name>`** — the binding.
+- **`<name: qualifier>`** — a field, a date part, a repository's `count`.
+- **Arithmetic and comparisons** — `<a> == <b>`, `<count> + 1`.
 
-When the predicate-evaluator path opens up to watches (issue #230 follow-up), this chapter will gain examples of arbitrary expression watches.
+An expression that cannot be evaluated at this pause prints `(unresolved)`
+rather than stopping the program: a name not yet bound reads as unresolved
+early in a feature set and resolves once the binding exists, which is often
+exactly what you want to watch for.
+
+Until GitLab #567 the evaluator was a string match against the pause snapshot —
+it compared the bare binding name, so `<user: id>` matched nothing and printed
+`(unresolved)` forever, accepted at `w` time without complaint. Only `<name>`
+worked. If you remember working around that by binding a `Compute` just to
+watch it, you no longer need to.
 
 ## 6.4 What watches do not do
 
@@ -92,9 +119,11 @@ The print command `p` is the third member of the family. It is a one-shot, all-b
 
 ## 6.6 Watches across DAP
 
-When the debugger speaks DAP (chapter 7), watch expressions get their own column in VS Code and IntelliJ's debug pane. The CLI watch and the IDE watch share the same controller state — set a watch in the CLI then connect a DAP client, the watch is there. Set a watch in VS Code then quit and reattach, the watch is *not* preserved (the DAP session is the storage scope, not the project).
+They don't, yet. Watches live on the controller, and the controller is shared between the CLI and DAP frontends — but the bridge has no `evaluate` handler, so nothing pushes them to the editor's Watch pane, and the editor has no way to add one (chapter 7.7). A watch you set at the CLI prompt prints at CLI pauses only.
 
-This is consistent with the CLI's session-scope rule: watch state lives in the controller, not on disk.
+What an editor does get is the full `variables` response: every binding at the pause, which for most sessions is the same information less selectively. Wiring `evaluate` through to the watch list is part of the DAP-parity follow-up in issue #230.
+
+Either way the CLI's session-scope rule holds: watch state lives in the controller, not on disk. Quit the debugger and the watches are gone.
 
 ---
 

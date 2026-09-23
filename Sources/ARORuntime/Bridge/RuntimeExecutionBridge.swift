@@ -640,7 +640,12 @@ private func evaluateJSONArray(_ array: [Any], context: RuntimeContext) -> [any 
     return array.map { element -> any Sendable in
         if let dict = element as? [String: Any] {
             // Check if it's an expression object
-            if dict["$lit"] != nil || dict["$var"] != nil || dict["$binary"] != nil {
+            // Any `$`-prefixed key marks an expression node. Naming them
+            // one by one is how `[<a>.x]` fell through to the plain-object
+            // branch and evaluated to a dictionary (GitLab #519), and how
+            // each newly serialised node ($unary, $member, $subscript) had
+            // to be remembered here separately.
+            if dict.keys.contains(where: { $0.hasPrefix("$") }) {
                 return evaluateExpressionJSON(dict, context: context)
             }
             // Otherwise it's a plain object - evaluate its values recursively
@@ -659,7 +664,12 @@ private func evaluateJSONObject(_ obj: [String: Any], context: RuntimeContext) -
     for (key, value) in obj {
         if let dict = value as? [String: Any] {
             // Check if it's an expression object
-            if dict["$lit"] != nil || dict["$var"] != nil || dict["$binary"] != nil {
+            // Any `$`-prefixed key marks an expression node. Naming them
+            // one by one is how `[<a>.x]` fell through to the plain-object
+            // branch and evaluated to a dictionary (GitLab #519), and how
+            // each newly serialised node ($unary, $member, $subscript) had
+            // to be remembered here separately.
+            if dict.keys.contains(where: { $0.hasPrefix("$") }) {
                 result[key] = evaluateExpressionJSON(dict, context: context)
             } else {
                 // Plain nested object
@@ -672,6 +682,36 @@ private func evaluateJSONObject(_ obj: [String: Any], context: RuntimeContext) -
         }
     }
     return result
+}
+
+/// Read `name` off a compiled-mode value, mirroring the interpreter's
+/// `ExpressionEvaluator.evaluateMemberAccess`: dictionaries answer their entry,
+/// anything else has no members.
+private func memberValue(_ name: String, of base: any Sendable) -> any Sendable {
+    if let dict = base as? [String: any Sendable] {
+        if let value = dict[name] { return value }
+    }
+    if let dict = base as? [String: AnySendable] {
+        if let value = dict[name] { return value }
+    }
+    FileHandle.standardError.write(Data("[RuntimeBridge] Warning: no member '\(name)' on \(type(of: base))\n".utf8))
+    return ""
+}
+
+/// Index a compiled-mode value, mirroring the interpreter's
+/// `ExpressionEvaluator.evaluateSubscript` — including that an array index
+/// counts back from the most recent element (ARO-0038).
+private func subscriptValue(_ index: any Sendable, of base: any Sendable) -> any Sendable {
+    if let array = base as? [any Sendable], let i = index as? Int {
+        if i >= 0 && i < array.count { return array[array.count - 1 - i] }
+        FileHandle.standardError.write(Data("[RuntimeBridge] Warning: index \(i) out of bounds for \(array.count) elements\n".utf8))
+        return ""
+    }
+    if let dict = base as? [String: any Sendable], let key = index as? String {
+        if let value = dict[key] { return value }
+    }
+    FileHandle.standardError.write(Data("[RuntimeBridge] Warning: cannot subscript \(type(of: base)) with \(type(of: index))\n".utf8))
+    return ""
 }
 
 /// Recursively evaluate a JSON-encoded expression
@@ -689,6 +729,16 @@ func evaluateExpressionJSON(_ expr: [String: Any], context: RuntimeContext) -> a
         // Environment variable access: <env: VAR_NAME>
         if varName == "env", let envKey = specs.first {
             return ProcessInfo.processInfo.environment[envKey] ?? "" as any Sendable
+        }
+
+        // ARO-0047: command-line parameters in an expression (GitLab #547).
+        // Mirrors ExpressionEvaluator; a parameter that was not passed reads as
+        // "" here, and the `default` path below sees it as absent instead.
+        if varName == "parameter" {
+            guard let name = specs.first else {
+                return ParameterStorage.shared.getAll()
+            }
+            return ParameterStorage.shared.get(name) ?? "" as any Sendable
         }
 
         // Special handling for repository count access: <repository-name: count>
@@ -721,8 +771,8 @@ func evaluateExpressionJSON(_ expr: [String: Any], context: RuntimeContext) -> a
             // is expected — resolution falls through to property access below.
             if let transformed = try? QualifierRegistry.shared.resolve(spec, value: value) {
                 value = transformed
-            } else if let dict = value as? [String: any Sendable], let propVal = dict[spec] {
-                // Fall back to dictionary property access (e.g., <user: name>)
+            } else if let propVal = specifierValue(value, spec) {
+                // Fall back to property access (e.g., <user: name>, <date: hour>)
                 value = propVal
             }
             // If neither works, just continue - the value stays as-is
@@ -730,11 +780,56 @@ func evaluateExpressionJSON(_ expr: [String: Any], context: RuntimeContext) -> a
         return value
     }
 
+    // Unary expression: {"$unary":{"op":"not","operand":{…}}}
+    //
+    // The compiler has always serialized these; this decoder never knew
+    // about them, so every `not <flag>` and every non-constant unary minus
+    // fell through to the empty-string default at the bottom of this
+    // function. `aro run` printed `true`, the built binary printed nothing.
+    // GitLab #520 makes `not <a> >= <b>` an ordinary, parseable rule, which
+    // walks straight into that gap — so close it here and keep the two
+    // execution modes answering the same question.
+    if let unary = expr["$unary"] as? [String: Any],
+       let op = unary["op"] as? String,
+       let operandExpr = unary["operand"] as? [String: Any] {
+
+        let operand = evaluateExpressionJSON(operandExpr, context: context)
+
+        switch op {
+        case "not":
+            return !asBool(operand)
+        case "-":
+            if let i = operand as? Int {
+                return checkedInt(0.subtractingReportingOverflow(i), 0, "-", i)
+            }
+            if let d = asDouble(operand) {
+                return -d
+            }
+            return 0
+        default:
+            FileHandle.standardError.write(
+                Data("[RuntimeBridge] Warning: unknown unary operator '\(op)'\n".utf8))
+            return ""
+        }
+    }
+
     // Binary expression
     if let binary = expr["$binary"] as? [String: Any],
        let op = binary["op"] as? String,
        let leftExpr = binary["left"] as? [String: Any],
        let rightExpr = binary["right"] as? [String: Any] {
+
+        // `<params: count> default 3` (GitLab #547): value-returning, and the
+        // left operand's *absence* is the normal case, so it cannot use the
+        // eager path below — an unresolved variable there yields "" and a
+        // missing field yields the record itself, both of which would look
+        // present. Mirrors `ExpressionEvaluator.evaluatePresentValue`.
+        if op == BinaryOperator.defaulting.rawValue {
+            if let present = evaluatePresentExpressionJSON(leftExpr, context: context) {
+                return present
+            }
+            return evaluateExpressionJSON(rightExpr, context: context)
+        }
 
         let left = evaluateExpressionJSON(leftExpr, context: context)
         let right = evaluateExpressionJSON(rightExpr, context: context)
@@ -745,6 +840,28 @@ func evaluateExpressionJSON(_ expr: [String: Any], context: RuntimeContext) -> a
     // Interpolated string: {"$interpolated":"Hello ${name}!"}
     if let template = expr["$interpolated"] as? String {
         return interpolateString(template, context: context)
+    }
+
+    // Member access: {"$member":{"base":expr,"member":"name"}}
+    //
+    // Compiled mode has always serialized this node and never evaluated it,
+    // so `<order>.lines` read as the empty string. It became reachable from a
+    // for-each header with GitLab #519 — where an empty string iterates
+    // nothing, silently — so it is evaluated here.
+    if let member = expr["$member"] as? [String: Any],
+       let baseExpr = member["base"] as? [String: Any],
+       let name = member["member"] as? String {
+        let base = evaluateExpressionJSON(baseExpr, context: context)
+        return memberValue(name, of: base)
+    }
+
+    // Subscript: {"$subscript":{"base":expr,"index":expr}}
+    if let subscriptExpr = expr["$subscript"] as? [String: Any],
+       let baseExpr = subscriptExpr["base"] as? [String: Any],
+       let indexExpr = subscriptExpr["index"] as? [String: Any] {
+        let base = evaluateExpressionJSON(baseExpr, context: context)
+        let index = evaluateExpressionJSON(indexExpr, context: context)
+        return subscriptValue(index, of: base)
     }
 
     // Object literal: {"key1": expr1, "key2": expr2, ...}
@@ -764,7 +881,73 @@ func evaluateExpressionJSON(_ expr: [String: Any], context: RuntimeContext) -> a
         return result
     }
 
+    // An expression node the compiler serializes but this evaluator does not
+    // know. Returning "" silently is how `<a>.b` read as empty in compiled
+    // binaries for as long as it did — say so instead.
+    if let marker = expr.keys.first(where: { $0.hasPrefix("$") }) {
+        FileHandle.standardError.write(Data("[RuntimeBridge] Warning: unsupported expression node '\(marker)' evaluated as empty\n".utf8))
+    }
     return ""
+}
+
+/// Evaluates the left operand of `default`, returning nil when the value is
+/// **absent** (GitLab #547).
+///
+/// Absent means an unbound variable, a missing field, or a `nil`/`null`
+/// literal — nothing else. `false`, `0`, `""` and `[]` are values and are
+/// returned, so the default does not fire on falsiness. This is the compiled
+/// counterpart of `ExpressionEvaluator.evaluatePresentValue`; the two must
+/// agree, because `aro run` and `aro build` run the same source.
+private func evaluatePresentExpressionJSON(_ expr: [String: Any], context: RuntimeContext) -> (any Sendable)? {
+    // A literal `nil` / `null` on the left is absent by definition. It has to
+    // be caught here: the JSON converter renders NSNull as the string "null".
+    if let lit = expr["$lit"], lit is NSNull {
+        return nil
+    }
+
+    if let varName = expr["$var"] as? String {
+        let specs = expr["$specs"] as? [String] ?? []
+
+        // A command-line parameter is present exactly when it was passed
+        // (ARO-0047) — the case `default` exists for.
+        if varName == "parameter" {
+            guard let name = specs.first else { return ParameterStorage.shared.getAll() }
+            return ParameterStorage.shared.get(name)
+        }
+
+        // Other magic sources are always present — let the general path answer.
+        if varName == "env" || (specs == ["count"] && InMemoryRepositoryStorage.isRepositoryName(varName)) {
+            return evaluateExpressionJSON(expr, context: context)
+        }
+
+        guard var value = context.resolveAny(varName) else { return nil }
+
+        // Namespaced qualifier form first, exactly as the general path does.
+        // try? is acceptable: a specifier that is not a registered qualifier is
+        // the common case and falls through to per-specifier resolution.
+        if specs.count > 1, let transformed = try? QualifierRegistry.shared.resolve(specs.joined(separator: "."), value: value) {
+            return transformed
+        }
+
+        for spec in specs {
+            // try? is acceptable: most specifiers are field names rather than
+            // registered qualifiers, and a failure falls through to the field
+            // access below — the same probe the general path performs.
+            if let transformed = try? QualifierRegistry.shared.resolve(spec, value: value) {
+                value = transformed
+            } else if let dict = value as? [String: any Sendable] {
+                // The one place the general path silently keeps the base value;
+                // here a missing key is precisely what `default` is asking about.
+                guard let propVal = dict[spec] else { return nil }
+                value = propVal
+            } else {
+                return nil
+            }
+        }
+        return value
+    }
+
+    return evaluateExpressionJSON(expr, context: context)
 }
 
 /// Interpolate a string template with ${varname} or ${<base: specifier>} placeholders
@@ -828,13 +1011,10 @@ private func resolveVariableExpression(_ expr: String, context: RuntimeContext) 
 
         // Navigate through property path
         for specifier in specifiers {
-            if let dict = value as? [String: any Sendable], let nested = dict[specifier] {
-                value = nested
-            } else if let dict = value as? [String: Any], let nested = dict[specifier] {
-                value = convertToSendable(nested)
-            } else {
+            guard let nested = specifierValue(value, specifier) else {
                 return ""  // Property not found
             }
+            value = nested
         }
 
         return stringValue(value)
@@ -912,7 +1092,14 @@ private func checkedInt(
     return result.partialValue
 }
 
-private func evaluateBinaryOp(op: String, left: any Sendable, right: any Sendable) -> any Sendable {
+/// Apply a binary operator in compiled code.
+///
+/// Internal rather than private so a test can assert it covers every
+/// `BinaryOperator` the parser can produce. It did not: `before`, `after` and
+/// `in` all fell through to `default`, which returns "" — read as false by a
+/// guard, so `aro build` silently skipped statements `aro run` executed
+/// (GitLab #516, #558).
+func evaluateBinaryOp(op: String, left: any Sendable, right: any Sendable) -> any Sendable {
     switch op {
     // Arithmetic
     case "+":
@@ -982,7 +1169,11 @@ private func evaluateBinaryOp(op: String, left: any Sendable, right: any Sendabl
         }
         return asString(left) == asString(right)
 
-    case "!=", "isNot":
+    // "is not" is `BinaryOperator.isNot.rawValue`, which is what the
+    // serializer emits (`binary.op.rawValue`); "isNot" is the case *label*
+    // and never appears on the wire. Both are matched so the two spellings
+    // cannot drift apart again.
+    case "!=", "isNot", "is not":
         if let lb = left as? Bool, let rb = right as? Bool {
             return lb != rb
         }
@@ -1053,6 +1244,107 @@ private func evaluateBinaryOp(op: String, left: any Sendable, right: any Sendabl
         }
         return false
 
+    // Temporal comparison (GitLab #516) and membership (GitLab #558).
+    //
+    // These reached `default` and returned "", which `asBool` reads as false —
+    // so a compiled `when <a> before <b>` silently skipped its statement while
+    // the interpreter ran it. The two modes disagreed about the same program,
+    // with no diagnostic either way.
+    case "before":
+        if let leftDate = parseARODate(left), let rightDate = parseARODate(right) {
+            return leftDate.date < rightDate.date
+        }
+        if let l = asDouble(left), let r = asDouble(right) { return l < r }
+        return asString(left) < asString(right)
+
+    case "after":
+        if let leftDate = parseARODate(left), let rightDate = parseARODate(right) {
+            return leftDate.date > rightDate.date
+        }
+        if let l = asDouble(left), let r = asDouble(right) { return l > r }
+        return asString(left) > asString(right)
+
+    // `a in b` is `b contains a`. Mirrors the interpreter's `containsValue`,
+    // including date-range membership in either operand order (ARO-0041 §7).
+    case "in":
+        if let range = right as? ARODateRange, let date = parseARODate(left) {
+            return range.contains(date)
+        }
+        if let range = left as? ARODateRange, let date = parseARODate(right) {
+            return range.contains(date)
+        }
+        if let array = right as? [any Sendable] {
+            let leftStr = asString(left)
+            return array.contains { asString($0) == leftStr }
+        }
+        if let str = right as? String, let substr = left as? String {
+            // Every string contains the empty string (issue #296).
+            return substr.isEmpty || str.contains(substr)
+        }
+        if let dict = right as? [String: any Sendable], let key = left as? String {
+            return dict[key] != nil
+        }
+        return false
+
+    // Set containment (ARO-0042 §3.6, GitLab #864). Mirrors the interpreter's
+    // `isSubset`: set semantics rather than multiset, a bare scalar counts as
+    // a one-element set, and the empty set is a subset of everything.
+    case "subset of", "subset":
+        if let a = left as? [String: any Sendable] {
+            guard let b = right as? [String: any Sendable] else { return false }
+            return a.allSatisfy { key, value in
+                guard let other = b[key] else { return false }
+                return asString(value) == asString(other)
+            }
+        }
+        if let a = left as? String, let b = right as? String {
+            let characters = Set(b)
+            return a.allSatisfy { characters.contains($0) }
+        }
+        let elements: [any Sendable] = (left as? [any Sendable]) ?? [left]
+        if let b = right as? [any Sendable] {
+            let members = Set(b.map { asString($0) })
+            return elements.allSatisfy { members.contains(asString($0)) }
+        }
+        if let b = right as? [String: any Sendable] {
+            return elements.allSatisfy { b[asString($0)] != nil }
+        }
+        if let b = right as? String {
+            return elements.allSatisfy { b.contains(asString($0)) }
+        }
+        return false
+
+    // `a not in b` — the exact negation of the case above, written out
+    // rather than delegating so the date-range and dictionary paths stay
+    // literally the same code (GitLab #830 item 5).
+    case "not in":
+        if let range = right as? ARODateRange, let date = parseARODate(left) {
+            return !range.contains(date)
+        }
+        if let range = left as? ARODateRange, let date = parseARODate(right) {
+            return !range.contains(date)
+        }
+        if let array = right as? [any Sendable] {
+            let leftStr = asString(left)
+            return !array.contains { asString($0) == leftStr }
+        }
+        if let str = right as? String, let substr = left as? String {
+            return !(substr.isEmpty || str.contains(substr))
+        }
+        if let dict = right as? [String: any Sendable], let key = left as? String {
+            return dict[key] == nil
+        }
+        return true
+
+    // Affix tests (GitLab #830 item 5), matching the interpreter's
+    // `affixText` rendering so a numeric operand behaves the same in
+    // both modes.
+    case "starts with":
+        return asString(left).hasPrefix(asString(right))
+
+    case "ends with":
+        return asString(left).hasSuffix(asString(right))
+
     // Regex matching
     case "matches":
         let str = asString(left)
@@ -1060,6 +1352,14 @@ private func evaluateBinaryOp(op: String, left: any Sendable, right: any Sendabl
         return RegexCache.shared.matches(pattern, in: str)
 
     default:
+        // The operator string is compiler-generated, so an unrecognised one is
+        // a codegen gap, not bad input. Returning "" made it invisible: a
+        // guard read it as false and skipped its statement, so `aro build`
+        // quietly did less than `aro run` for the same source — which is how
+        // `before`, `after` and `in` each shipped broken in compiled mode
+        // (GitLab #516, #558). Say so instead.
+        FileHandle.standardError.write(Data(
+            "[RuntimeBridge] Warning: unsupported binary operator '\(op)' in compiled expression; treating as empty\n".utf8))
         return ""
     }
 }
@@ -1098,6 +1398,28 @@ private func asBool(_ value: any Sendable) -> Bool {
     case let s as String: return s.lowercased() == "true"
     default: return false
     }
+}
+
+/// One step of `<value: specifier>` in compiled code.
+///
+/// Dictionaries were the only shape this understood, so an `Extractable` —
+/// `ARODate`, `ARODateRange`, `ARORecurrence`, `DateDistance` — answered
+/// nothing at all: `<order-date: hour>` printed empty in a built binary and the
+/// right number under `aro run` (GitLab #865). The interpreter has always gone
+/// through `Extractable`; this is the same lookup, on the compiled path.
+///
+/// Returns `nil` when the specifier names nothing on this value.
+func specifierValue(_ value: any Sendable, _ specifier: String) -> (any Sendable)? {
+    if let dict = value as? [String: any Sendable], let nested = dict[specifier] {
+        return nested
+    }
+    if let dict = value as? [String: Any], let nested = dict[specifier] {
+        return convertToSendable(nested)
+    }
+    if let extractable = value as? any Extractable, let property = extractable.property(specifier) {
+        return property
+    }
+    return nil
 }
 
 /// Parse a value as an ARODate (ARO-0041)
@@ -1261,16 +1583,10 @@ private func resolveInterpolationExpression(_ expr: String, context: RuntimeCont
 
         // Navigate through property path
         for specifier in specifiers {
-            // Try [String: any Sendable] first
-            if let dict = value as? [String: any Sendable], let nested = dict[specifier] {
-                value = nested
-            }
-            // Also try [String: Any] for dictionaries from JSON parsing
-            else if let dict = value as? [String: Any], let nested = dict[specifier] {
-                value = convertToSendable(nested)
-            } else {
+            guard let nested = specifierValue(value, specifier) else {
                 return ""  // Property not found
             }
+            value = nested
         }
 
         return formatInterpolatedValue(value)

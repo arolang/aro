@@ -11,7 +11,7 @@ and State are functional *domains*, not roles — see the detailed sections.)
 | Action | Role | Description | Example |
 |--------|------|-------------|---------|
 | **Extract** | REQUEST | Pull data from structured source | `Extract the <id> from the <request: params>.` |
-| **Retrieve** | REQUEST | Fetch from repository | `Retrieve the <user> from the <users> where <id> is <id>.` |
+| **Retrieve** | REQUEST | Fetch from repository | `Retrieve the <user> from the <users> where id is <id>.` |
 | **Request** | REQUEST | Make HTTP request | `Request the <data> from the <api-url>.` |
 | **Read** | REQUEST | Read from file or URL | `Read the <config> from the <file: "./config.json">.` |
 | **Probe** | REQUEST | Check reachability of a target | `Probe the <reachability> from <target>.` |
@@ -46,7 +46,7 @@ and State are functional *domains*, not roles — see the detailed sections.)
 | **Split** | OWN | Split string by regex | `Split the <parts> from the <string> by /,/.` |
 | **Join** | OWN | Join collection to string | `Join the <csv> from <parts> with ",".` |
 | **Merge** | OWN | Combine data | `Merge the <existing-user> with <update-data>.` |
-| **Delete** | OWN | Remove data | `Delete the <user> from the <users> where <id> is <id>.` |
+| **Delete** | OWN | Remove data | `Delete the <user> from the <users> where id is <id>.` |
 | **Return** | RESPONSE | Return result | `Return an <OK: status> with <data>.` |
 | **Throw** | RESPONSE | Throw error | `Throw a <NotFound: error> for the <user>.` |
 | **Log** | RESPONSE | Write to logs | `Log "Done" to the <console>.` |
@@ -186,7 +186,7 @@ Makes HTTP requests to external URLs or APIs.
 ```aro
 Request the <result> from <url>.              (* GET request *)
 Request the <result> to <url> with <data>.    (* POST request *)
-Request the <result> via METHOD <url>.        (* Explicit method *)
+Request the <result> via PUT the <url> with <data>.  (* Explicit method *)
 ```
 
 **Examples:**
@@ -591,7 +591,7 @@ Merge the <target> from <source>.
 **Examples:**
 ```aro
 (* Merge update data into existing entity *)
-Retrieve the <existing-user> from the <user-repository> where <id> is <id>.
+Retrieve the <existing-user> from the <user-repository> where id is <id>.
 Extract the <update-data> from the <request: body>.
 Merge the <existing-user> with <update-data>.
 Store the <existing-user> into the <user-repository>.
@@ -781,14 +781,18 @@ Makes variables globally available.
 
 **Syntax:**
 ```aro
-Publish as <alias> <variable>.
+Publish as <alias> <variable> [when <condition>].
 ```
 
 **Examples:**
 ```aro
 Publish as <app-config> <config>.
 Publish as <current-user> <user>.
+Publish as <headline-score> <score> when <score> > 50.
 ```
+
+Publishing is an effect, and it takes the same `when` guard every action
+statement takes. A false guard leaves the alias unpublished.
 
 **Valid Prepositions:** `as`
 
@@ -1019,16 +1023,16 @@ Lists directory contents.
 ```aro
 Create the <dir-path> with "./path".
 List the <result> from the <directory: dir-path>.
-List the <result: "pattern"> from the <directory: dir-path>.
-List the <result: recursively> from the <directory: dir-path>.
+List the <result> from the <directory: dir-path> matching "pattern".
+List the <result> from the <directory: dir-path> recursively.
 ```
 
 **Examples:**
 ```aro
 Create the <uploads-path> with "./uploads".
 List the <entries> from the <directory: uploads-path>.
-List the <aro-files: "*.aro"> from the <directory: src-path>.
-List the <all-files: recursively> from the <directory: project-path>.
+List the <aro-files> from the <directory: src-path> matching "*.aro".
+List the <all-files> from the <directory: project-path> recursively.
 ```
 
 **Valid Prepositions:** `from`
@@ -1320,14 +1324,17 @@ Closes connections.
 
 **Syntax:**
 ```aro
-Close the <connection>.
+Close the <result> with <target>.
 ```
+
+`Close` takes `from` or `with` — the object names what is being closed,
+and the result names the outcome.
 
 **Examples:**
 ```aro
-Close the <database-connections>.
-Close the <socket-server>.
-Close the <connection>.
+Close the <session> with <connection>.
+Close the <server> with <application>.
+Close the <pool> from the <database-connections>.
 ```
 
 **Valid Prepositions:** None

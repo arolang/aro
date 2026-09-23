@@ -83,6 +83,16 @@ public final class REPLSession: @unchecked Sendable {
     /// Raw feature set sources for export
     private var _featureSetSources: [String: String] = [:]
 
+    /// The order feature sets were defined in, so companion sources compile
+    /// in a stable order. A dictionary's order is not, and diagnostics that
+    /// move between runs of the same session are worse than useless.
+    private var _definitionOrder: [String] = []
+
+    /// EventBus subscription per handler feature-set name, so a
+    /// redefinition replaces its subscription instead of stacking a
+    /// second one — the same rule user-defined actions follow.
+    private var handlerSubscriptions: [String: UUID] = [:]
+
     /// Session history
     private var _history: [HistoryEntry] = []
 
@@ -167,11 +177,114 @@ public final class REPLSession: @unchecked Sendable {
         _history
     }
 
+    /// The sources of every feature set defined in this session, in
+    /// definition order.
+    ///
+    /// A statement is compiled as a program of one, and semantic analysis
+    /// resolves `Application.<Name>` against the program it is given — so
+    /// without these, an action defined at the prompt is unknown at the very
+    /// next line (GitLab #576).
+    public var companionSources: [String] {
+        _definitionOrder.compactMap { _featureSetSources[$0] }
+    }
+
     public func addFeatureSet(name: String, featureSet: AnalyzedFeatureSet, source: String? = nil) {
+        if _featureSets[name] == nil { _definitionOrder.append(name) }
         _featureSets[name] = featureSet
         if let source = source {
             _featureSetSources[name] = source
         }
+        registerDomainHandlerIfNeeded(name: name, featureSet: featureSet)
+    }
+
+    // MARK: - Event dispatch (interactive sessions)
+
+    /// Handler families that hang off a running service. Their events
+    /// come from a server the session never starts (the REPL runs no
+    /// Keepalive loop), so subscribing them would promise dispatch that
+    /// can never arrive. `aro run` remains their home.
+    private static let serviceBoundHandlerActivities: [String] = [
+        "Socket Event Handler",
+        "WebSocket Event Handler",
+        "File Event Handler",
+        "KeyPress Handler",
+    ]
+
+    /// Whether `businessActivity` names a domain event handler this
+    /// session will dispatch to (`{EventName} Handler`, optionally with
+    /// state guards). Exposed for the front-ends, so they can tell the
+    /// user a definition went live rather than merely registered.
+    public static func domainHandlerEventType(for businessActivity: String) -> String? {
+        guard let range = businessActivity.range(of: " Handler") else { return nil }
+        guard !serviceBoundHandlerActivities.contains(where: businessActivity.contains) else {
+            return nil
+        }
+        let eventType = String(businessActivity[..<range.lowerBound])
+            .trimmingCharacters(in: .whitespaces)
+        return eventType.isEmpty ? nil : eventType
+    }
+
+    /// Subscribe a `{EventName} Handler` feature set to this session's
+    /// EventBus, so an `Emit` in a later input actually dispatches to it
+    /// (ARO-0091: event dispatch in interactive sessions).
+    ///
+    /// Dispatch mirrors `ExecutionEngine.registerDomainEventHandlers`:
+    /// filter by the event type named in the business activity, apply
+    /// state guards (ARO-0022), bind the payload as `event` /
+    /// `event:key`, and run the handler body through the same executor
+    /// statements use. Handler errors are reported on stderr — the
+    /// emitting statement already succeeded, so they must not fail it
+    /// retroactively; ARO-0006 still applies inside the handler's text.
+    private func registerDomainHandlerIfNeeded(name: String, featureSet: AnalyzedFeatureSet) {
+        guard let eventType = Self.domainHandlerEventType(
+            for: featureSet.featureSet.businessActivity) else { return }
+
+        let guardSet = StateGuardSet.parse(from: featureSet.featureSet.businessActivity)
+
+        if let previous = handlerSubscriptions.removeValue(forKey: name) {
+            eventBus.unsubscribe(previous)
+        }
+
+        handlerSubscriptions[name] = eventBus.subscribe(to: DomainEvent.self) { [weak self] event in
+            guard let self, event.domainEventType == eventType else { return }
+            if !guardSet.isEmpty, !guardSet.allMatch(payload: event.payload) { return }
+            await self.runDomainHandler(featureSet, event: event)
+        }
+    }
+
+    private func runDomainHandler(_ featureSet: AnalyzedFeatureSet, event: DomainEvent) async {
+        // `context` is read at dispatch time, not capture time, so a
+        // handler defined before `clear()` runs against the current
+        // session state — or is gone entirely, since clear() drops the
+        // subscription.
+        let child = context.createChild(
+            featureSetName: featureSet.featureSet.name,
+            businessActivity: featureSet.featureSet.businessActivity
+        )
+        child.bind("event", value: event.payload)
+        for (key, value) in event.payload {
+            child.bind("event:\(key)", value: value)
+        }
+        do {
+            _ = try await executor.execute(featureSet, context: child)
+        } catch {
+            FileHandle.standardError.write(Data(
+                "\(formatError(error))\n".utf8))
+        }
+    }
+
+    /// Wait for every event handler triggered so far — including
+    /// cascades, where a handler emits an event of its own — to finish.
+    ///
+    /// Called after each executed input so a handler's output lands with
+    /// the statement that emitted the event, in both the terminal REPL
+    /// and a notebook cell (the protocol's stream-before-result ordering
+    /// depends on it). Returns false when the bus timed out with work
+    /// still pending, which the caller surfaces as a warning rather than
+    /// an error: the emitting statement itself succeeded.
+    @discardableResult
+    public func settleEvents() async -> Bool {
+        await eventBus.awaitPendingEvents()
     }
 
     private func addHistory(_ entry: HistoryEntry) {
@@ -181,8 +294,15 @@ public final class REPLSession: @unchecked Sendable {
     // MARK: - Statement Execution
 
     /// Execute a single ARO statement
+    /// Execute a statement against everything the session has defined.
+    ///
+    /// Defaults to the session's own `companionSources` rather than to
+    /// nothing: the interactive prompt and piped stdin both come through
+    /// here, and an empty list meant a user-defined action defined one line
+    /// earlier was reported unknown (GitLab #576). Callers that keep their
+    /// own definition state — the cell engine does — pass it explicitly.
     public func executeStatement(_ source: String) async throws -> REPLResult {
-        try await executeStatement(source, companions: [])
+        try await executeStatement(source, companions: companionSources)
     }
 
     /// Execute a statement (or block of statements) with `companions`
@@ -241,6 +361,14 @@ public final class REPLSession: @unchecked Sendable {
         do {
             let response = try await executor.execute(analyzedFS, context: context)
 
+            // Any event this input emitted dispatches to the session's
+            // handlers now, before the result is reported — so handler
+            // output belongs to the input that caused it.
+            if await !settleEvents() {
+                FileHandle.standardError.write(Data(
+                    "[repl] Warning: event handlers still running after timeout; their output may arrive late.\n".utf8))
+            }
+
             entry.duration = Date().timeIntervalSince(startTime)
 
             // Check if there's a meaningful return value
@@ -256,6 +384,10 @@ public final class REPLSession: @unchecked Sendable {
                 return .ok
             }
         } catch {
+            // Statements before the failing one may have emitted; let
+            // those handlers finish so their output isn't attributed to
+            // the *next* input.
+            await settleEvents()
             let errorMsg = formatError(error)
             entry.result = .error(errorMsg)
             entry.duration = Date().timeIntervalSince(startTime)
@@ -306,19 +438,49 @@ public final class REPLSession: @unchecked Sendable {
         return result
     }
 
-    /// Execute an expression and return the result
+    /// Execute an expression and return the result.
+    ///
+    /// The expression runs in a *child* context: it reads the
+    /// session's variables through the parent chain, but its own
+    /// binding is discarded with the child — so evaluating twice
+    /// never rebinds anything (the runtime treats a rebind as a
+    /// fatal compiler bug), and `:vars` stays free of expression
+    /// residue. The value comes back through the Return's response
+    /// data rather than a context lookup, because `_`-prefixed
+    /// names are statement-scoped framework variables and plain
+    /// names would leak.
+    ///
+    /// (This used the retired `<Compute>` bracketed-verb spelling
+    /// for a while, which no longer parses — every expression
+    /// errored.)
     public func evaluateExpression(_ source: String) async throws -> REPLResult {
-        // For simple expressions, wrap in a Compute statement
-        let statement = "<Compute> the <_expr_result_> from \(source)."
-        let result = try await executeStatement(statement)
-
-        // Return the computed value
-        if case .ok = result {
-            if let value = context.resolveAny("_expr_result_") {
-                return .value(value)
-            }
+        let wrapped = """
+        (_repl_expr_: Interactive) {
+            Compute the <result> from \(source).
+            Return an <OK: status> with <result>.
         }
-        return result
+        """
+        let compiled = compiler.compile(wrapped)
+        guard compiled.isSuccess,
+              let featureSet = compiled.analyzedProgram.byName["_repl_expr_"]
+                ?? compiled.analyzedProgram.featureSets.first else {
+            let message = compiled.diagnostics.map { $0.message }.joined(separator: "\n")
+            return .error(message.isEmpty ? "Not a valid expression: \(source)" : message)
+        }
+
+        let child = context.createChild(
+            featureSetName: "_repl_expr_",
+            businessActivity: "Interactive"
+        )
+        do {
+            let response = try await executor.execute(featureSet, context: child)
+            if !response.data.isEmpty {
+                return .value(convertResponseData(response.data))
+            }
+            return .ok
+        } catch {
+            return .error(formatError(error))
+        }
     }
 
     /// Define a feature set from accumulated statements
@@ -329,19 +491,52 @@ public final class REPLSession: @unchecked Sendable {
         \(statementsSource)
         }
         """
+        return try await defineFeatureSet(name: name, activity: activity, source: source)
+    }
 
-        let result = compiler.compile(source)
+    /// Define a feature set from its complete `(Name: Activity) { … }`
+    /// source, rather than from body statements.
+    ///
+    /// This is the form a splitter produces, so the piped-stdin front end can
+    /// define a feature set and then call it — which its own documentation
+    /// promised was identical to the interactive prompt, and was not
+    /// (GitLab #576).
+    public func defineFeatureSet(
+        name: String,
+        activity: String,
+        source: String
+    ) async throws -> REPLResult {
+        // Compile with the session's other definitions as companions
+        // (GitLab #503): an action must be able to call the sibling
+        // actions defined before it, in the terminal REPL exactly as in
+        // a notebook cell. The definition's own previous source is
+        // excluded so a redefinition never resolves against its old body.
+        // Ordered by definition so the compiled unit — and therefore any
+        // diagnostic about it — is the same on every run.
+        let companions = _definitionOrder
+            .filter { $0 != name }
+            .compactMap { _featureSetSources[$0] }
+        var compiledSource = source
+        if !companions.isEmpty {
+            compiledSource += "\n\n" + companions.joined(separator: "\n\n")
+        }
+        let result = compiler.compile(compiledSource)
 
         if !result.isSuccess {
             let errorMsg = result.diagnostics.map { $0.message }.joined(separator: "\n")
             return .error(errorMsg)
         }
 
-        guard let analyzedFS = result.analyzedProgram.featureSets.first else {
+        guard let analyzedFS = result.analyzedProgram.byName[name] else {
             return .error("No feature set found in compiled result")
         }
 
         addFeatureSet(name: name, featureSet: analyzedFS, source: source)
+
+        // Register the user-defined actions this program declares, so a
+        // define→invoke flow (no statement in between) can already call
+        // `Application.<Name>` (#503).
+        await registerUserActions(from: result.analyzedProgram)
 
         // Record in history
         let entry = HistoryEntry(input: "(\(name): \(activity)) { ... }", type: .featureSetEnd)
@@ -362,8 +557,16 @@ public final class REPLSession: @unchecked Sendable {
             businessActivity: featureSet.featureSet.businessActivity
         )
 
-        // Bind input values if provided
-        if let input = input {
+        // Bind input values if provided.
+        //
+        // Both shapes. ARO-0081 says a user-defined action reads its arguments
+        // off `input` — `Extract the <w> from the <input: width>.` — which is
+        // how a feature set written for a file is spelled, so `:invoke` has to
+        // offer it or the prompt cannot run the code you just wrote. Binding
+        // the keys at top level as well keeps every existing `:invoke` working
+        // (GitLab #578).
+        if let input {
+            childContext.bind("input", value: input)
             for (key, value) in input {
                 childContext.bind(key, value: value)
             }
@@ -371,6 +574,7 @@ public final class REPLSession: @unchecked Sendable {
 
         do {
             let response = try await executor.execute(featureSet, context: childContext)
+            await settleEvents()
 
             if !response.data.isEmpty {
                 let data = convertResponseData(response.data)
@@ -387,7 +591,15 @@ public final class REPLSession: @unchecked Sendable {
     public func clear() {
         _featureSets.removeAll()
         _featureSetSources.removeAll()
+        _definitionOrder.removeAll()
         _history.removeAll()
+
+        // Cleared handlers must stop answering events — the definition
+        // they came from is gone.
+        for (_, subscription) in handlerSubscriptions {
+            eventBus.unsubscribe(subscription)
+        }
+        handlerSubscriptions.removeAll()
 
         // Drop any user-defined action verbs this session registered.
         // `clear()` is synchronous (the meta-command protocol is), so the
@@ -432,6 +644,16 @@ public final class REPLSession: @unchecked Sendable {
         context.resolveAny(name)
     }
 
+    /// Release a binding so the name is free again.
+    ///
+    /// Immutability is a property of a program; a notebook cell run a
+    /// second time is not a second statement, it is the same statement
+    /// evaluated again (GitLab #544). The engine releases what a cell
+    /// bound before re-running it, and nothing else in the session.
+    public func unbindVariable(_ name: String) {
+        context.unbind(name)
+    }
+
     /// Set a variable
     public func setVariable(_ name: String, value: any Sendable) {
         context.bind(name, value: value, allowRebind: true)
@@ -446,6 +668,12 @@ public final class REPLSession: @unchecked Sendable {
     private func formatError(_ error: Error) -> String {
         if let aroError = error as? AROError {
             return aroError.message
+        }
+        if let assertion = error as? AssertionError {
+            // The struct dump ('AssertionError(message: …, expected:
+            // Optional(99) …)') buried the one line that matters
+            // (GitLab #514).
+            return assertion.message
         }
         return String(describing: error)
     }

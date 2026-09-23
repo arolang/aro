@@ -402,8 +402,10 @@ public final class REPLShell: @unchecked Sendable {
 
     /// Load previously installed REPL plugins from ~/.aro/repl-plugins/
     private func loadInstalledPlugins() {
-        let replPluginsDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".aro/repl-plugins")
+        // Same directory `:plugin add` installs into (honors
+        // ARO_REPL_PLUGINS_DIR), so what one session installs the
+        // next session has.
+        let replPluginsDir = PluginCommand.replPluginsDirectory
         let pluginsDir = replPluginsDir.appendingPathComponent("Plugins")
 
         guard FileManager.default.fileExists(atPath: pluginsDir.path) else { return }
@@ -440,9 +442,22 @@ public final class REPLShell: @unchecked Sendable {
                         completions.append("\(prefix)\(name)")
                     }
                 }
+                return completions
             }
 
-            return completions
+            // Everything else goes through the shared engine — the same
+            // LSP-backed completion the JSON protocol serves (ARO-0091),
+            // so Tab in the terminal and Tab in a notebook agree.
+            // LineNoise replaces the whole buffer, so each match is
+            // re-attached to the untouched head of the line.
+            let answer = REPLIntel.complete(
+                code: currentBuffer,
+                cursor: currentBuffer.count,
+                session: self.session,
+                definitions: Array(self.session.featureSetSources.values)
+            )
+            let head = String(Array(currentBuffer).prefix(answer.cursorStart))
+            return answer.matches.map { head + $0 }
         }
     }
 

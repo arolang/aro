@@ -55,7 +55,7 @@ struct CPluginString {
 /// The runtime uses `defer { freeFunc?(ptr) }` or `CPluginString` to guarantee
 /// cleanup even when exceptions occur between allocation and use.
 ///
-/// ## Required C Interface (ARO-0073)
+/// ## Required C Interface (ARO-0087)
 /// ```c
 /// // Get plugin info as JSON (name, version, actions[], qualifiers[], etc.)
 /// // Ownership: caller must free the returned pointer via aro_plugin_free().
@@ -287,6 +287,19 @@ public final class NativePluginHost: @unchecked Sendable, PluginHostProtocol {
     // MARK: - Library Loading
 
     private func loadLibrary(config: UnifiedProvideEntry) throws {
+        // GitLab #618 — ask whether this binary may load a plugin shared
+        // object, not whether the loader happens to answer right now. The
+        // answer was fixed when the binary was linked, and `DynamicLoading`
+        // holds what the build recorded. Checked before the compile fallback
+        // below, so we don't spend a `swift build` producing something that
+        // could never be loaded.
+        guard DynamicLoading.canLoadPlugin(ofType: config.type) else {
+            throw NativePluginError.dynamicLoadingUnavailable(
+                pluginName,
+                message: DynamicLoading.unavailableReason(plugin: pluginName, pluginType: config.type)
+            )
+        }
+
         // Determine library path
         var libraryPath: URL?
 
@@ -395,15 +408,11 @@ public final class NativePluginHost: @unchecked Sendable, PluginHostProtocol {
 
         guard let handle = dlopen(libraryPath.path, Int32(dlopenFlags)) else {
             let error = String(cString: dlerror())
-            // GitLab #459: in a fully static binary every dlopen fails,
-            // whatever it is handed, and the loader's message reads
-            // like a broken plugin. The cause is a build-mode decision
-            // made several commands earlier; say that instead.
-            if !DynamicLoading.isAvailable {
-                throw NativePluginError.loadFailed(
-                    pluginName,
-                    message: DynamicLoading.unavailableExplanation(pluginName: pluginName))
-            }
+            // The "this binary cannot load plugins at all" case (GitLab #459)
+            // is answered at the top of loadLibrary now, from what the build
+            // recorded rather than from a probe (GitLab #618) — so by the time
+            // a dlopen gets here, loading was permitted and the loader's own
+            // message is the informative one.
             throw NativePluginError.loadFailed(pluginName, message: error)
         }
         libraryHandle = handle
@@ -706,6 +715,8 @@ public final class NativePluginHost: @unchecked Sendable, PluginHostProtocol {
         process.executableURL = URL(fileURLWithPath: cargoPath)
         process.arguments = ["build", "--release"]
         process.currentDirectoryURL = projectDir
+        // rustc brings its own LLVM; ours must not be forced on it.
+        process.environment = ToolchainEnvironment.forExternalToolchain()
 
         let outputPipe = Pipe()
         let errorPipe = Pipe()
@@ -909,7 +920,7 @@ public final class NativePluginHost: @unchecked Sendable, PluginHostProtocol {
             }
         }
 
-        // ARO-0073: Call aro_plugin_register (if exported) to trigger plugin's
+        // ARO-0087: Call aro_plugin_register (if exported) to trigger plugin's
         // file-scope initialization before querying aro_plugin_info.
         // Swift SDK plugins need this because file-scope let is lazy.
         if let registerSymbol = resolveSymbol("aro_plugin_register") {
@@ -981,22 +992,9 @@ public final class NativePluginHost: @unchecked Sendable, PluginHostProtocol {
             }
         }
 
-        // Parse system objects
-        var sysObjDescriptors: [SystemObjectDescriptor] = []
-        if let sysObjects = dict["system_objects"] as? [[String: Any]] {
-            for sysObj in sysObjects {
-                if let identifier = sysObj["identifier"] as? String {
-                    let capabilities = sysObj["capabilities"] as? [String] ?? []
-                    let description = sysObj["description"] as? String
-                    sysObjDescriptors.append(SystemObjectDescriptor(
-                        identifier: identifier,
-                        capabilities: Set(capabilities),
-                        description: description
-                    ))
-                }
-            }
-        }
-        systemObjects = sysObjDescriptors
+        // Parse system objects (GitLab #556 — see parseSystemObjects for why
+        // both `identifier` and `name` are accepted).
+        systemObjects = PluginInfoParser.parseSystemObjects(from: dict)
 
         // Parse deprecations
         var deprecationList: [DeprecationDescriptor] = []
@@ -1021,7 +1019,11 @@ public final class NativePluginHost: @unchecked Sendable, PluginHostProtocol {
             verbsMap: verbsMap,
             qualifiers: qualifierDescriptors,
             services: serviceDescriptors,
-            deprecations: deprecationList
+            deprecations: deprecationList,
+            // Both spellings, because the SDKs disagree: the Python
+            // decorator writes `handle`, the C macro writes `handler`.
+            declaredHandle: (dict["handle"] as? String)
+                ?? (dict["handler"] as? String)
         )
 
         // Create action descriptors. Stamp the namespace handle onto every entry
@@ -1100,7 +1102,7 @@ public final class NativePluginHost: @unchecked Sendable, PluginHostProtocol {
             throw NativePluginError.missingFunction(pluginName, function: "aro_plugin_execute")
         }
 
-        // ARO-0073: SDK plugins read parameters from input["_with"] (see ActionInput.with
+        // ARO-0087: SDK plugins read parameters from input["_with"] (see ActionInput.with
         // and Params in aro-plugin-sdk-swift). The legacy dlopen path enriches in
         // PluginLoader.callCPlugin; mirror it here so plugins loaded through
         // UnifiedPluginLoader see the same envelope. Without this, services like
@@ -1305,7 +1307,7 @@ public final class NativePluginHost: @unchecked Sendable, PluginHostProtocol {
         registry.removeAll()
     }
 
-    // MARK: - Event Delivery (ARO-0073)
+    // MARK: - Event Delivery (ARO-0087)
 
     /// Deliver an event to this plugin
     public func deliverEvent(type: String, data: [String: any Sendable]) {
@@ -1330,7 +1332,7 @@ public final class NativePluginHost: @unchecked Sendable, PluginHostProtocol {
     /// Get event types this plugin subscribes to
     public var subscribedEventTypes: [String] { eventSubscriptions }
 
-    // MARK: - System Objects (ARO-0073)
+    // MARK: - System Objects (ARO-0087)
 
     /// Read from a system object
     public func objectRead(identifier: String, qualifier: String) throws -> any Sendable {
@@ -1428,7 +1430,7 @@ public final class NativePluginHost: @unchecked Sendable, PluginHostProtocol {
         systemObjects.contains { $0.identifier == identifier }
     }
 
-    // MARK: - Plugin Invoke Callback (ARO-0073)
+    // MARK: - Plugin Invoke Callback (ARO-0087)
 
     /// Set the invoke callback so plugins can call ARO feature sets
     ///
@@ -1438,9 +1440,17 @@ public final class NativePluginHost: @unchecked Sendable, PluginHostProtocol {
         invokeCallback = callback
     }
 
-    /// Service names declared in aro_plugin_info (ARO-0073)
+    /// Service names declared in aro_plugin_info (ARO-0087)
     public var declaredServiceNames: [String] {
         pluginInfo?.services.map { $0.name } ?? []
+    }
+
+    /// The namespace handle this plugin's own code declares, if any.
+    ///
+    /// For comparison against the manifest's, which is what actually
+    /// takes effect (#825).
+    public var declaredHandle: String? {
+        pluginInfo?.declaredHandle
     }
 
     // MARK: - Helpers
@@ -1453,7 +1463,7 @@ public final class NativePluginHost: @unchecked Sendable, PluginHostProtocol {
 // MARK: - Qualifier Execution
 
 extension NativePluginHost {
-    /// Execute a qualifier transformation via the native plugin (ARO-0073: with parameters)
+    /// Execute a qualifier transformation via the native plugin (ARO-0087: with parameters)
     public func executeQualifier(_ qualifier: String, input: any Sendable, withParams: [String: any Sendable]? = nil) throws -> any Sendable {
         guard let qualifierFunc = qualifierFunc else {
             throw QualifierError.executionFailed(
@@ -1462,7 +1472,7 @@ extension NativePluginHost {
             )
         }
 
-        // Create input JSON using QualifierInput (ARO-0073: includes _with params)
+        // Create input JSON using QualifierInput (ARO-0087: includes _with params)
         let qualifierInput = QualifierInput(value: input, withParams: withParams)
         let inputData = try encoder.encode(qualifierInput)
         let inputJSON = String(data: inputData, encoding: .utf8) ?? "{}"
@@ -1517,8 +1527,19 @@ struct NativePluginInfo: Sendable {
     let services: [NativeServiceDescriptor]
     /// Deprecated features
     let deprecations: [DeprecationDescriptor]
+    /// The namespace handle the plugin's own code declares (#825).
+    ///
+    /// The effective handle comes from `plugin.yaml`, not from here —
+    /// the manifest is what the loader reads and what `aro add` writes.
+    /// This is carried so the two can be *compared*: a plugin whose code
+    /// says `Collections` and whose manifest says `Stats` used to load
+    /// silently under the manifest's name, and every qualifier it ships
+    /// answered to a namespace its own source never mentions.
+    ///
+    /// Nil for a plugin that declares none, which is most of them.
+    let declaredHandle: String?
 
-    init(name: String, version: String, language: String, actions: [String], verbsMap: [String: [String]] = [:], qualifiers: [PluginQualifierDescriptor] = [], services: [NativeServiceDescriptor] = [], deprecations: [DeprecationDescriptor] = []) {
+    init(name: String, version: String, language: String, actions: [String], verbsMap: [String: [String]] = [:], qualifiers: [PluginQualifierDescriptor] = [], services: [NativeServiceDescriptor] = [], deprecations: [DeprecationDescriptor] = [], declaredHandle: String? = nil) {
         self.name = name
         self.version = version
         self.language = language
@@ -1527,6 +1548,7 @@ struct NativePluginInfo: Sendable {
         self.qualifiers = qualifiers
         self.services = services
         self.deprecations = deprecations
+        self.declaredHandle = declaredHandle
     }
 }
 
@@ -1546,20 +1568,20 @@ struct NativeActionDescriptor: Sendable {
     }
 }
 
-/// Service descriptor (ARO-0073)
+/// Service descriptor (ARO-0087)
 struct NativeServiceDescriptor: Sendable {
     let name: String
     let methods: [String]
 }
 
-/// System object descriptor (ARO-0073)
+/// System object descriptor (ARO-0087)
 public struct SystemObjectDescriptor: Sendable {
     public let identifier: String
     public let capabilities: Set<String>
     public let description: String?
 }
 
-/// Deprecation descriptor (ARO-0073)
+/// Deprecation descriptor (ARO-0087)
 struct DeprecationDescriptor: Sendable {
     let feature: String
     let message: String
@@ -1616,7 +1638,7 @@ final class NativePluginActionWrapper: @unchecked Sendable {
             input["qualifier"] = specifier
         }
 
-        // ARO-0073: Add result and source descriptors
+        // ARO-0087: Add result and source descriptors
         input["result"] = [
             "base": result.base,
             "specifiers": result.specifiers,
@@ -1627,10 +1649,10 @@ final class NativePluginActionWrapper: @unchecked Sendable {
             "specifiers": object.specifiers,
         ] as [String: any Sendable]
 
-        // ARO-0073: Add preposition
+        // ARO-0087: Add preposition
         input["preposition"] = String(describing: object.preposition)
 
-        // ARO-0073: Add execution context
+        // ARO-0087: Add execution context
         var contextInfo: [String: any Sendable] = [:]
         if let reqId = context.resolveAny("_requestId_") {
             contextInfo["requestId"] = reqId
@@ -1645,7 +1667,7 @@ final class NativePluginActionWrapper: @unchecked Sendable {
             input["_context"] = contextInfo
         }
 
-        // ARO-0073: Add with-clause arguments as nested _with key
+        // ARO-0087: Add with-clause arguments as nested _with key
         if let withArgs = context.resolveAny("_with_") as? [String: any Sendable] {
             input["_with"] = withArgs
         }
@@ -1657,7 +1679,7 @@ final class NativePluginActionWrapper: @unchecked Sendable {
         // Execute native action
         let output = try host.execute(action: pluginVerb, input: input)
 
-        // ARO-0073: Parse _events from response and publish to EventBus
+        // ARO-0087: Parse _events from response and publish to EventBus
         if let outputDict = output as? [String: any Sendable],
            let events = outputDict["_events"] as? [[String: any Sendable]] {
             for event in events {
@@ -1690,6 +1712,9 @@ public enum NativePluginError: Error, CustomStringConvertible {
     case missingFunction(String, function: String)
     case executionFailed(String, message: String)
     case compilationFailed(String, message: String)
+    /// This binary was not linked in a way that can load a plugin shared
+    /// object (GitLab #618). The message explains it for this platform.
+    case dynamicLoadingUnavailable(String, message: String)
 
     public var description: String {
         switch self {
@@ -1705,6 +1730,8 @@ public enum NativePluginError: Error, CustomStringConvertible {
             return "Native plugin '\(name)' execution failed: \(message)"
         case .compilationFailed(let name, let message):
             return "Failed to compile native plugin '\(name)': \(message)"
+        case .dynamicLoadingUnavailable(_, let message):
+            return message
         }
     }
 }

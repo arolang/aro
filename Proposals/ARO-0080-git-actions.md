@@ -14,8 +14,14 @@ repositories directly from ARO code using libgit2.
 
 The `<git>` system object represents a Git repository.
 
-* **No qualifier** — current working directory (pwd)
-* **String qualifier** — explicit path: `<git: "/path/to/repo">`
+* **No qualifier** — the enclosing repository, discovered by walking upward
+  from the current working directory (libgit2 repository discovery), exactly
+  like the `git` CLI. Running from any subdirectory of a work tree finds the
+  repository root; linked worktrees (where `.git` is a file) are handled.
+  When no repository encloses the working directory, the action fails with
+  `Not a Git repository: <cwd>`.
+* **String qualifier** — explicit path: `<git: "/path/to/repo">`. An explicit
+  path (including `<git: ".">`) is opened as given — no upward discovery.
 
 ```
 +-------------------+
@@ -44,6 +50,21 @@ The `<git>` system object represents a Git repository.
 | Tag        | EXPORT  | for, with    | Create a tag                      |
 
 ## Syntax
+
+### Retrieve result names
+
+`Retrieve … from the <git>` selects **what** to retrieve from the result
+name: `log` (alias `history`) retrieves the commit log, `branch` the current
+branch name, and anything else the full status. To use a different variable
+name, put the subcommand in the qualifier position (qualifier-as-name):
+
+```aro
+Retrieve the <log> from the <git>.              (* commit log *)
+Retrieve the <recent: log> from the <git>.      (* commit log, named <recent> *)
+Retrieve the <branch> from the <git>.           (* current branch *)
+Retrieve the <status> from the <git>.           (* full status *)
+Retrieve the <state> from the <git>.            (* also full status — the default *)
+```
 
 ### Status
 
@@ -108,14 +129,34 @@ Tag the <release> for the <git> with "v1.0.0".
 
 ## Events
 
-| Event           | Triggered By | Payload             |
-|-----------------|-------------|---------------------|
-| `git.commit`    | Commit      | hash, message, author |
-| `git.push`      | Push        | branch              |
-| `git.pull`      | Pull        | branch              |
-| `git.checkout`  | Checkout    | ref                 |
-| `git.tag`       | Tag         | name                |
-| `git.clone`     | Clone       | url, path           |
+Each mutating action emits an event. Write a handler feature set against the
+**handler name**; the routing name is the internal one and is not spellable as
+a business activity, because a dot there is a parse error.
+
+| Handler name  | Routing name   | Triggered By | Payload               |
+|---------------|----------------|--------------|-----------------------|
+| `GitCommit`   | `git.commit`   | Commit       | hash, message, author |
+| `GitPush`     | `git.push`     | Push         | branch                |
+| `GitPull`     | `git.pull`     | Pull         | branch                |
+| `GitCheckout` | `git.checkout` | Checkout     | ref                   |
+| `GitTag`      | `git.tag`      | Tag          | name                  |
+| `GitClone`    | `git.clone`    | Clone        | url, path             |
+
+```aro
+(Notify Commit: GitCommit Handler) {
+    Extract the <message> from the <event: message>.
+    Extract the <hash> from the <event: hash>.
+    Log "committed ${<hash>}: ${<message>}" to the <console>.
+    Return an <OK: status> for the <notification>.
+}
+```
+
+Until GitLab #588 none of the six was observable: handler registration
+subscribes on the Swift type `DomainEvent`, which is what `Emit` produces, and
+the typed Git events are not `DomainEvent`s — so this table described six
+events with payloads that nothing could consume. Each action now emits a
+`DomainEvent` alongside its typed event, so the handler names above work and
+the typed events remain for Swift-side subscribers.
 
 ## Implementation
 

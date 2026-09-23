@@ -1,86 +1,176 @@
-<p align="center">
-  <img src="./Graphics/logo.png" alt="ARO Logo" width="400">
-</p>
+<div align="center">
 
-<p align="center">
-  <strong>Business Logic as Language</strong><br>
-  A declarative language where code reads like documentation
-</p>
+# ARO
 
-<p align="center">
-  <a href="https://arolang.github.io/aro/">Website</a> ·
-  <a href="https://github.com/arolang/aro/wiki">Documentation</a> ·
-  <a href="https://github.com/arolang/aro/releases/latest/download/ARO-Language-Guide.pdf">Language Guide (PDF)</a> ·
-  <a href="https://github.com/arolang/aro/releases/latest/download/ARO-Debugging-Guide.pdf">Debugging Guide (PDF)</a> ·
-  <a href="https://github.com/arolang/aro/discussions">Discussions</a> ·
-  <a href="https://social.uitsmijter.io/@aro">Mastodon</a>
-</p>
+**Action · Result · Object**
+
+A language in which a business feature is the unit of code, and every line reads like the
+sentence that asked for it.
+
+[Website](https://arolang.github.io/aro/) · [Wiki](https://github.com/arolang/aro/wiki) ·
+[Proposals](Proposals/) · [Examples](Examples/) · [Language Guide (PDF)](https://github.com/arolang/aro/releases/latest/download/ARO-Language-Guide.pdf)
+
+</div>
 
 ---
 
-## What is ARO?
+## Part 1 — Using ARO
 
-ARO is a programming language designed to express business features in a form that both developers and domain experts can read. Every statement follows a consistent grammatical pattern:
+### Install
 
-```aro
-<Action> the <Result> preposition the <Object>.
+```bash
+# macOS
+brew tap arolang/aro && brew install aro
+
+# Linux
+curl -L https://github.com/arolang/aro/releases/latest/download/aro-linux-amd64.tar.gz | tar xz
+sudo mv aro /usr/local/bin/ && sudo mv libARORuntime.a /usr/local/lib/
+
+aro --version
 ```
 
-This constraint is intentional. When there is only one way to express an operation, code review becomes trivial and onboarding becomes fast. ARO code reads like a description of what happens, not instructions for how to make it happen.
+The tap is `arolang/aro` (the repository `github.com/arolang/homebrew-aro`, which the release
+pipeline updates). `brew install arolang/tap/aro` names a different tap that does not exist.
+
+`aro run` needs nothing else. `aro build` additionally needs LLVM 20 and Clang.
+
+### Hello
+
+An ARO application is a **directory**, not a file.
+
+```
+HelloWorld/
+└── main.aro
+```
 
 ```aro
-(createUser: User API) {
-    <Extract> the <data> from the <request: body>.
-    <Validate> the <valid-data> for the <data>.
-    <Create> the <user> with <valid-data>.
-    <Store> the <user> into the <user-repository>.
-    <Emit> a <UserCreated: event> with <user>.
-    <Return> a <Created: status> with <user>.
+(Application-Start: Greeting) {
+    Log "Hello, ARO." to the <console>.
+    Return an <OK: status> for the <startup>.
 }
 ```
 
-A compliance officer can audit this. A new developer can understand it in seconds. The code is the documentation.
+```bash
+aro run ./HelloWorld
+```
 
-## Why This Exists
+### One sentence, one statement
 
-Right, here's the thing. This project exists because I wanted to see what happens when you let AI loose on a domain you don't feel confident enough to tackle on your own, but you're savvy enough to spot when it's talking rubbish. Turns out, the AI won't stop you doing daft things - it'll happily help you build something bonkers if you ask it to. But the real surprise? I've ended up learning more about language design, parsers, and compiler theory than I ever expected. Never thought I'd care about lexers and ASTs, but here we are. Sometimes the best education comes from poking at something you probably shouldn't, with tools that don't know any better.
+Every statement has the same shape:
 
-## Features
+```
+Action [article] <Result[: qualifier]> preposition [article] <Object[: qualifier]>.
+```
 
-### Contract First APIs
+The verb says what happens, the result is the name you get back, and the object is what it acts
+on. Articles are optional and mean nothing; they are there so the line reads aloud.
 
-HTTP routes are defined in an OpenAPI specification. Feature sets are named after operation identifiers. No routing configuration in code.
+```aro
+Extract the <id> from the <pathParameters: id>.
+Retrieve the <user> from the <user-repository> where <id> is <id>.
+Compute the <initials: uppercase> from the <user: name>.
+Return an <OK: status> with <user>.
+```
+
+There are 71 built-in actions and 130 verbs. `aro actions` prints the live table;
+`aro actions Retrieve` explains one.
+
+### Features, not functions
+
+Code is organised into **feature sets** — a name, a business activity, and a body. Nothing calls a
+feature set directly. The business activity decides what triggers it.
+
+```aro
+(* An HTTP route: the name matches an operationId in openapi.yaml *)
+(createUser: User API) {
+    Extract the <data> from the <request: body>.
+    Create the <user> with <data>.
+    Store the <user> into the <user-repository>.
+    Emit a <UserCreated: event> with <user>.
+    Return a <Created: status> with <user>.
+}
+
+(* An event handler: fires whenever that event is emitted *)
+(Send Welcome Email: UserCreated Handler) {
+    Extract the <address> from the <event: user.email>.
+    Send the <welcome-email> to the <address>.
+    Return an <OK: status> for the <notification>.
+}
+```
+
+| If the business activity is… | it is triggered by |
+|---|---|
+| an `operationId` from `openapi.yaml` | an HTTP request on that route |
+| `{EventName} Handler` | `Emit a <EventName: event>` |
+| `{name}-repository Observer` | a write to that repository |
+| `File Event Handler`, `Socket Event Handler`, `WebSocket Event Handler` | the corresponding service |
+| `{field} StateObserver` | an `Accept`ed state transition |
+| `Action` | `Application.<Name>` — the one form you call directly |
+| `Application-Start`, `Application-End: Success`, `Application-End: Error` | the process lifecycle |
+
+### Contract first
+
+HTTP routes are not declared in ARO. They come from `openapi.yaml`, and feature sets are named
+after the `operationId`. No contract means no server — no port is opened at all.
 
 ```yaml
-# openapi.yaml
 paths:
   /users:
-    get:
-      operationId: listUsers
+    post:
+      operationId: createUser
+      x-aro-max-body: 256KB
 ```
+
+The contract is also the only place complex types are defined. ARO itself has String, Integer,
+Float, Boolean and DateTime, plus `List` and `Map`; everything else comes from
+`components.schemas`.
+
+### The rules worth knowing on day one
+
+**Values never change.** A name is bound once per feature set. Rebinding is a compile error, so
+transformations produce new names:
 
 ```aro
-(listUsers: User API) {
-    <Retrieve> the <users> from the <user-repository>.
-    <Return> an <OK: status> with <users>.
-}
+Compute the <trimmed: trim> from the <raw>.
+Compute the <upper: uppercase> from the <trimmed>.
 ```
 
-### Event Driven Architecture
+**Only the happy path is written.** There is no `try`, no `catch`, no null check. When a statement
+fails, the runtime reconstructs it as the error message:
 
-Feature sets respond to events rather than being called directly. Emit an event and handlers execute automatically. Add new behaviors by adding handlers without modifying existing code.
-
-```aro
-(Send Welcome Email: UserCreated Handler) {
-    <Extract> the <user> from the <event: user>.
-    <Send> the <welcome-email> to the <user: email>.
-    <Return> an <OK: status> for the <notification>.
-}
+```
+Cannot retrieve the user from the user-repository where id = 530.
 ```
 
-### Native Compilation
+That message contains real values, which is exactly what makes it useful and exactly why this is
+not suited to a public production API without care.
 
-Compile to standalone binaries. No runtime installation required on target systems.
+**Statements overlap by themselves.** Each one starts in source order; the program waits at the
+first read of its result. Two independent requests in one feature set take as long as the slower
+one. Effects — `Log`, `Store`, `Emit`, `Send`, `Return` — never move, so what you see is still in
+the order you wrote. `ARO_NO_DEFER=1` turns it all off, which is the fastest way to find out
+whether a bug is an ordering bug.
+
+**Qualifiers are a closed set.** `<total: sum>`, `<name: uppercase>`, `<digest: sha256>` — and if
+you invent one, `aro check` says so and names the closest match. `aro actions --qualifiers` lists
+all 34.
+
+### Running it
+
+```bash
+aro run ./MyApp              # interpret
+aro check ./MyApp            # errors, warnings, per-route body analysis
+aro test ./MyApp             # run the Given/When/Then feature sets
+aro build ./MyApp            # compile to a native binary via LLVM
+aro repl                     # interactive
+aro kernel install           # register the Jupyter kernel
+aro ui ./MyApp               # open Solaro, the ARO IDE
+aro ask "add a delete route" # local-model assistant
+
+echo 'Log "Hi" to the <console>.' | aro
+```
+
+#### Link modes
 
 ```bash
 aro build ./MyApp              # one self-contained binary (default: --static)
@@ -90,420 +180,211 @@ aro build ./MyApp --dynamic    # smaller binary; resolves Swift/libgit2 from the
 
 `--static` is the default because a single file that runs on a machine with nothing installed is the point. `--dynamic` is the other trade: the Swift runtime and libgit2 stay outside the binary and are resolved from the host at load time, which on macOS/arm64 takes a small application from 38.9 MB to 29.8 MB. Use it when the host already carries those libraries — a container built on the ARO runtime image, or a fleet where you deploy far more often than you install the toolchain. On Linux `--dynamic` also embeds `rpath=$ORIGIN` and copies the Swift `.so`s next to the binary, so the deployment unit is a directory rather than a file. The two flags are mutually exclusive, and `--dynamic` cannot be combined with `--target linux-musl`. See [Guide-Linux-Deployment](https://git.ausdertechnik.de/arolang/aro/-/wikis/Guide-Linux-Deployment) and `Proposals/ARO-0093-standalone-binaries.md`.
 
-### Built in Services
-
-HTTP server and client, file system operations with directory watching, and TCP sockets are available without external dependencies.
-
-```aro
-(Application-Start: File Watcher) {
-    <Watch> the <file-monitor> for the <directory> with "./data".
-    <Keepalive> the <application> for the <events>.
-    <Return> an <OK: status> for the <startup>.
-}
-```
-
-### Extensible Actions
-
-When the 60+ built-in actions are not enough, write custom actions in Swift or distribute them as plugins through Swift Package Manager.
-
-### User Defined Actions
-
-Factor reusable business logic into a feature set with the activity `Action`, then call it from anywhere as `Application.<Name>` — no plugin, no event bus.
-
-```aro
-(DoubleValue: Action takes <number>) {
-    <Extract> the <n> from the <input: number>.
-    <Compute> the <doubled> from <n> * 2.
-    <Return> an <OK: status> with { doubled: <doubled> }.
-}
-
-(Application-Start: Demo) {
-    Application.DoubleValue the <result> from 21.
-    <Extract> the <answer> from the <result: doubled>.
-    <Log> <answer> to the <console>.
-    <Return> an <OK: status> for the <startup>.
-}
-```
-
-### Native Git
-
-Version control without shelling out. `<git>` defaults to the current repository; pass an explicit path for anything else.
-
-```aro
-<Retrieve> the <status> from the <git>.
-<Stage> the <files> to the <git> with ".".
-<Commit> the <result> to the <git> with "feat: add feature".
-<Push> the <result> to the <git>.
-```
-
-Status, log, stage, commit, pull, push, clone, checkout, and tag all run in-process via libgit2 — and emit corresponding `GitCommit` / `GitPush` / `GitPull` events you can subscribe to.
-
-### Lazy Action Execution
-
-Actions return future handles and run on a dedicated executor; values are forced the first time something reads them. Independent results overlap automatically while effects keep source order within a feature set — no annotations, no explicit `await`s, no async-colour to manage.
-
-### AI Coding Assistant
-
-`aro ask` is a local LLM coding assistant with tool calling and project-aware indexing — runs on Apple Silicon GPU via MLX on macOS, llama-server (auto-downloaded) on Linux, or any OpenAI-compatible endpoint via `$ARO_LM_ENDPOINT`.
-
-```bash
-aro ask                       # interactive
-aro ask "fix the broken test in Examples/Calculator"
-aro ask "explain ARO scoping" # one-shot prompt
-```
-
-### Editor & Agent Integration
-
-`aro lsp` ships a Language Server that loads plugins from `<workspace>/Plugins/` on `initialized` and surfaces plugin actions and qualifiers in completion, hover, and diagnostics. `aro mcp` ships the same project as an MCP server — `aro_actions` and `aro_qualifiers` accept a `directory:` argument so AI agents see workspace-local plugins too.
-
-### Piped Source
-
-```bash
-echo '<Log> "Hi from a pipe" to the <console>.' | aro
-```
-
-### Plugin Qualifiers
-
-Extend the language with custom value transformations. Plugins can register qualifiers that work on Lists, Strings, and other types.
-
-```aro
-Compute the <random-item: pick-random> from the <items>.
-Compute the <sorted: sort> from the <numbers>.
-Log <list: reverse> to the <console>.
-```
-
-Write plugins in Swift, Rust, C, or Python. Qualifiers work in both interpreter and compiled binary modes.
-
-Plugin actions and qualifiers are also visible to editor tooling — the LSP loads plugins from `<workspace>/Plugins/` on `initialized`, and the MCP server's `aro_actions` / `aro_qualifiers` tools accept a `directory:` argument to surface workspace-specific plugins.
-
-### Happy Path Philosophy
-
-Write only the success case. Errors are reported automatically in business terms. When a user cannot be retrieved, the message says exactly that.
-
-## Platform Support
-
-ARO runs on macOS, Linux, and Windows. Most features work across all platforms.
-
-| Feature | macOS | Linux | Windows |
-|---------|:-----:|:-----:|:-------:|
-| **Core Runtime** |
-| Interpreter (`aro run`) | ✅ | ✅ | ✅ |
-| Syntax checking (`aro check`) | ✅ | ✅ | ✅ |
-| Native compilation (`aro build`) | ✅ | ✅ | ❌⁴ |
-| Static binary (default) | ✅¹⁰ | ⚠️¹¹ | ❌⁴ |
-| Dynamic binary (`--dynamic`) | ✅¹² | ✅ | ❌⁴ |
-| Fully static Linux (`--target linux-musl`) | ❌¹³ | ✅ | ❌⁴ |
-| AI coding assistant (`aro ask`) | ✅⁷ | ✅⁶ | ✅⁶ |
-| MCP server (`aro mcp`) | ✅ | ✅ | ✅ |
-| Native Git actions (libgit2) | ✅ | ✅ | ✅ |
-| **Networking** |
-| HTTP Server | ✅ | ✅ | ✅¹ |
-| Request body limit (`x-aro-max-body`) | ✅ | ✅ | ⚠️⁸ |
-| Streaming request bodies | ✅ | ✅ | ❌⁸ |
-| Streaming bodies in compiled binaries | ✅ | ✅ | ❌⁴ |
-| HTTP Client | ✅ | ✅ | ✅ |
-| Socket Server | ✅ | ✅ | ✅¹ |
-| Socket Client | ✅ | ✅ | ✅¹ |
-| **File System** |
-| File Operations | ✅ | ✅ | ✅ |
-| File Monitoring | ✅ | ✅ | ✅² |
-| Large File Streaming | ✅ | ✅ | ❌⁵ |
-| **Data Processing** |
-| HTML Parsing | ✅ | ✅ | ✅ |
-| JSON/YAML Processing | ✅ | ✅ | ✅ |
-| **Developer Tools** |
-| Language Server (LSP) | ✅ | ✅ | ❌³ |
-| Swift Plugins | ✅ | ✅ | ✅ |
-| JSON REPL (`aro repl --json`) | ✅ | ✅ | ✅⁹ |
-| Jupyter kernel | ✅ | ✅ | ✅⁹ |
-
-¹ Uses FlyingFox with polling-based networking (no SwiftNIO)
-² Uses polling-based monitoring instead of native events
-³ LanguageServerProtocol library doesn't support Windows yet
-⁴ LLVM not available in Windows CI environment
-⁵ `URL.lines` not available on Windows; use `Read` + `Split` instead
-⁶ Requires `llama-server`, `mlx_lm.server`, or `$ARO_LM_ENDPOINT` to be reachable
-⁷ macOS Apple Silicon runs the model natively via MLX (no Python, no subprocess)
-⁸ FlyingFox hands the body over whole, so Windows enforces the declared `Content-Length` and the size after reading, but cannot stream a body to a sink or bound a chunked one incrementally (ARO-0090 §9)
-⁹ `Log` output is captured; stray `print`s from plugins are not (no `pipe`/`dup2`)
-¹⁰ Standalone, not static: `/usr/lib` and `/System/Library` only. Apple ships no static Swift runtime for macOS, so the Swift libraries come from `/usr/lib/swift` — part of the OS. The contract is "system-only dependencies, minimum macOS 15.0", stamped into `LC_BUILD_VERSION` (ARO-0093 §macOS)
-¹¹ Swift **and Foundation** link statically from `swift_static/linux`; what stays dynamic is the C runtime plus libcurl and libz. `--target linux-musl` is the fully static path, with no dynamic dependencies at all (ARO-0093 §Linux)
-¹² Resolves libgit2 from the host; the Swift runtime is Apple's and dynamic in both modes
-¹³ Cross-compiling to ELF from macOS is not supported — the object files come out of LLVM configured for the host
-
-## Quick Start
-
-```aro
-(Application-Start: Hello World) {
-    <Log> "Hello from ARO!" to the <console>.
-    <Return> an <OK: status> for the <startup>.
-}
-```
-
-Save as `main.aro` in a directory called `HelloWorld`, then:
-
-```bash
-aro run ./HelloWorld
-```
-
-## Documentation
-
-The complete language guide is available as a PDF in the [Releases](https://github.com/arolang/aro/releases) page, or download the [latest version directly](https://github.com/arolang/aro/releases/latest/download/ARO-Language-Guide.pdf). It covers:
-
-- The ARO mental model and philosophy
-- Statement anatomy and feature sets
-- Data flow and the event bus
-- OpenAPI integration
-- Built in services (HTTP, files, sockets)
-- Custom actions and plugins
-- Native compilation
-- Patterns and practices
-
-The **[ARO Debugging Guide](https://github.com/arolang/aro/releases/latest/download/ARO-Debugging-Guide.pdf)** is a separate, chapter-by-chapter walkthrough of `aro debug` — installation, the statement-boundary model, the five breakpoint flavors, watches, DAP integration with VS Code / IntelliJ / Neovim, recording and replay, and production attach. Source lives under [`Book/TheDebuggingGuide/`](./Book/TheDebuggingGuide).
-
-**[ARO for Data Engineers](https://github.com/arolang/aro/releases/latest/download/ARO-For-Data-Engineers.pdf)** covers the Jupyter kernel and a medallion pipeline end to end — installing the kernel, bronze/silver/gold layers, joins, aggregation, and writing a data product. The finished project is [`Examples/MedallionPipeline`](./Examples/MedallionPipeline), whose row counts are asserted in CI. Source lives under [`Book/AROForDataEngineers/`](./Book/AROForDataEngineers).
-
-For a detailed look at the implementation, see [OVERVIEW.md](./OVERVIEW.md).
-
-## Installation
-
-### macOS (Homebrew)
-
-The easiest way to install ARO on macOS:
-
-```bash
-brew tap arolang/aro
-brew install aro
-```
-
-Verify installation:
-
-```bash
-aro --version
-```
-
-### Binary Releases
-
-Pre-built binaries are available for all platforms:
-
-**macOS (ARM64)**:
-```bash
-curl -L https://github.com/arolang/aro/releases/latest/download/aro-macos-arm64.tar.gz | tar xz
-sudo mv aro /usr/local/bin/
-sudo mv libARORuntime.a /usr/local/lib/
-```
-
-**Linux (x86_64)**:
-```bash
-curl -L https://github.com/arolang/aro/releases/latest/download/aro-linux-amd64.tar.gz | tar xz
-sudo mv aro /usr/local/bin/
-sudo mv libARORuntime.a /usr/local/lib/
-```
-
-**Windows (x86_64)**:
-Download the latest release from [GitHub Releases](https://github.com/arolang/aro/releases) and add to PATH.
-Keep `aro.exe` and `libARORuntime.a` in the same directory.
-
-### Build from Source
-
-See the [Building from Source](#building-from-source) section below for detailed instructions.
-
-## Building from Source
-
-ARO is written in Swift 6.3 and uses Swift Package Manager.
-
-### Dependencies
-
-Building ARO from source requires:
-
-| Dependency | Version | Required For |
-|------------|---------|--------------|
-| Swift | 6.3+ | Core compiler and runtime |
-| LLVM | 20 | Native compilation (`aro build`) |
-| Clang | 20 | Linking compiled binaries |
-
-**Note:** LLVM and Clang are only required for the `aro build` command (native compilation). The interpreter (`aro run`) works without them.
-
-### macOS
-
-Xcode 26.4.1 or later includes Swift 6.3. Install LLVM 20 via Homebrew:
-
-```bash
-brew install llvm@20
-```
-
-Then build:
-
-```bash
-git clone https://github.com/arolang/aro.git
-cd aro
-swift build -c release
-```
-
-The binary is at `.build/release/aro`.
-
-> **Release build after a debug build?** On macOS, a `swift build -c release`
-> that follows a `swift build` (debug) can intermittently fail with
-> `error: missing required module '_NumericsShims'` (issue #295). If you hit
-> it, run `make release` (or `make aro`) — it clears the stale release
-> artifacts and retries once. `make clean-release` does the clear by hand.
-> A clean checkout and CI are unaffected, so plain `swift build -c release`
-> works everywhere else.
-
-If LLVM is installed in a non-standard location, set the `LLVM_PATH` environment variable:
-
-```bash
-export LLVM_PATH=/opt/homebrew/opt/llvm@20  # Apple Silicon default
-export LLVM_PATH=/usr/local/opt/llvm@20     # Intel Mac default
-```
-
-### Linux
-
-Install Swift 6.3 from [swift.org](https://swift.org/download/). Install LLVM 20:
-
-```bash
-# Ubuntu/Debian
-wget https://apt.llvm.org/llvm.sh
-chmod +x llvm.sh
-sudo ./llvm.sh 20
-sudo apt-get install -y llvm-20-dev clang-20
-```
-
-Then build:
-
-```bash
-git clone https://github.com/arolang/aro.git
-cd aro
-swift build -c release
-```
-
-The binary is at `.build/release/aro`.
-
-### Windows
-
-Install Swift 6.3 from [swift.org](https://swift.org/download/). Ensure the Swift toolchain is in your PATH.
-
-```powershell
-git clone https://github.com/arolang/aro.git
-cd aro
-swift build -c release
-```
-
-The binary is at `.build\release\aro.exe`.
-
-**Note:** Native compilation (`aro build`) is not yet supported on Windows. Use `aro run` for interpreter mode. Windows networking uses FlyingFox (polling-based, no SwiftNIO dependency).
-
-## Running Tests
-
-### Unit Tests
-
-Run Swift unit tests for the parser, runtime, and compiler:
-
-```bash
-swift test
-```
-
-### Integration Tests
-
-Run integration tests for all examples (two-phase: interpreter + native binary):
-
-```bash
-# Run all examples
-./Tests/IntegrationTestsRunner/run-tests.pl
-
-# Run specific examples
-./Tests/IntegrationTestsRunner/run-tests.pl HelloWorld Calculator HTTPServer
-
-# Verbose output
-./Tests/IntegrationTestsRunner/run-tests.pl --verbose
-
-# Filter by pattern
-./Tests/IntegrationTestsRunner/run-tests.pl --filter=HTTP
-
-# Parallel execution (socket-port tests still serialise after the pool)
-./Tests/IntegrationTestsRunner/run-tests.pl -j 4
-```
-
-The integration test framework is modular and located in `Tests/IntegrationTestsRunner/`:
-- 18 modules under `lib/AROTest/` organized by responsibility
-- Each example runs in both interpreter (`aro run`) and compiled (`aro build`) mode
-- Automatic type detection (console, HTTP, socket, file, multi-context)
-- Pattern matching with placeholders (`__TIMESTAMP__`, `__UUID__`, ...)
-- Fork-based worker pool with flake-retry for parallel runs
-
-## Examples
-
-The `Examples/` directory contains 65+ working applications demonstrating various ARO features:
-
-| Category | Examples |
-|----------|----------|
-| **Getting Started** | HelloWorld, HelloWorldAPI, Calculator |
-| **Data & Computation** | Computations, Expressions, TypeConversion, HashTest |
-| **Control Flow** | Conditionals, Iteration, Scoping, ErrorHandling |
-| **Collections** | ListTest, SortExample, Split, CollectionMerge, SetOperations, DataPipeline |
-| **HTTP & APIs** | HTTPServer, HTTPClient, ExternalService, UserService, OrderService |
-| **Events & Observers** | EventExample, EventListener, NotifyExample, RepositoryObserver |
-| **File System** | FileOperations, FileWatcher, FileChecks, FileMetadata, DirectoryLister, DirectoryReplicator, DirectoryReplicatorEvents, FormatAwareIO |
-| **Networking** | EchoSocket, SocketClient, SimpleChat |
-| **Date & Time** | DateTimeDemo, DateRangeDemo |
-| **Advanced** | CustomPlugin, ModulesExample, ContextAware, ConfigurableTimeout, SinkSyntax, AssertDemo, ParallelForEach, UserDefinedActions |
-| **Version Control** | GitDemo (status, log, stage, commit, push, pull, clone, checkout, tag) |
-| **Plugin Qualifiers** | QualifierPlugin (Swift), QualifierPluginC (C), QualifierPluginPython (Python) |
-| **Full Applications** | SystemMonitor, ZipService, SQLiteExample, ReceiveData |
-
-Run any example with:
-
-```bash
-aro run ./Examples/HTTPServer
-```
-
-## Contributing
-
-ARO is in active development. Contributions are welcome.
-
-- [Open an issue](https://github.com/arolang/aro/issues) for bugs or feature requests
-- [Join the discussion](https://github.com/arolang/aro/discussions) for questions and ideas
-- [Follow on Mastodon](https://social.uitsmijter.io/@aro) for daily language tips and updates
-- Read the [Evolution Proposals](./Proposals/) to understand the language design
-
-AI-assisted coding, code reviews, and contributions are highly appreciated.
-
-## Troubleshooting
-
-### macOS Gatekeeper Warning
-
-**Official releases** (from GitHub Releases) are code-signed and notarized by Apple, so you should not see any warnings.
-
-If you build from source or use a development build and see a security warning:
-
-> "Apple could not verify 'aro' is free of malware that may harm your Mac or compromise your privacy."
-
-You have several options:
-
-**Option 1: Use Homebrew** (Recommended)
-```bash
-brew tap arolang/aro
-brew install aro
-```
-Homebrew automatically handles security attributes.
-
-**Option 2: Remove quarantine attribute**
-```bash
-xattr -d com.apple.quarantine /usr/local/bin/aro
-```
-
-**Option 3: Right-click method**
-1. Right-click the `aro` binary in Finder
-2. Select "Open"
-3. Click "Open" in the security dialog
-
-## License
-
-MIT License
+Plugins in Swift, Rust, C, C++, Python or ARO itself live in `Plugins/` and add actions
+(`Markdown.ToHTML the <html> from <source>.`) and qualifiers (`<x: markdown.render>`).
+
+### Platform support
+
+Most of ARO works everywhere. This table is the contract; please keep it current.
+
+| | macOS | Linux | Windows |
+|---|:---:|:---:|:---:|
+| **Core** ||||
+| `aro run`, `check`, `compile`, `test` | ✅ | ✅ | ✅ |
+| `aro repl`, `repl --json` | ✅ | ✅ | ✅ ⁹ |
+| `aro build` | ✅ | ✅ | ❌ ¹ |
+| `aro build` with a Python plugin | ⚠️ ¹¹ | ⚠️ ¹¹ | ❌ ¹ |
+| **Services** ||||
+| HTTP server | ✅ | ✅ | ✅ ² |
+| Streaming request bodies | ✅ | ✅ | ❌ ² |
+| HTTP client, `Probe`, `Stream` | ✅ | ✅ | ❌ ³ |
+| WebSocket | ✅ | ✅ | ❌ ² |
+| Socket server | ✅ | ✅ | ✅ ² |
+| Socket client (`Connect`) | ✅ | ✅ | ❌ ³ |
+| File operations | ✅ | ✅ | ✅ |
+| File monitoring | ✅ FSEvents | ✅ inotify | ⚠️ polling |
+| `Exec` / `Shell` | ✅ | ✅ | ❌ ⁴ |
+| Git actions (ARO-0080) | ✅ | ✅ | ❌ ⁵ |
+| `.store` write-back | ✅ opt-in | ✅ opt-in | ⚠️ ⁶ |
+| Terminal UI | ✅ | ✅ | ⚠️ ⁷ |
+| Metrics | ✅ | ✅ | ❌ ⁸ |
+| **Tools** ||||
+| `aro lsp`, `mcp`, `ask`, `kernel` | ✅ | ✅ | ❌ ¹⁰ |
+| Jupyter kernel | ✅ native | ✅ native | ⚠️ Python shim |
+| Solaro IDE | ✅ | ❌ | ❌ |
+
+¹ requires LLVM, not yet wired up on Windows — GitLab #613
+² Windows uses FlyingFox rather than SwiftNIO: no body streaming, no WebSocket
+³ GitLab #681
+⁴ hard-codes `/bin/sh` — GitLab #682
+⁵ the module is compiled out — GitLab #683
+⁶ writability is inverted: every store is writable — GitLab #684
+⁷ Windows Terminal only, and hidden input echoes — GitLab #699
+⁸ reports zeros rather than absence — GitLab #700
+⁹ `Log` output is captured; stray `print`s from plugins are not
+¹⁰ not registered as subcommands — GitLab #701
+¹¹ needs `ARO_STATIC_PYTHON` pointing at an embeddable CPython; otherwise the
+   build refuses rather than depend on the build machine's interpreter — GitLab #856
+
+`MISSING.md` is the fuller list of what is absent, and why.
+
+### Where to read next
+
+| You want | Read |
+|---|---|
+| a tour | [Language Tour](https://github.com/arolang/aro/wiki/Language-Tour) |
+| the reference | [Reference-Actions](https://github.com/arolang/aro/wiki/Reference-Actions), `aro actions` |
+| the specification | [`Proposals/`](Proposals/) — start with 0001, 0004, 0005, then 0006 |
+| worked code | [`Examples/`](Examples/) — 110 of them, all runnable |
+| the long form | `Book/TheLanguageGuide` (55 chapters), `Book/TheEssentialPrimer` (one sitting) |
+| how it is built | `Book/TheConstructionStudies`, `OVERVIEW.md` |
 
 ---
 
-<p align="center">
-  <em>ARO: Making business features executable</em>
-</p>
+## Part 2 — Working on ARO
 
+Whether you are bending ARO to your own needs or sending work back upstream, the shape is the
+same.
+
+### Build it
+
+```bash
+git clone https://github.com/arolang/aro.git
+cd aro
+swift build            # needs Swift 6.3, macOS 15+
+swift test
+```
+
+The layout: `AROParser` (lexer, parser, AST, analysis), `ARORuntime` (interpreter and the
+C-callable bridge), `AROCompiler` (LLVM code generation and linking), `AROCLI`, `AROLSP`,
+`AROPackageManager`, `AROAsk`, `SOLARO`.
+
+When you touch the runtime *and* want to test `aro build`, build both products — SwiftPM honours
+only the last `--product`, and an installed `libARORuntime.a` otherwise wins over your worktree:
+
+```bash
+swift build --product ARORuntime && swift build --product aro
+```
+
+### Keep the layers in sync
+
+The project has one rule that matters more than the rest. When two things disagree, this is the
+order of truth:
+
+```
+Proposals/  →  Sources/  →  wiki, OVERVIEW.md  →  Website/  →  Book/
+```
+
+Change a layer, and every layer below it has to follow in the same change. If you add a platform
+caveat, the Platform Support table above is part of that.
+
+The order is a default, not a verdict. A lower layer is sometimes simply right — if the book
+describes better behaviour than what ships, the fix is an issue against the code, not a worse
+book.
+
+### Sending a merge request
+
+Bring three things. Written by hand or written with a model — nobody will ask, and vibe-coding is
+welcome. What is not optional is the evidence.
+
+**1. An example.** A directory under `Examples/` that exercises the thing, with a `test.hint` so
+the integration harness runs it in both modes. If it cannot be an example, a test that reads like
+one.
+
+**2. Tests that pass.** `swift test` green, and `Tests/IntegrationTestsRunner/run-tests.pl` green.
+A new action, qualifier or event kind needs a parity test too: `ActionRoleParityTests`,
+`FrameworkVariableParityTests` and `CompiledBinaryOperatorParityTests` exist because the
+interpreter and the compiled binary each keep their own copy of a catalog, and each pair has
+drifted into a user-visible bug at least once.
+
+**3. A motivation.** A short paragraph on what was not possible before, and why this shape rather
+than another. "It seemed useful" does not survive contact with the source-of-truth rule; "the
+crawler chapter needs four `Split` statements to do one match" does.
+
+**Best of all: a proposal.** Anything that changes the language — syntax, a verb, a qualifier, an
+event kind, a system object — belongs in `Proposals/` first, as `ARO-NNNN-short-title.md`. The
+sequence is sparse on purpose, so take the next free number from `ls Proposals/` rather than
+adding one to the highest. Follow the shape of an existing one: status, what problem it solves,
+the grammar, the error messages, what is out of scope.
+
+`Scripts/check-proposals.py` runs in CI and enforces that the number is unique, that the front
+matter matches the filename, and that every `ARO-NNNN` reference anywhere in the repository
+resolves.
+
+Two conventions that trip people up:
+
+- Cite issues as `GitLab #481`. The `ARO-` prefix means a proposal and nothing else.
+- Never use `try?` without a comment saying why the fallback is acceptable. If it can lose data,
+  write a warning to stderr as well.
+
+### Finding something to do
+
+- [`MISSING.md`](MISSING.md) — the gap inventory, each row linked to an issue.
+- The [issue tracker](https://github.com/arolang/aro/issues) — `bug`,
+  `enhancement`, `performance`, `refactoring`, `solaro`, `static-bin`, `training`.
+- `aro check ./Examples/<anything>` — the warnings are noisy and often wrong, and fixing that is a
+  well-defined job.
+
+Bug reports are worth as much as patches, especially with a minimal `.aro` directory that
+reproduces the problem and the output of both `aro run` and `aro build`.
+
+---
+
+## Part 3 — Why
+
+Software teams have always had two artefacts that are supposed to describe the same thing: the
+feature, as written by the people who wanted it, and the code, as written by the people who built
+it. They start close and drift apart. Every practice we have — acceptance criteria, user stories,
+BDD, living documentation — is an attempt to hold the two together, and every one of them works by
+maintaining a second artefact alongside the first.
+
+ARO starts from the observation that Feature-Driven Development, in 1997, already had the right
+unit: a feature, expressed as `<action> the <result> <by|for|of|to> a(n) <object>`. Peter Coad and
+Jeff De Luca used it to plan and track work. ARO's premise is that if the sentence is precise
+enough to plan against, it is precise enough to execute — so make the sentence the program.
+
+That single decision produces everything else:
+
+**Statements read as sentences**, because the grammar is the feature template. `Retrieve the
+<user> from the <user-repository> where <id> is <id>.` needs no translation to be understood by
+whoever asked for it.
+
+**Features are the unit of code**, so a feature set is triggered rather than called. There is no
+call graph to hold in your head; there is a contract, some events, and the handlers that respond
+to them. The parts that change together live together.
+
+**Errors describe themselves.** If code is a sentence about intent, a failure is the same sentence
+in the negative. `Cannot retrieve the user from the user-repository where id = 530.` is not a
+message someone wrote — it is the statement that failed, with the values filled in. No error
+strings to maintain, and none to fall out of date.
+
+**Values do not change.** A name bound once per feature set means a statement can be read in
+isolation, which is what lets the runtime start work early and wait only at the first read — and
+what lets a diff of two revisions show you the feature graph rather than the lines.
+
+**The contract is outside the code.** Routes and types come from `openapi.yaml`, so the API is
+described once, in the format the rest of the world already reads, and the code cannot drift from
+it.
+
+And there is a newer reason. A language whose grammar is this regular, whose vocabulary is closed,
+and whose checker is this strict is unusually easy for a model to write correctly — and unusually
+easy to *verify*. `aro check` is a real oracle: it knows every preposition and every qualifier,
+and it says which one you meant instead. That is why ARO ships with a local model (`aro ask`)
+trained on its own corpus, and why the training pipeline grades on the checker rather than on a
+similarity score. Natural language in, a valid feature out, with a machine in the middle that can
+prove the result parses.
+
+ARO is a research language with production ambitions and a small team. It is not finished — the
+inventory of what is missing is in `MISSING.md`, and it is long on purpose. But the core bet has
+held: when the sentence is the program, the description and the implementation cannot drift,
+because there is only one of them.
+
+---
+
+<div align="center">
+
+MIT licensed · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) · [`SECURITY.md`](SECURITY.md)
+
+*Making business features executable.*
+
+</div>

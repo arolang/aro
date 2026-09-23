@@ -1,5 +1,10 @@
 # ARO-0018: Data Pipelines
 
+> The filename is still `ARO-0018-query-language.md`. The proposal was retitled
+> when its scope settled on collection pipelines rather than a query language,
+> and the file was left alone so the many links to it keep resolving
+> (GitLab #832). The title is the authority; the filename is history.
+
 * Proposal: ARO-0018
 * Author: ARO Language Team
 * Status: **Implemented**
@@ -55,6 +60,22 @@ Filter the <premium-users: List<User>> from the <users>
     where <tier> is "premium".
 ```
 
+A **scalar** element — a string, a number — is matched against the predicate
+**as itself**, because there is no field to read. The field name is then
+decorative, and reads as whatever suits the call site:
+
+```aro
+Compute the <lines: lines> from the <content>.
+Filter the <errors> from the <lines> where <line> contains "ERROR".
+```
+
+A record is matched on the named field, and a record that does not carry that
+field does not match — unchanged.
+
+Filtering a scalar list used to match nothing and return an empty list, with no
+error, no warning and no `aro check` diagnostic: "read a file, keep the lines
+containing X, count them" reported zero every time (GitLab #569).
+
 **Syntax:**
 ```ebnf
 filter_statement = "<Filter>" , "the" , typed_result , "from" , "the" , source ,
@@ -78,10 +99,30 @@ Map the <names: name> from the <users>.
 Map the <names> from the <users> with name.
 ```
 
+The `as` spelling is equivalent, and `List<X>`, `Array<X>`, `Set<X>` and a
+bare `X` all name the schema `X`:
+
+```aro
+Map the <summaries> as List<UserSummary> from the <users>.
+```
+
 **Requirements:**
 - Target type must be defined in `openapi.yaml` components/schemas
-- Runtime maps fields with matching names from source to target
+- Runtime copies **only** the properties the target declares; anything else in
+  the source row is dropped. That is what makes `Map` usable for keeping a
+  field out of a response, which is how ARO-0018 and the Language Guide both
+  present it.
+- Projection recurses: a declared property that is itself an object is
+  projected onto its own schema, so an undeclared field one level down is
+  dropped too. Projecting only the top level would leave a sensitive field one
+  nesting away from the response.
 - Missing fields in target are omitted (if optional) or error (if required)
+- An annotation that names no schema is an **error**, listing the schemas that
+  do exist — not a silent empty result
+
+Neither spelling projected at all until GitLab #559: the qualifier form read
+the schema name as a *field* name and returned an empty list, and the `as`
+form passed every row through untouched, which looked like success.
 
 **Map takes a field name, not a value.** There is no per-element binding, so an
 expression after `with` has nothing to range over. `Map the <d> from the <x>
@@ -143,6 +184,36 @@ reduce_statement = "<Reduce>" , "the" , typed_result , "from" , "the" , source ,
 
 ## 2. Where Clause (Filtering)
 
+### 2.0 Field References: Two Spellings
+
+A where clause's left-hand side is a **field of the row being tested**
+— never a variable, never an expression — so it may be written with or
+without angle brackets. Both spellings parse to the same clause and
+select the same rows:
+
+```aro
+Filter the <active-users> from the <users> where status = "active".
+Filter the <active-users> from the <users> where <status> = "active".
+```
+
+Hyphenated field names work bare as well:
+`where customer-id = <id>`. The right-hand side is unaffected — it is
+an expression, so a variable there still needs its brackets
+(`where id = <uid>`).
+
+**Recommendation:** prefer the bracketed `<status>` form in new code.
+It matches how every other name in ARO is written, and it keeps field
+and value visually symmetric in comparisons like
+`where <status> is <wanted>`. The bare form is fully supported and
+reads well in query-shaped statements, which is why the examples
+throughout the proposals use it (GitLab #545).
+
+This applies to the `where` clause of a query statement only. The
+`where` that guards a `for each` header, a `match` case, or a feature
+set header is an ordinary boolean expression over variables in scope,
+not a field predicate, and there a bare name would mean something
+else — those keep requiring `<…>`.
+
 ### 2.1 Comparison Operators
 
 | Operator | Description | Example |
@@ -158,11 +229,35 @@ reduce_statement = "<Reduce>" , "the" , typed_result , "from" , "the" , source ,
 
 ### 2.2 Logical Operators
 
+Predicates chain with `and` and `or`; `and` binds tighter, and
+parentheses group explicitly (grammar in §7):
+
 ```aro
-Fetch the <users: List<User>> from the <all-users>
+Filter the <big-paid: List<Order>> from the <orders>
+    where <status> is "paid" and <qty> > 2.
+
+Fetch the <users: List<User>> from the <user-repository>
     where (<role> is "admin" or <role> is "moderator")
           and <active> is true.
 ```
+
+Semantics (GitLab #498):
+
+- Each predicate's value is an expression parsed *above* the logical
+  operators, so a following `and`/`or` always starts the next
+  predicate. A value that is itself a logical expression must be
+  parenthesized: `where <flag> is (<a> or <b>)`.
+- `between lo and hi` is inclusive and desugars to
+  `<field> >= lo and <field> <= hi` — the `and` after `lo` belongs to
+  `between`, and the result chains like any other conjunction:
+  `where <qty> between 2 and 4 and <status> is "paid"`.
+- A malformed where clause (unknown operator, dangling `and`,
+  unclosed parenthesis) is a check-time error naming the clause — it
+  never mis-consumes tokens into a runtime "Undefined variable".
+- `Delete … where` keeps exactly one predicate: repository deletes
+  address rows by a single field/value pair, and a compound condition
+  is rejected by `aro check`. Chain single-predicate deletes (AND
+  semantics), or Filter what should remain and Store it back.
 
 ---
 
@@ -217,7 +312,16 @@ Fetch the <page: List<User>> from the <users>
 
 ---
 
-## 6. Window Functions
+## 6. Window Functions — **not implemented**
+
+> Nothing in this section exists (GitLab #833). `rank()`, `row_number()` and
+> `… over (partition by …)` do not parse: there is no `over` keyword, and
+> function-call syntax is not part of the language at all. It is kept as a
+> design sketch, not as a reference.
+>
+> What works today for the same problems: `Group` partitions a collection by a
+> field, `Sort` orders one, and `Reduce`/`aggregate` computes a total over one.
+> A per-partition rank needs a `for each` over the groups.
 
 Basic window functions for ranking and running totals.
 
@@ -275,7 +379,14 @@ predicate_or = predicate_and , { "or" , predicate_and } ;
 predicate_and = predicate_atom , { "and" , predicate_atom } ;
 predicate_atom = comparison | "(" , predicate , ")" ;
 
-comparison = field_reference , operator , value ;
+comparison = where_field , operator , value ;
+
+(* A where-clause field may be bracketed or bare (§2.0); order-by and
+   aggregate field references keep requiring the brackets. *)
+where_field     = "<" , field_name , ">" | field_name ;
+field_reference = "<" , field_name , ">" ;
+field_name      = identifier , { "-" , identifier } ;
+
 operator = "is" | "is" , "not" | "==" | "!="
          | "<" | "<=" | ">" | ">="
          | "in" | "between" | "contains" | "starts" , "with" | "ends" , "with" ;
@@ -398,3 +509,5 @@ components:
 | 2.0 | 2025-12 | Simplified to map/reduce style. Removed JOINs, subqueries, CTEs, set operations. Results typed via OpenAPI. |
 | 2.1 | 2026-04-02 | Added Group action for partitioning collections by field value. |
 | 2.2 | 2026-08 | §1.3: documents the `with <field>` projection spelling and states that Map has no per-element binding — a `with` expression is a check-time error (GitLab #465). |
+| 2.3 | 2026-09 | §2.2: where clauses implement the documented `and`/`or` chaining with parentheses (`and` binds tighter), `between` desugars to two inclusive comparisons, malformed clauses fail `aro check`, and `Delete … where` stays single-predicate (GitLab #498). |
+| 2.4 | 2026-09 | §2.0: a where-clause field may be written bare (`where status = "active"`) or bracketed (`where <status> = "active"`) — the spelling the proposals have always printed now parses. Order-by and aggregate field references stay bracketed (GitLab #545). |

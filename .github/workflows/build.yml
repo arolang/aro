@@ -19,6 +19,12 @@ on:
     branches:
       - main
       - 'release/**'
+  # Manual trigger. Build otherwise only fires on push, so a run that is
+  # lost — GitHub's Actions outage on 2026-08-26 left run 32985638887
+  # accepted but never dispatched, and `rerun`, `cancel` and
+  # `force-cancel` each refused it with a different contradictory
+  # reason — could only be replaced by pushing another commit.
+  workflow_dispatch:
 
 concurrency:
   group: build-${{ github.ref }}
@@ -49,7 +55,7 @@ jobs:
       - name: Install LLVM 20 and dependencies
         run: |
           apt-get update -qq
-          apt-get install -y -qq wget gnupg software-properties-common libgit2-dev
+          apt-get install -y -qq wget gnupg software-properties-common libgit2-dev libzmq3-dev
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
           apt-get update -qq
@@ -95,7 +101,7 @@ jobs:
       - name: Install LLVM 20 and dependencies
         run: |
           apt-get update -qq
-          apt-get install -y -qq wget gnupg software-properties-common libgit2-dev
+          apt-get install -y -qq wget gnupg software-properties-common libgit2-dev libzmq3-dev
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
           apt-get update -qq
@@ -228,7 +234,7 @@ jobs:
 
       - name: Install LLVM 20 and dependencies
         run: |
-          brew install llvm@20 libgit2
+          brew install llvm@20 libgit2 zeromq
           # Detect LLVM path (ARM64 vs Intel)
           if [ -d "/opt/homebrew/opt/llvm@20" ]; then
             LLVM_PREFIX="/opt/homebrew/opt/llvm@20"
@@ -512,7 +518,7 @@ jobs:
           swift-version: ${{ env.SWIFT_VERSION }}
 
       - name: Install libgit2
-        run: brew install libgit2
+        run: brew install libgit2 zeromq
 
       - name: Cache Swift packages
         uses: actions/cache@v5
@@ -608,6 +614,114 @@ jobs:
                   <string>public.folder</string>
                   <string>public.directory</string>
                 </array>
+              </dict>
+              <dict>
+                <!-- <name>.aroproject — the manifest wearing an extension
+                     Solaro can OWN; double-click always opens the project. -->
+                <key>CFBundleTypeName</key><string>ARO project</string>
+                <key>CFBundleTypeRole</key><string>Editor</string>
+                <key>LSHandlerRank</key><string>Owner</string>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>com.arolang.aro-project</string>
+                </array>
+              </dict>
+              <!-- aro.yaml project manifests — ALTERNATE rank so Solaro
+                   never steals .yaml from the user's editor; "Open With"
+                   and per-file Get Info defaults route double-click to
+                   the project (RootView.openURL maps aro.yaml to its
+                   enclosing folder). -->
+              <dict>
+                <key>CFBundleTypeName</key><string>ARO project manifest (aro.yaml)</string>
+                <key>CFBundleTypeRole</key><string>Viewer</string>
+                <key>LSHandlerRank</key><string>Alternate</string>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>public.yaml</string>
+                </array>
+              </dict>
+              <!-- .aro source files — parity with the local dev bundle
+                   (tools/build-solaro-app-local.sh), which has shipped
+                   these since #277; the release plist had drifted. -->
+              <dict>
+                <key>CFBundleTypeName</key><string>ARO source file</string>
+                <key>CFBundleTypeRole</key><string>Editor</string>
+                <key>LSHandlerRank</key><string>Owner</string>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>com.arolang.aro-source</string>
+                </array>
+              </dict>
+              <!-- .repl notebooks (ARO-0091). The in-app half — file
+                   tree, tab routing, notebook editor,
+                   RootView.onOpenURL — has treated .repl as
+                   first-class all along; this is the Launch Services
+                   half so Finder can double-click one (GitLab #539). -->
+              <dict>
+                <key>CFBundleTypeName</key><string>ARO notebook</string>
+                <key>CFBundleTypeRole</key><string>Editor</string>
+                <key>LSHandlerRank</key><string>Owner</string>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>com.arolang.aro-notebook</string>
+                </array>
+              </dict>
+            </array>
+            <key>UTExportedTypeDeclarations</key>
+            <array>
+              <dict>
+                <key>UTTypeIdentifier</key><string>com.arolang.aro-project</string>
+                <key>UTTypeDescription</key><string>ARO project</string>
+                <key>UTTypeConformsTo</key>
+                <array>
+                  <string>public.yaml</string>
+                  <string>public.plain-text</string>
+                </array>
+                <key>UTTypeTagSpecification</key>
+                <dict>
+                  <key>public.filename-extension</key>
+                  <array><string>aroproject</string></array>
+                </dict>
+              </dict>
+              <dict>
+                <key>UTTypeIdentifier</key><string>com.arolang.aro-source</string>
+                <key>UTTypeDescription</key><string>ARO source file</string>
+                <key>UTTypeConformsTo</key>
+                <array>
+                  <string>public.source-code</string>
+                  <string>public.plain-text</string>
+                </array>
+                <key>UTTypeTagSpecification</key>
+                <dict>
+                  <key>public.filename-extension</key>
+                  <array><string>aro</string></array>
+                  <key>public.mime-type</key>
+                  <array><string>text/x-aro</string></array>
+                </dict>
+              </dict>
+              <!-- .repl notebooks are JSON on disk (ReplNotebookDocument
+                   uses JSONEncoder/JSONDecoder). -->
+              <dict>
+                <key>UTTypeIdentifier</key><string>com.arolang.aro-notebook</string>
+                <key>UTTypeDescription</key><string>ARO notebook</string>
+                <key>UTTypeConformsTo</key>
+                <array>
+                  <string>public.json</string>
+                  <string>public.plain-text</string>
+                </array>
+                <key>UTTypeTagSpecification</key>
+                <dict>
+                  <key>public.filename-extension</key>
+                  <array><string>repl</string></array>
+                </dict>
+              </dict>
+            </array>
+            <key>CFBundleURLTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleURLName</key><string>Solaro deep link</string>
+                <key>CFBundleURLSchemes</key>
+                <array><string>solaro</string></array>
               </dict>
             </array>
           </dict></plist>
@@ -1028,6 +1142,7 @@ jobs:
             libsqlite3-dev \
             zlib1g-dev \
             git \
+            libzmq5 \
             libipc-run-perl \
             libyaml-libyaml-perl \
             libhttp-tiny-perl \
@@ -1064,6 +1179,33 @@ jobs:
           ln -sf "$HOME/.cargo/bin/rustc" /usr/local/bin/rustc
           rustc --version
           cargo --version
+
+      # Python plugin SDK — Examples/QualifierPluginPython declares its
+      # `stats.*` qualifiers from a python-plugin, and the plugin imports
+      # this SDK. Without it the plugin registers nothing and every
+      # `stats.*` qualifier goes unresolved.
+      #
+      # That used to be invisible: an unresolved qualifier returned its
+      # input unchanged, so the example printed empty values and still
+      # matched its occurrence-check expectations. GitLab #486 closed the
+      # qualifier namespace, the unresolved name became a hard error, and
+      # the example started failing — surfacing a plugin that had never
+      # actually run here. GitLab's integration job installs the SDK for
+      # exactly this reason (`.gitlab-ci.yml`, "#486 fallout, job 122170");
+      # these jobs never did, so they went red as soon as the macOS build
+      # was fixed and they finally ran.
+      #
+      # Installed rather than tolerated: if the runner cannot reach the
+      # SDK this fails loudly here, which beats a green example that
+      # exercised no plugin.
+      - name: Install Python plugin SDK
+        run: |
+          # No sudo: this job runs in the swift:6.3-jammy container as
+          # root, and `sudo` is not installed there. Every other step in
+          # this job calls apt-get bare.
+          apt-get install -y -qq python3-pip
+          python3 -m pip install --quiet "git+https://github.com/arolang/aro-plugin-sdk-python.git@main"
+          python3 -c "import aro_plugin_sdk; print('aro-plugin-sdk ready')"
 
       - name: Clean and compile Swift plugins
         run: |
@@ -1122,7 +1264,7 @@ jobs:
         run: |
           apt-get update -qq
           export DEBIAN_FRONTEND=noninteractive
-          apt-get install -y -qq wget gnupg software-properties-common perl libgit2-dev libcurl4
+          apt-get install -y -qq wget gnupg software-properties-common perl libgit2-dev libcurl4 libzmq5
           # Add LLVM APT repository for LLVM 20 (required for aro binary which links against libLLVM-20)
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
@@ -1168,7 +1310,7 @@ jobs:
 
       - name: Install LLVM 20 and dependencies
         run: |
-          brew install llvm@20 libgit2
+          brew install llvm@20 libgit2 zeromq
           if [ -d "/opt/homebrew/opt/llvm@20" ]; then
             LLVM_PREFIX="/opt/homebrew/opt/llvm@20"
           else
@@ -1247,7 +1389,7 @@ jobs:
 
       - name: Install LLVM 20 and dependencies
         run: |
-          brew install llvm@20 libgit2
+          brew install llvm@20 libgit2 zeromq
           # Detect LLVM path (ARM64 vs Intel)
           if [ -d "/opt/homebrew/opt/llvm@20" ]; then
             LLVM_PREFIX="/opt/homebrew/opt/llvm@20"
@@ -1324,6 +1466,35 @@ jobs:
           ls -la Examples/HelloWorld/HelloWorld 2>/dev/null || echo "Binary not found"
           ls -la Examples/HelloWorld/.build/ 2>/dev/null || echo "No .build directory"
 
+      # Python plugin SDK — Examples/QualifierPluginPython declares its
+      # `stats.*` qualifiers from a python-plugin, and the plugin imports
+      # this SDK. Without it the plugin registers nothing and every
+      # `stats.*` qualifier goes unresolved.
+      #
+      # That used to be invisible: an unresolved qualifier returned its
+      # input unchanged, so the example printed empty values and still
+      # matched its occurrence-check expectations. GitLab #486 closed the
+      # qualifier namespace, the unresolved name became a hard error, and
+      # the example started failing — surfacing a plugin that had never
+      # actually run here. GitLab's integration job installs the SDK for
+      # exactly this reason (`.gitlab-ci.yml`, "#486 fallout, job 122170");
+      # these jobs never did, so they went red as soon as the macOS build
+      # was fixed and they finally ran.
+      #
+      # Installed rather than tolerated: if the runner cannot reach the
+      # SDK this fails loudly here, which beats a green example that
+      # exercised no plugin.
+      - name: Install Python plugin SDK
+        run: |
+          # --break-system-packages: the runner's Homebrew python is
+          # PEP 668 "externally managed" and refuses a plain install.
+          # It has to land in *this* interpreter, not a venv — the plugin
+          # host shells out to `python3`, so a venv it never activates
+          # would not help.
+          python3 -m pip install --quiet --break-system-packages \
+            "git+https://github.com/arolang/aro-plugin-sdk-python.git@main"
+          python3 -c "import aro_plugin_sdk; print('aro-plugin-sdk ready')"
+
       - name: Compile Swift plugins
         run: |
           # aro compiles Swift plugins on demand, but on CI the first-time
@@ -1351,13 +1522,25 @@ jobs:
           # window, so aro build gets SIGTERM'd mid-cargo and reports
           # BUILD_FAILURE with empty stderr/stdout. Build dylib + staticlib
           # here so aro build's later cargo invocations are no-ops.
+          #
+          # A pre-warm failure fails the job, matching integration:linux in
+          # .gitlab-ci.yml. The previous `|| true` hid a real one: rustc was
+          # segfaulting on every invocation, the step still reported success,
+          # and the crash only surfaced later as an opaque CSVProcessor
+          # BUILD_FAILURE. `tail -3` is dropped for the same reason — the
+          # diagnostic here is worth more than the brevity.
+          #
+          # DYLD_* is cleared because this job exports it for the aro binary,
+          # pointing at Homebrew's LLVM 20; inherited by rustc it overrides
+          # rustc's own libLLVM and kills it. See ToolchainEnvironment.swift.
           source "$HOME/.cargo/env"
+          unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
           for plugin_dir in \
             Examples/CSVProcessor/Plugins/plugin-rust-csv; do
             if [ -f "$plugin_dir/Cargo.toml" ]; then
               echo "=== Building $plugin_dir ==="
-              (cd "$plugin_dir" && cargo build --release 2>&1 | tail -3) || true
-              (cd "$plugin_dir" && cargo rustc --release --crate-type=staticlib 2>&1 | tail -3) || true
+              (cd "$plugin_dir" && cargo build --release) || { echo "ERROR: pre-warm build failed for $plugin_dir"; exit 1; }
+              (cd "$plugin_dir" && cargo rustc --release --crate-type=staticlib) || { echo "ERROR: pre-warm staticlib build failed for $plugin_dir"; exit 1; }
             fi
           done
 
@@ -1660,6 +1843,19 @@ jobs:
           path: Book/SolaroTheAroPlatform/output/ARO-Solaro-Platform.pdf
           retention-days: 30
 
+      - name: Build ARO by Hallucination PDF
+        run: |
+          cd Book/AROByHallucination
+          chmod +x build-pdf.sh
+          ./build-pdf.sh
+
+      - name: Upload ARO by Hallucination PDF
+        uses: actions/upload-artifact@v4
+        with:
+          name: aro-by-hallucination
+          path: Book/AROByHallucination/output/ARO-by-Hallucination.pdf
+          retention-days: 30
+
   # ===========================================================================
   # Create Release (only on tags)
   # ===========================================================================
@@ -1742,6 +1938,7 @@ jobs:
             artifacts/aro-essential-primer/ARO-Essential-Primer.pdf \
             artifacts/aro-solaro-platform/ARO-Solaro-Platform.pdf \
             artifacts/aro-for-data-engineers/ARO-For-Data-Engineers.pdf \
+            artifacts/aro-by-hallucination/ARO-by-Hallucination.pdf \
             artifacts/aro-kernel/aro_kernel-py3-none-any.whl; do
             if [ -f "$f" ]; then
               FILES="${FILES}${f}\n"
@@ -1790,6 +1987,7 @@ jobs:
             artifacts/aro-essential-primer/ARO-Essential-Primer.pdf
             artifacts/aro-solaro-platform/ARO-Solaro-Platform.pdf
             artifacts/aro-for-data-engineers/ARO-For-Data-Engineers.pdf
+            artifacts/aro-by-hallucination/ARO-by-Hallucination.pdf
             artifacts/aro-kernel/aro_kernel-py3-none-any.whl
           fail_on_unmatched_files: false
           body: |
@@ -1811,6 +2009,7 @@ jobs:
             | ARO Essential Primer | [ARO-Essential-Primer.pdf](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/ARO-Essential-Primer.pdf) |
             | SOLARO — The ARO Development Platform | [ARO-Solaro-Platform.pdf](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/ARO-Solaro-Platform.pdf) |
             | ARO for Data Engineers | [ARO-For-Data-Engineers.pdf](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/ARO-For-Data-Engineers.pdf) |
+            | ARO by Hallucination | [ARO-by-Hallucination.pdf](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/ARO-by-Hallucination.pdf) |
 
             ### Jupyter kernel
 

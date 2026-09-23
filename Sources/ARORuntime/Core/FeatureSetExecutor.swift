@@ -53,6 +53,7 @@ public final class FeatureSetExecutor: Sendable {
     private let computeVerbs: Set<String>
     private let extractVerbs: Set<String>
     private let queryVerbs: Set<String>
+    private let deleteVerbs: Set<String>
     private let responseVerbs: Set<String>
     private let serverVerbs: Set<String>
 
@@ -75,6 +76,7 @@ public final class FeatureSetExecutor: Sendable {
         self.computeVerbs = VerbSets.computeVerbs
         self.extractVerbs = VerbSets.extractVerbs
         self.queryVerbs = VerbSets.queryVerbs
+        self.deleteVerbs = VerbSets.deleteVerbs
         self.responseVerbs = VerbSets.responseVerbs
         self.serverVerbs = VerbSets.serverVerbs
     }
@@ -87,6 +89,20 @@ public final class FeatureSetExecutor: Sendable {
     ///   - context: The execution context
     /// - Returns: The response from the feature set
     public func execute(
+        _ analyzedFeatureSet: AnalyzedFeatureSet,
+        context: ExecutionContext
+    ) async throws -> Response {
+        // The application concurrency ceiling (ARO-0088 §10a, GitLab #862).
+        // One choke point, so every triggered feature set is counted — an HTTP
+        // request, an event handler, a file change — and not just the loop that
+        // `with <concurrency: N>` happens to bound. A no-op unless a ceiling is
+        // configured, and a no-op for a feature set already running inside one.
+        try await ApplicationLimits.withSlot {
+            try await self.executeGated(analyzedFeatureSet, context: context)
+        }
+    }
+
+    private func executeGated(
         _ analyzedFeatureSet: AnalyzedFeatureSet,
         context: ExecutionContext
     ) async throws -> Response {
@@ -202,7 +218,7 @@ public final class FeatureSetExecutor: Sendable {
             // Feature-set exit is a force point (ARO-0088 §3). Without it a
             // deferred action nobody read would be cancelled when its handle is
             // released, so a failing statement could leave no trace at all.
-            try drainDeferredResults(context: context)
+            try await drainDeferredResults(context: context)
 
             // Check for response (either from sequential or scheduled execution)
             if let response = context.getResponse() {
@@ -336,7 +352,7 @@ public final class FeatureSetExecutor: Sendable {
                 statement: statement,
                 featureSetName: context.featureSetName,
                 businessActivity: context.businessActivity,
-                sourceFile: Debug.currentSourceFile,
+                sourceFile: Debug.sourceFile(forFeatureSet: context.featureSetName),
                 symbols: symbols,
                 context: context
             )
@@ -349,6 +365,8 @@ public final class FeatureSetExecutor: Sendable {
                 try await executePublishStatement(publishStatement, context: context)
             } else if let matchStatement = statement as? MatchStatement {
                 try await executeMatchStatement(matchStatement, context: context)
+            } else if let whenStatement = statement as? WhenStatement {
+                try await executeWhenStatement(whenStatement, context: context)
             } else if let requireStatement = statement as? RequireStatement {
                 try await executeRequireStatement(requireStatement, context: context)
             } else if let forEachLoop = statement as? ForEachLoop {
@@ -362,6 +380,11 @@ public final class FeatureSetExecutor: Sendable {
             } else if let pipelineStatement = statement as? PipelineStatement {
                 try await executePipelineStatement(pipelineStatement, context: context)
             }
+
+            // GitLab #495: `executeAROStatement` attributes a refused rebind
+            // to its own statement; this catches the ones the statement forms
+            // above don't check themselves (Publish, loop result bindings).
+            try throwRefusedRebind(context: context)
         } catch {
             // Issue #229 / SOLARO error border (#?). The runtime
             // declares `errorCheckpoint` on `DebugController` so a
@@ -382,8 +405,9 @@ public final class FeatureSetExecutor: Sendable {
                 // checkpoints that actually called `didPause`, and a
                 // .continue / sampled run skips most of them.
                 let span = statement.span
-                let basename = Debug.currentSourceFile.isEmpty
-                    ? "" : URL(fileURLWithPath: Debug.currentSourceFile).lastPathComponent
+                let resolvedSourceFile = Debug.sourceFile(forFeatureSet: context.featureSetName)
+                let basename = resolvedSourceFile.isEmpty
+                    ? "" : URL(fileURLWithPath: resolvedSourceFile).lastPathComponent
                 await controller.errorCheckpoint(
                     message: "\(error)",
                     featureSetName: context.featureSetName,
@@ -394,6 +418,29 @@ public final class FeatureSetExecutor: Sendable {
             }
             throw error
         }
+    }
+
+    /// Fire `.errorAny` for a failure, if a debugger is attached.
+    ///
+    /// Shared by the statement catch and the deferred-failure drain so both
+    /// kinds of failure reach the same breakpoint (GitLab #561). `BreakSignal`
+    /// is control flow for `break inner`, not an error, and never fires.
+    private func fireErrorCheckpoint(
+        error: Error,
+        context: ExecutionContext,
+        line: Int?
+    ) async {
+        guard !(error is BreakSignal), let controller = Debug.controller else { return }
+        let resolved = Debug.currentSourceFile
+        let basename = resolved.isEmpty
+            ? "" : URL(fileURLWithPath: resolved).lastPathComponent
+        await controller.errorCheckpoint(
+            message: "\(error)",
+            featureSetName: context.featureSetName,
+            businessActivity: context.businessActivity,
+            line: line ?? 0,
+            file: basename
+        )
     }
 
     /// Build a `SymbolSnapshot` array from the visible bindings on a
@@ -535,24 +582,23 @@ public final class FeatureSetExecutor: Sendable {
             context = outerContext
         }
 
-        // Clear transient bindings from previous statements
-        // These are statement-local and should not persist between statements
-        context.unbind("_literal_")
-        context.unbind("_expression_")
-        context.bind("_expression_name_", value: "")  // bind empty to shadow any parent binding
-        context.unbind("_result_expression_")
-        context.unbind("_aggregation_type_")
-        context.unbind("_aggregation_field_")
-        context.unbind("_where_field_")
-        context.unbind("_where_op_")
-        context.unbind("_where_value_")
-        context.unbind("_by_pattern_")
-        context.unbind("_by_flags_")
-        context.unbind("_by_field_")
-        context.unbind("_default_value_")
-        context.unbind("_to_")
-        context.unbind("_with_")
-        context.unbind("_against_")
+        // Clear transient bindings from previous statements. These are
+        // statement-local and must not persist between statements — a `with`
+        // clause nobody cleared is a modifier the next statement inherits.
+        //
+        // The names come from `FrameworkVariables.transientKeys` rather than a
+        // list written out here, because the compiled path
+        // (`LLVMCodeGenerator.generateAROStatement`) has to sweep exactly the
+        // same set and a second hand-maintained copy drifted for seven of them
+        // (GitLab #552).
+        for key in FrameworkVariables.transientKeys {
+            context.unbind(key)
+        }
+        // `unbind` only removes a binding from this scope, so it cannot hide an
+        // inherited one. `_expression_name_` is the one name a parent scope may
+        // legitimately still hold (EmitAction reads it to key its payload), so
+        // it is additionally shadowed with an empty value.
+        context.bind("_expression_name_", value: "")
 
         // ARO-0004: Evaluate when condition before processing statement
         // If condition is present and evaluates to false, skip this statement entirely
@@ -610,6 +656,7 @@ public final class FeatureSetExecutor: Sendable {
                     mergeVerbs.contains(lowerVerb) ||
                     responseVerbs.contains(lowerVerb) ||
                     queryVerbs.contains(lowerVerb) ||
+                    deleteVerbs.contains(lowerVerb) ||  // GitLab #493: file deletion takes its path as an expression
                     serverVerbs.contains(lowerVerb) ||
                     hasDynamicHandler ||  // Dynamic plugin actions always need execution
                     updateVerbs.contains(lowerVerb) ||  // Update always needs execution (handles rebind internally)
@@ -617,11 +664,38 @@ public final class FeatureSetExecutor: Sendable {
                     (computeVerbs.contains(lowerVerb) && !resultDescriptor.specifiers.isEmpty) ||
                     (extractVerbs.contains(lowerVerb) && !resultDescriptor.specifiers.isEmpty)
                 if !needsExecution {
-                    context.bind(resultDescriptor.base, value: expressionValue)
+                    // The fast path bypasses the action — and used to bypass
+                    // the `as <Type>` annotation with it, so
+                    // `Compute the <n> as Float from <s>.` bound the raw
+                    // string and `<n> * 2` did string repetition
+                    // (GitLab #501). Coerce exactly like the action path
+                    // would (ResultTypeCoercion, GitLab #475).
+                    context.bind(
+                        resultDescriptor.base,
+                        value: ResultTypeCoercion.coerce(
+                            expressionValue, to: resultDescriptor.asType))
+                    // GitLab #495: the bind above is refused (not fatal) when
+                    // the name is already immutable — e.g. a REPL cell
+                    // rebinding an earlier cell's variable, which the
+                    // per-program analyzer cannot see. Surface it here as this
+                    // statement's error.
+                    try throwRefusedRebind(
+                        context: context,
+                        statementText: Self.statementText(statement, verb: verb)
+                    )
 
                     // Still need to run the action for side effects (like Return, Log, etc.).
                     // Goes through the registry so middleware sees it too (#107).
-                    if statement.action.semanticRole == .response,
+                    //
+                    // Asks the predicate directly rather than
+                    // `semanticRole == .response`. The role is a taxonomy for
+                    // *data flow*; "must run for its effect" is a different
+                    // question, and using the role as a proxy is why correcting
+                    // `emit` to EXPORT — which is what the registry has always
+                    // said — would otherwise have stopped an Emit running here
+                    // (GitLab #585). Same verb set as before, named for what it
+                    // means.
+                    if ActionRoleCatalog.mustRunForEffect(verb),
                        actionRegistry.isRegistered(verb) {
                         _ = try await actionRegistry.execute(
                             verb: verb,
@@ -637,93 +711,10 @@ public final class FeatureSetExecutor: Sendable {
             }
         }
 
-        // Bind literal value if present (e.g., "Hello, World!" in the statement)
-        if case .literal(let literalValue) = statement.valueSource {
-            let literalName = "_literal_"
-            switch literalValue {
-            case .string(let s):
-                context.bind(literalName, value: s)
-            case .integer(let i):
-                context.bind(literalName, value: i)
-            case .float(let f):
-                context.bind(literalName, value: f)
-            case .boolean(let b):
-                context.bind(literalName, value: b)
-            case .null:
-                context.bind(literalName, value: "")
-            case .array(let elements):
-                context.bind(literalName, value: convertLiteralArray(elements))
-            case .object(let fields):
-                context.bind(literalName, value: convertLiteralObject(fields))
-            case .regex(let pattern, let flags):
-                context.bind(literalName, value: ["pattern": pattern, "flags": flags])
-            }
-        }
-
-        // ARO-0018: Bind aggregation clause if present
-        if let aggregation = statement.queryModifiers.aggregation {
-            context.bind("_aggregation_type_", value: aggregation.type.rawValue)
-            if let field = aggregation.field {
-                context.bind("_aggregation_field_", value: field)
-            }
-        }
-
-        // ARO-0018: Bind where clause if present
-        if let whereClause = statement.queryModifiers.whereClause {
-            context.bind("_where_field_", value: whereClause.field)
-            context.bind("_where_op_", value: whereClause.op.rawValue)
-            // Evaluate the where value expression
-            let whereValue = try await expressionEvaluator.evaluate(whereClause.value, context: context)
-            context.bind("_where_value_", value: whereValue)
-        }
-
-        // ARO-0037: Bind by clause if present (for Split and Group actions)
-        if let byClause = statement.queryModifiers.byClause {
-            // `by <var>` form — resolve the variable now; whatever string
-            // it holds becomes the pattern. Falls back to the literal in
-            // byClause.pattern if the variable is missing or non-string.
-            if let varName = byClause.variableName,
-               let resolved = context.resolveAny(varName) as? String {
-                context.bind("_by_pattern_", value: resolved)
-            } else {
-                context.bind("_by_pattern_", value: byClause.pattern)
-            }
-            context.bind("_by_flags_", value: byClause.flags)
-            if byClause.isFieldName {
-                context.bind("_by_field_", value: byClause.pattern)
-            }
-        }
-
-        // ARO-0072: Bind default value if present (for optional retrieve)
-        if let defaultExpr = statement.queryModifiers.defaultValue {
-            let defaultVal = try await expressionEvaluator.evaluate(defaultExpr, context: context)
-            context.bind("_default_value_", value: defaultVal)
-        }
-
-        // ARO-0041: Bind to clause if present (for date ranges)
-        if let toClause = statement.rangeModifiers.toClause {
-            let toValue = try await expressionEvaluator.evaluate(toClause, context: context)
-            context.bind("_to_", value: toValue)
-        }
-
-        // ARO-0042: Bind with clause if present (for set operations)
-        if let withClause = statement.rangeModifiers.withClause {
-            let withValue = try await expressionEvaluator.evaluate(withClause, context: context)
-            context.bind("_with_", value: withValue)
-        }
-
-        // GitLab #469: Compare's right-hand operand.
-        if let againstClause = statement.rangeModifiers.againstClause {
-            let againstValue = try await expressionEvaluator.evaluate(againstClause, context: context)
-            context.bind("_against_", value: againstValue)
-        }
-
-        // ARO-0043: Evaluate result expression if present (for sink syntax)
-        // Sink syntax: <Log> "message" to the <console>.
-        if case .sinkExpression(let resultExpression) = statement.valueSource {
-            let resultValue = try await expressionEvaluator.evaluate(resultExpression, context: context)
-            context.bind("_result_expression_", value: resultValue)
-        }
+        // Bind everything else the statement carries — literal, where, by,
+        // matching, to, with, against, default, sink expression — into this
+        // statement's scope (StatementModifiers.swift).
+        try await StatementModifiers.bind(statement, into: context, evaluator: expressionEvaluator)
 
         // An unread request body reaching a verb that needs a value (GitLab
         // #477). Extract, Write, Send and Return take the stream as it is;
@@ -743,7 +734,10 @@ public final class FeatureSetExecutor: Sendable {
         // follow run while it is in flight; a read forces it.
         let canonicalVerb = ActionRunner.canonicalizeVerb(verb)
         if LazyActionPolicy.deferrable(canonicalVerb),
-           statement.action.semanticRole != .response,
+           // `deferrableVerbs` is already an allowlist, so this is
+           // belt-and-braces — but it is the effect question, not the role
+           // one, so it asks the predicate (GitLab #585).
+           !ActionRoleCatalog.mustRunForEffect(canonicalVerb),
            !testVerbs.contains(canonicalVerb),
            let owner = outerContext as? RuntimeContext,
            let scope = context as? RuntimeContext {
@@ -777,9 +771,23 @@ public final class FeatureSetExecutor: Sendable {
                 context: context
             )
 
-            // Bind result to context (unless it's a response action that already set the response)
-            // Also skip binding if the action already bound the result (to avoid double-binding)
-            if statement.action.semanticRole != .response {
+            // A Configure statement marks its category, so a later read of
+            // an UNSET setting answers nil instead of the happy-path error —
+            // configuration is optional by definition (ARO-0035 §3.2,
+            // GitLab #506). The mark lives here rather than in the action
+            // because it has to outlive the statement scope the action runs
+            // in; which verbs mean "configure" is the action's own business.
+            if ConfigureAction.handles(verb) {
+                (outerContext as? RuntimeContext)?.markConfigured(resultDescriptor.base)
+            }
+
+            // Bind result to context (unless the action is an effect that
+            // already set the response) and skip binding if the action already
+            // bound the result, to avoid double-binding.
+            //
+            // The predicate, not the role — see the note at the side-effect
+            // re-run above (GitLab #585).
+            if !ActionRoleCatalog.mustRunForEffect(verb) {
                 // Check if this is a rebinding action (accept, update, delete, merge, etc.)
                 // Also include REQUEST actions (retrieve, fetch, etc.) since they always get fresh data
                 // and should override parent context values (fixes event handler variable shadowing)
@@ -829,11 +837,36 @@ public final class FeatureSetExecutor: Sendable {
             )
             throw ActionError.statementFailed(aroError)
         }
+
+        // GitLab #495: covers both the executor's own result bind above and
+        // any bind the action performed internally (plugins included) that
+        // `RuntimeContext.bindTyped` refused as an immutable rebind.
+        try throwRefusedRebind(
+            context: context,
+            statementText: Self.statementText(statement, verb: verb)
+        )
+    }
+
+    /// The statement in the form `AROError.fromStatement` renders it, for
+    /// attributing an error that was detected outside the action's own throw
+    /// path (GitLab #495).
+    private static func statementText(_ statement: AROStatement, verb: String) -> String {
+        let result = ResultDescriptor(from: statement.result).fullName
+        let object = ObjectDescriptor(from: statement.object).fullName
+        let condition = statement.statementGuard.isPresent ? " when <condition>" : ""
+        return "<\(verb)> the <\(result)> \(statement.object.preposition.rawValue) the <\(object)>\(condition)."
     }
 
     /// Extra sentence appended to a statement-shaped error when the
     /// statement alone can't convey what went wrong (GitLab #486).
     private static func statementHint(for error: any Error) -> String? {
+        // A file-system failure is the second exception (GitLab #493): the
+        // statement `Delete the <gone> from "./f.txt"` reads fine, but only
+        // the underlying error says *why* it failed — the path is missing,
+        // not merely undeletable. Same for read/copy/move on missing paths.
+        if let fsError = error as? FileSystemError {
+            return fsError.description
+        }
         guard let actionError = error as? ActionError,
               case .unknownComputation = actionError
         else { return nil }
@@ -845,15 +878,63 @@ public final class FeatureSetExecutor: Sendable {
     /// Also surfaces a failure that a read already swallowed: `resolveAny` keeps
     /// reads total by handing back `""` when a deferred action failed, and this
     /// is where that gets reported instead of disappearing.
-    private func drainDeferredResults(context: ExecutionContext) throws {
+    private func drainDeferredResults(context: ExecutionContext) async throws {
         guard let runtime = context as? RuntimeContext else { return }
         let drainError = runtime.drainPendingFutures()
         if let observed = runtime.takeDeferredFailure() {
+            // Fire the error-any checkpoint here too. Under ARO-0088 deferral a
+            // value-producing action that fails does not throw at
+            // `executeStatement`'s catch — the `AROFuture` carries the failure
+            // and this is where it surfaces — so `.errorAny` never matched, and
+            // `berror`, which the debugging guide bills as the breakpoint to
+            // reach for when you do not yet know *where* the bug is, silently
+            // did nothing for the majority of runtime failures (GitLab #561).
+            //
+            // The line is the statement that *created* the future, not the one
+            // that noticed the empty value, so the pause points at the cause.
+            await fireErrorCheckpoint(
+                error: observed,
+                context: context,
+                line: runtime.deferredFailureLine
+            )
             throw observed
         }
         if let drainError {
+            await fireErrorCheckpoint(error: drainError, context: context, line: nil)
             throw drainError
         }
+        // Backstop for a refused rebind no statement check observed — a
+        // deferred action or event-driven bind that landed after its statement
+        // was checked (GitLab #495). Less precise attribution than the
+        // per-statement check, but the violation still surfaces as an error
+        // instead of disappearing.
+        try throwRefusedRebind(context: context)
+    }
+
+    /// Throw the rebind violation `RuntimeContext.bindTyped` refused during
+    /// this statement, if there was one (GitLab #495).
+    ///
+    /// `bind` is non-throwing — it is called from every action, plugin bridge,
+    /// and framework-variable site — so an immutable rebind is refused inside
+    /// `bindTyped` (the existing value stays) and recorded on the feature-set
+    /// context. This is where the record becomes a thrown error, attributed to
+    /// the statement that attempted the rebind when the caller knows it.
+    private func throwRefusedRebind(
+        context: ExecutionContext,
+        statementText: String? = nil
+    ) throws {
+        guard let runtime = context as? RuntimeContext,
+              let violation = runtime.takeRebindViolation() else { return }
+        guard let statementText else {
+            throw ActionError.statementFailed(violation)
+        }
+        throw ActionError.statementFailed(AROError(
+            message: violation.message,
+            featureSet: violation.featureSet,
+            businessActivity: violation.businessActivity,
+            statement: statementText,
+            resolvedValues: violation.resolvedValues
+        ))
     }
 
     /// Verbs that may overwrite an existing binding rather than shadow it.
@@ -976,6 +1057,15 @@ public final class FeatureSetExecutor: Sendable {
         _ statement: PublishStatement,
         context: ExecutionContext
     ) async throws {
+        // A false guard skips the publish entirely — the name stays
+        // unpublished rather than published with a sentinel, so a reader
+        // that looks it up fails the way an absent binding always fails
+        // (GitLab #830 item 14).
+        if let whenCondition = statement.statementGuard.condition {
+            let conditionResult = try await expressionEvaluator.evaluate(whenCondition, context: context)
+            guard asBool(conditionResult) else { return }
+        }
+
         // Get the internal value
         guard var value = context.resolveAny(statement.internalVariable) else {
             throw ActionError.undefinedVariable(statement.internalVariable)
@@ -1114,7 +1204,7 @@ public final class FeatureSetExecutor: Sendable {
             return false
         case .array, .object:
             // Complex types - use string comparison for now
-            return String(describing: convertLiteralValue(literal)) == String(describing: value)
+            return String(describing: StatementModifiers.value(of: literal)) == String(describing: value)
         case .regex(let pattern, let flags):
             guard let stringValue = value as? String else { return false }
             return regexMatches(stringValue, pattern: pattern, flags: flags)
@@ -1129,34 +1219,6 @@ public final class FeatureSetExecutor: Sendable {
         if flags.contains("m") { options.insert(.anchorsMatchLines) }
 
         return RegexCache.shared.matches(pattern, in: string, options: options)
-    }
-
-    /// Convert a LiteralValue to a runtime value
-    private func convertLiteralValue(_ literal: LiteralValue) -> any Sendable {
-        switch literal {
-        case .string(let s): return s
-        case .integer(let i): return i
-        case .float(let f): return f
-        case .boolean(let b): return b
-        case .null: return ""
-        case .array(let elements): return convertLiteralArray(elements)
-        case .object(let fields): return convertLiteralObject(fields)
-        case .regex(let pattern, let flags): return ["pattern": pattern, "flags": flags]
-        }
-    }
-
-    /// Convert an array of LiteralValues to a runtime array
-    private func convertLiteralArray(_ elements: [LiteralValue]) -> [any Sendable] {
-        elements.map { convertLiteralValue($0) }
-    }
-
-    /// Convert object fields to a runtime dictionary
-    private func convertLiteralObject(_ fields: [(String, LiteralValue)]) -> [String: any Sendable] {
-        var dict: [String: any Sendable] = [:]
-        for (key, value) in fields {
-            dict[key] = convertLiteralValue(value)
-        }
-        return dict
     }
 
     /// Check if two values are equal
@@ -1298,21 +1360,32 @@ public final class FeatureSetExecutor: Sendable {
         _ loop: ForEachLoop,
         context: ExecutionContext
     ) async throws {
-        // Resolve the collection (with specifier support for property access)
-        guard var collectionValue: any Sendable = context.resolveAny(loop.collection.base) else {
-            throw ActionError.undefinedVariable(loop.collection.base)
-        }
+        // Resolve the collection: either a noun (with specifier support for
+        // property access) or a general expression (GitLab #519).
+        var collectionValue: any Sendable
+        if let noun = loop.collection {
+            guard let resolved: any Sendable = context.resolveAny(noun.base) else {
+                throw ActionError.undefinedVariable(noun.base)
+            }
+            collectionValue = resolved
 
-        // Lazy stream path: iterate without materialising the collection into memory (ARO-0051).
-        // Specifiers are not supported on streams — they require an in-memory value.
-        if let anyStream = collectionValue as? AnyStreamingValue, loop.collection.specifiers.isEmpty {
-            try await executeForEachLazy(loop, stream: anyStream.asStream(), context: context)
-            return
-        }
+            // Lazy stream path: iterate without materialising the collection into memory (ARO-0051).
+            // Specifiers are not supported on streams — they require an in-memory value.
+            if let anyStream = collectionValue as? AnyStreamingValue, noun.specifiers.isEmpty {
+                try await executeForEachLazy(loop, stream: anyStream.asStream(), context: context)
+                return
+            }
 
-        // Handle specifiers as property access (e.g., <team: members> -> team.members)
-        for specifier in loop.collection.specifiers {
-            collectionValue = try accessCollectionProperty(specifier, on: collectionValue)
+            // Handle specifiers as property access (e.g., <team: members> -> team.members)
+            for specifier in noun.specifiers {
+                collectionValue = try accessCollectionProperty(specifier, on: collectionValue)
+            }
+        } else if let expression = loop.collectionExpression {
+            // Evaluated exactly once, before the first iteration — re-evaluating
+            // per element would change both the semantics and the cost.
+            collectionValue = try await expressionEvaluator.evaluate(expression, context: context)
+        } else {
+            throw ActionError.undefinedVariable("for-each collection")
         }
 
         // ARO-0051: Streaming support — iterate lazy streams without materializing
@@ -1368,15 +1441,21 @@ public final class FeatureSetExecutor: Sendable {
                     }
 
                     group.addTask {
-                        // Create a child context for this iteration
-                        let childContext = context.createChild(featureSetName: context.featureSetName)
-                        childContext.bind(loop.itemVariable, value: item)
-                        if let indexVar = loop.indexVariable {
-                            childContext.bind(indexVar, value: index)
-                        }
+                        // The loop's own bound is `concurrency`; the
+                        // application ceiling (ARO-0088 §10a, GitLab #862) is
+                        // the one that also counts the handlers this body
+                        // wakes. Nested work runs under this slot.
+                        try await ApplicationLimits.withSlot {
+                            // Create a child context for this iteration
+                            let childContext = context.createChild(featureSetName: context.featureSetName)
+                            childContext.bind(loop.itemVariable, value: item)
+                            if let indexVar = loop.indexVariable {
+                                childContext.bind(indexVar, value: index)
+                            }
 
-                        for bodyStatement in loop.body {
-                            try await self.executeStatement(bodyStatement, context: childContext)
+                            for bodyStatement in loop.body {
+                                try await self.executeStatement(bodyStatement, context: childContext)
+                            }
                         }
                     }
 
@@ -1472,6 +1551,28 @@ public final class FeatureSetExecutor: Sendable {
 
     // MARK: - While Loop Execution (GitLab #131)
 
+    /// `when <condition> { … }` — the block spelling of the guard
+    /// ARO has always had as a statement suffix (GitLab #516).
+    ///
+    /// The body runs in the enclosing scope, not a child one: a
+    /// guarded block groups statements, it does not introduce a new
+    /// place for names to live, so what it binds is visible after it
+    /// exactly as if the statements had carried the guard each.
+    private func executeWhenStatement(
+        _ statement: WhenStatement,
+        context: ExecutionContext
+    ) async throws {
+        let condition = try await expressionEvaluator.evaluate(statement.condition, context: context)
+        guard asBool(condition) else { return }
+
+        for bodyStatement in statement.body {
+            try await executeStatement(bodyStatement, context: context)
+            // A response inside the block ends the feature set, the
+            // same way it does inside a loop body.
+            if context.getResponse() != nil { return }
+        }
+    }
+
     private func executeWhileLoop(
         _ loop: WhileLoop,
         context: ExecutionContext
@@ -1500,396 +1601,3 @@ public final class FeatureSetExecutor: Sendable {
 
 /// Thrown by `break` statements to exit the enclosing while loop
 struct BreakSignal: Error {}
-
-// MARK: - Runtime
-
-/// Main runtime that manages program execution lifecycle
-///
-/// Sendable-safety: every mutable stored property (`_isRunning`,
-/// `_currentProgram`, `_shutdownError`, `_enteredWaitState`,
-/// `_compiledHandlers`) is read/written exclusively through the `withLock(_:)`
-/// helper backed by `lock` (an `NSLock`) — see the computed accessors and
-/// `registerCompiledHandler` below; none is touched outside that lock. The
-/// immutable dependencies (`engine`, `eventBus`, `lock`) are `let`, and
-/// `globalSymbols` delegates to the `ExecutionEngine` actor. The class is
-/// `@unchecked Sendable` because that lock-based discipline is invisible to the
-/// compiler.
-public final class Runtime: @unchecked Sendable {
-    // MARK: - Properties
-
-    private let engine: ExecutionEngine
-    /// Event bus for event emission (public for C bridge access in compiled binaries)
-    public let eventBus: EventBus
-    /// Global symbols for sharing between feature sets (public for HTTP handlers)
-    public var globalSymbols: GlobalSymbolStorage {
-        get async {
-            return await engine.sharedGlobalSymbols
-        }
-    }
-    private var _isRunning: Bool = false
-    private var _currentProgram: AnalyzedProgram?
-    private var _shutdownError: Error?
-    private var _enteredWaitState: Bool = false
-    private let lock = AROLock()
-
-    /// Registry for compiled event handlers: eventType -> [(handlerName, callback)]
-    private var _compiledHandlers: [String: [(String, @Sendable (DomainEvent) async -> Void)]] = [:]
-
-    // MARK: - Thread-safe helpers
-
-    private func withLock<T>(_ body: () -> T) -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return body()
-    }
-
-    private var isRunning: Bool {
-        get { withLock { _isRunning } }
-        set { withLock { _isRunning = newValue } }
-    }
-
-    /// Check if the application entered wait state (Keepalive action)
-    public var enteredWaitState: Bool {
-        get { withLock { _enteredWaitState } }
-        set { withLock { _enteredWaitState = newValue } }
-    }
-
-    private var currentProgram: AnalyzedProgram? {
-        get { withLock { _currentProgram } }
-        set { withLock { _currentProgram = newValue } }
-    }
-
-    private var shutdownError: Error? {
-        get { withLock { _shutdownError } }
-        set { withLock { _shutdownError = newValue } }
-    }
-
-    private func tryStartRunning() -> Bool {
-        withLock {
-            if _isRunning { return false }
-            _isRunning = true
-            return true
-        }
-    }
-
-    // MARK: - Initialization
-
-    public init(
-        actionRegistry: ActionRegistry = .shared,
-        eventBus: EventBus = .shared
-    ) {
-        self.engine = ExecutionEngine(actionRegistry: actionRegistry, eventBus: eventBus)
-        self.eventBus = eventBus
-
-        // Subscribe to DomainEvent once to dispatch to compiled handlers
-        eventBus.subscribe(to: DomainEvent.self) { [weak self] event in
-            guard let self = self else { return }
-
-            // Get handlers for this event type
-            let handlers = self.withLock {
-                self._compiledHandlers[event.domainEventType] ?? []
-            }
-            // Execute all matching handlers concurrently
-            await withTaskGroup(of: Void.self) { group in
-                for (_, callback) in handlers {
-                    group.addTask {
-                        await callback(event)
-                    }
-                }
-            }
-        }
-
-        // Subscribe to VariablePublishedEvent to store in globalSymbols
-        // This is critical for binary mode where PublishAction can't access globalSymbols directly
-        eventBus.subscribe(to: VariablePublishedEvent.self) { [weak self] event in
-            guard let self = self else { return }
-
-            // Get the value from the event's feature set context
-            // The value is already bound in the feature set's context by PublishAction
-            // We just need to store it in globalSymbols for cross-feature-set access
-            // Note: In interpreter mode, FeatureSetExecutor handles this directly,
-            // but in binary mode we need to catch the event
-            let globalSymbols = await self.globalSymbols
-            // We don't have access to the actual value or business activity from the event
-            // This is a limitation of the current event structure
-            // For now, this subscription serves as documentation of the intended behavior
-            // The actual fix is in the ActionBridge to directly access globalSymbols
-            _ = globalSymbols
-        }
-
-        // Start metrics collection
-        MetricsCollector.shared.start(eventBus: eventBus)
-    }
-
-    // MARK: - Service Registration
-
-    /// Register a service for dependency injection
-    public func register<S: Sendable>(service: S) async {
-        await engine.register(service: service)
-    }
-
-    // MARK: - Compiled Handler Registration
-
-    /// Register a compiled event handler
-    /// - Parameters:
-    ///   - eventType: The event type to listen for
-    ///   - handlerName: Name of the handler feature set
-    ///   - callback: The compiled handler function to call
-    public func registerCompiledHandler(
-        eventType: String,
-        handlerName: String,
-        callback: @escaping @Sendable (DomainEvent) async -> Void
-    ) {
-        withLock {
-            if _compiledHandlers[eventType] == nil {
-                _compiledHandlers[eventType] = []
-            }
-            _compiledHandlers[eventType]?.append((handlerName, callback))
-        }
-    }
-
-    // MARK: - Execution
-
-    /// Run a program
-    /// - Parameters:
-    ///   - program: The analyzed program to run
-    ///   - entryPoint: The entry point feature set name
-    /// - Returns: The response from execution
-    public func run(
-        _ program: AnalyzedProgram,
-        entryPoint: String = "Application-Start"
-    ) async throws -> Response {
-        guard tryStartRunning() else {
-            throw ActionError.runtimeError("Runtime is already running")
-        }
-
-        defer {
-            isRunning = false
-        }
-
-        // Store the program for Application-End execution
-        currentProgram = program
-
-        do {
-            let response = try await engine.execute(program, entryPoint: entryPoint)
-            // Track if application entered wait state (for response printing suppression)
-            enteredWaitState = await engine.enteredWaitState
-            // Execute Application-End: Success handler
-            await executeApplicationEnd(isError: false)
-            return response
-        } catch {
-            // Execute Application-End: Error handler
-            shutdownError = error
-            await executeApplicationEnd(isError: true)
-            throw error
-        }
-    }
-
-    /// Run and keep alive (for servers)
-    /// - Parameters:
-    ///   - program: The analyzed program to run
-    ///   - entryPoint: The entry point feature set name
-    public func runAndKeepAlive(
-        _ program: AnalyzedProgram,
-        entryPoint: String = "Application-Start"
-    ) async throws {
-        // Reset shutdown coordinator for new run
-        ShutdownCoordinator.shared.reset()
-
-        // Store the program for Application-End execution
-        currentProgram = program
-
-        // Register for signal handling
-        RuntimeSignalHandler.shared.register(self)
-
-        do {
-            _ = try await run(program, entryPoint: entryPoint)
-        } catch {
-            // Store error for Application-End: Error handler
-            shutdownError = error
-            await executeApplicationEnd(isError: true)
-            throw error
-        }
-
-        // If shutdown was already signaled during run() (e.g., Keepalive received SIGINT),
-        // skip the keep-alive loop and proceed directly to Application-End.
-        if !ShutdownCoordinator.shared.isShuttingDownNow {
-            // Re-set isRunning since run() resets it in defer block
-            isRunning = true
-
-            // Keep running until stopped or all event processing is complete
-            // For non-server applications (crawlers, batch processors), exit when idle
-            var consecutiveIdleChecks = 0
-            let idleThreshold = 10 // 10 consecutive checks = 1 second of idle
-            while isRunning {
-                try await Task.sleep(nanoseconds: 100_000_000) // 100ms
-
-                // Check if event bus is idle (no in-flight handlers)
-                let pendingCount = await eventBus.getPendingHandlerCount()
-                if pendingCount == 0 {
-                    consecutiveIdleChecks += 1
-                    if consecutiveIdleChecks >= idleThreshold {
-                        // No events processed for 1 second - application is idle
-                        // Stop the loop (equivalent to graceful shutdown)
-                        break
-                    }
-                } else {
-                    consecutiveIdleChecks = 0
-                }
-            }
-        }
-
-        // Execute Application-End handler on graceful shutdown
-        await executeApplicationEnd(isError: shutdownError != nil)
-    }
-
-    /// Execute Application-End handler if defined
-    /// - Parameter isError: Whether shutdown is due to an error
-    private func executeApplicationEnd(isError: Bool) async {
-        guard let program = currentProgram else { return }
-
-        // Find Application-End feature set
-        let businessActivity = isError ? "Error" : "Success"
-        guard let exitHandler = program.featureSets.first(where: { fs in
-            fs.featureSet.name == "Application-End" &&
-            fs.featureSet.businessActivity == businessActivity
-        }) else {
-            return // No exit handler defined
-        }
-
-        // Create context for exit handler
-        let context = RuntimeContext(
-            featureSetName: "Application-End",
-            eventBus: eventBus
-        )
-
-        // Inject registered services (e.g. TerminalService) so actions like
-        // "Show the <cursor>" work correctly in Application-End handlers
-        await engine.registerServicesInContext(context)
-
-        // Bind shutdown context variables
-        if isError, let error = shutdownError {
-            context.bind("shutdown", value: [
-                "reason": String(describing: error),
-                "code": 1,
-                "error": String(describing: error)
-            ] as [String: any Sendable])
-        } else {
-            context.bind("shutdown", value: [
-                "reason": "graceful shutdown",
-                "code": 0,
-                "signal": "SIGTERM"
-            ] as [String: any Sendable])
-        }
-
-        // Execute the exit handler
-        let executor = FeatureSetExecutor(
-            actionRegistry: ActionRegistry.shared,
-            eventBus: eventBus,
-            globalSymbols: GlobalSymbolStorage()
-        )
-
-        do {
-            _ = try await executor.execute(exitHandler, context: context)
-        } catch {
-            // Log but don't propagate errors from exit handler
-            print("[Runtime] Application-End handler failed: \(error)")
-        }
-    }
-
-    /// Wait for all in-flight event handlers to complete
-    /// - Parameter timeout: Maximum time to wait in seconds (default: 10.0)
-    /// - Returns: true if all handlers completed, false if timeout occurred
-    public func awaitPendingEvents(timeout: TimeInterval = 10.0) async -> Bool {
-        return await eventBus.awaitPendingEvents(timeout: timeout)
-    }
-
-    /// True iff the event bus has no in-flight handlers and no pending
-    /// fire-and-forget publishes. Used by shutdown loops to confirm the
-    /// runtime really has drained between awaitPendingEvents timeouts.
-    public func isQuiescent() async -> Bool {
-        return await eventBus.isQuiescent()
-    }
-
-    /// Pass-through to the event bus's in-flight handler count.
-    public func getPendingHandlerCount() async -> Int {
-        return await eventBus.getPendingHandlerCount()
-    }
-
-    /// Stop the runtime
-    public func stop() {
-        eventBus.publish(ApplicationStoppingEvent(reason: "stop requested"))
-
-        // Signal any waiting actions via the global coordinator
-        ShutdownCoordinator.shared.signalShutdown()
-
-        isRunning = false
-    }
-}
-
-// MARK: - Signal Handler
-
-/// Thread-safe signal handler for runtime shutdown
-///
-/// Sendable-safety: the two mutable fields (`runtime`, `isSetup`) are only ever
-/// read/written under `lock` (an `NSLock`) in `register`, `handleSignal`,
-/// `isActive`, and `reset`. `handleSignal` deliberately copies `runtime` out
-/// under the lock and releases it before calling `stop()`, so no user code runs
-/// while the lock is held. The class is `@unchecked Sendable` because this
-/// lock-based discipline is invisible to the compiler.
-public final class RuntimeSignalHandler: @unchecked Sendable {
-    public static let shared = RuntimeSignalHandler()
-
-    private let lock = AROLock()
-    private var runtime: Runtime?
-    private var isSetup = false
-
-    private init() {}
-
-    /// Register a runtime for signal handling
-    public func register(_ runtime: Runtime) {
-        lock.lock()
-        defer { lock.unlock() }
-
-        self.runtime = runtime
-
-        if !isSetup {
-            setupSignalHandlers()
-            isSetup = true
-        }
-    }
-
-    /// Setup signal handlers (once)
-    private func setupSignalHandlers() {
-        signal(SIGINT) { _ in
-            RuntimeSignalHandler.shared.handleSignal()
-        }
-
-        signal(SIGTERM) { _ in
-            RuntimeSignalHandler.shared.handleSignal()
-        }
-    }
-
-    /// Handle shutdown signal
-    private func handleSignal() {
-        lock.lock()
-        let rt = runtime
-        lock.unlock()
-
-        rt?.stop()
-    }
-
-    /// Whether signal handlers have been set up
-    public var isActive: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return isSetup
-    }
-
-    /// Reset for testing (clears registered runtime)
-    public func reset() {
-        lock.lock()
-        defer { lock.unlock() }
-        runtime = nil
-    }
-}

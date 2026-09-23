@@ -123,6 +123,41 @@ Templates can apply ANSI styling using filters:
 {{ <message> | color: "green" | bold | underline }}
 ```
 
+**Value Filters**:
+```aro
+Total: {{ <tasks> | length }} tasks      (* elements in a collection  *)
+{{ <title> | length }}                   (* characters in a string    *)
+{{ <tasks> | count }}                     (* `count` is the same filter *)
+```
+
+**Filters apply to a string literal too**, which is how a styled heading is
+written — and the only reason to put a literal inside the braces, since static
+text belongs outside them:
+
+```aro
+{{ "=== Task Manager ===" | bold | color: "cyan" }}
+```
+
+A *bare* literal (`{{ "some text" }}`) is still not an expression.
+
+Both of these were specified here and neither worked: classification required a
+`<` prefix, so a literal was parsed as an ARO statement and failed with
+"Expected action verb, but got string(…)", and `length` was not in the filter
+table at all — an unknown filter was skipped in silence, so `{{ <tasks> |
+length }}` printed the whole collection (GitLab #568).
+
+**Loops and conditionals** use the template engine's own spellings, not a
+`{{for}}`/`{{end}}` pair:
+
+```aro
+{{ for each <task> in <tasks> { }}
+  [{{ <task: id> }}] {{ <task: title> }}
+{{ } }}
+```
+
+There is no `{{when}}`/`{{else}}` block. Put the condition on a statement
+inside a `{{ … }}` block, or compute the branch before rendering.
+
 ### 3.2 Supported Colors
 
 **Named Colors (16-color)**:
@@ -158,12 +193,17 @@ Templates have access to a `terminal` object with capability information:
 ```
 
 **Example: Responsive Design**:
+
+There is no conditional template block, so the branch happens in the feature
+set and each arm binds its own name — two guarded statements on one name would
+be a rebinding:
+
 ```aro
-{{when <terminal: columns> > 120}}
-  {{ "Wide layout" }}
-{{else}}
-  {{ "Narrow layout" }}
-{{end}}
+Extract the <cols> from the <terminal: columns>.
+Transform the <wide> from the <template: wide.screen> when <cols> > 120.
+Render the <wide> to the <console> when <cols> > 120.
+Transform the <narrow> from the <template: narrow.screen> when <cols> <= 120.
+Render the <narrow> to the <console> when <cols> <= 120.
 ```
 
 ## 4. Reactive Watch Pattern
@@ -292,7 +332,7 @@ private func registerWatchHandlers(for program: AnalyzedProgram, baseContext: Ru
     Retrieve the <tasks> from the <task-repository>.
     Transform the <view> from the <template: dashboard.screen>.
     Log <view> to the <console>.
-    Return an <OK: status>.
+    Return an <OK: status> for the <view>.
 }
 ```
 
@@ -562,12 +602,10 @@ public static func mainScreen() -> String {
 Terminal: {{ <terminal: columns> }} columns × {{ <terminal: rows> }} rows
 
 {{ "Tasks:" | bold }}
-
-{{for task in tasks}}
+{{ for each <task> in <tasks> { }}
   [{{ <task: id> }}] {{ <task: title> | color: "white" }} - {{ <task: status> | color: "yellow" }}
-{{end}}
-
-{{ "---" }}
+{{ } }}
+---
 Total: {{ <tasks> | length }} tasks
 ```
 
@@ -630,29 +668,34 @@ Total: {{ <tasks> | length }} tasks
 Check terminal dimensions for layout decisions:
 
 ```aro
-{{when <terminal: columns> > 120}}
-  (* Wide layout - show detailed view *)
-  Transform the <view> from the <template: wide-dashboard.screen>.
-{{when <terminal: columns> > 80}}
-  (* Medium layout - show summary *)
-  Transform the <view> from the <template: medium-dashboard.screen>.
-{{else}}
-  (* Narrow layout - show compact view *)
-  Transform the <view> from the <template: narrow-dashboard.screen>.
-{{end}}
+  (* Each arm binds its own name — one name guarded twice is a rebinding *)
+  Extract the <cols> from the <terminal: columns>.
+
+  Transform the <wide> from the <template: wide-dashboard.screen> when <cols> > 120.
+  Render the <wide> to the <console> when <cols> > 120.
+
+  Transform the <medium> from the <template: medium-dashboard.screen>
+      when <cols> > 80 and <cols> <= 120.
+  Render the <medium> to the <console> when <cols> > 80 and <cols> <= 120.
+
+  Transform the <narrow> from the <template: narrow-dashboard.screen> when <cols> <= 80.
+  Render the <narrow> to the <console> when <cols> <= 80.
 ```
 
 ### 9.2 Graceful Degradation
 
 Check capabilities before using advanced features:
 
+The colour filters already degrade on their own: `ANSIRenderer` emits nothing
+when the terminal is not a TTY, so the styled form is safe everywhere and needs
+no conditional:
+
 ```aro
-{{when <terminal: supports_color>}}
-  {{ <error> | color: "red" | bold }}
-{{else}}
-  ERROR: {{ <error> }}
-{{end}}
+{{ <error> | color: "red" | bold }}
 ```
+
+Where you do need two different *layouts*, branch in the feature set as §3.1
+shows.
 
 ### 9.3 Efficient Re-Rendering
 
@@ -667,7 +710,7 @@ Only clear and re-render when necessary:
     Transform the <view> from the <template: dashboard.screen>.
     Log <view> to the <console>.
 
-    Return an <OK: status>.
+    Return an <OK: status> for the <view>.
 }
 ```
 
@@ -682,7 +725,7 @@ For high-frequency updates, consider throttling:
     (* Only re-render if enough time has passed *)
     (* Implementation would check timestamp *)
 
-    Return an <OK: status>.
+    Return an <OK: status> for the <result>.
 }
 ```
 
@@ -778,7 +821,7 @@ Support for mouse interactions:
 
     (* Process click at (x, y) *)
 
-    Return an <OK: status>.
+    Return an <OK: status> for the <y>.
 }
 ```
 
@@ -792,19 +835,19 @@ Proper full-screen TUI applications:
     Enable the <alternate-screen> for the <terminal>.
 
     Keepalive the <application> for the <events>.
-    Return an <OK: status>.
+    Return an <OK: status> for the <application>.
 }
 
 (Application-End: Success) {
     (* Restore main buffer *)
     Disable the <alternate-screen> for the <terminal>.
-    Return an <OK: status>.
+    Return an <OK: status> for the <alternate-screen>.
 }
 ```
 
 ## 12. Performance Optimization
 
-For production terminal UIs with frequent updates (dashboards, monitors, progress indicators), ARO provides a **shadow buffer** optimization system detailed in **ARO-0053: Terminal Shadow Buffer Optimization**.
+For production terminal UIs with frequent updates (dashboards, monitors, progress indicators), ARO provides a **shadow buffer** optimization system detailed in **ARO-0085: Terminal Shadow Buffer Optimization**.
 
 ### Key Optimizations
 
@@ -824,7 +867,7 @@ For production terminal UIs with frequent updates (dashboards, monitors, progres
 
 The shadow buffer is automatically enabled for TTY terminals and integrates transparently with the Watch pattern - no syntax changes required.
 
-**See**: ARO-0053 for complete implementation details and benchmarks.
+**See**: ARO-0085 for complete implementation details and benchmarks.
 
 ## 13. Related Proposals
 
@@ -834,14 +877,14 @@ The shadow buffer is automatically enabled for TTY terminals and integrates tran
 - **ARO-0005**: Application architecture and lifecycle
 - **ARO-0007**: Event-driven architecture (EventBus, observers)
 - **ARO-0050**: Template engine (rendering, filters, inclusion)
-- **ARO-0053**: Terminal shadow buffer optimization
+- **ARO-0085**: Terminal shadow buffer optimization
 
 ## 14. Revision History
 
 | Version | Date | Changes |
 |---------|------|---------|
 | 1.0 | 2025-02-22 | Initial proposal with reactive Watch pattern |
-| 1.1 | 2026-02-23 | Added ARO-0053 shadow buffer optimization reference |
+| 1.1 | 2026-02-23 | Added the shadow-buffer reference (ARO-0085, renumbered from ARO-0053) |
 
 ## 15. Summary
 
