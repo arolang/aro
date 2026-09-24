@@ -100,6 +100,61 @@ FAILURES=0
 # regression whatever else the binary depends on.
 FORBIDDEN="libgit2 libxml2"
 
+# Search paths baked into the binary (GitLab #602).
+#
+# `otool -L` cannot see this: an LC_RPATH names a directory, not a
+# dependency, so a binary whose dependency list is spotless can still
+# carry `/Users/someone/Projects/.../.build/debug`. Two things are
+# wrong with that. It publishes the build machine's layout, and an
+# rpath into a user-writable directory is a load-order surface — a
+# `libswiftCore.dylib` dropped into `/opt/homebrew/lib` on the target
+# is searched before the system copy for any `@rpath` reference the
+# binary has.
+#
+# `@executable_path` / `$ORIGIN` are the exception, and only those:
+# they are relative to the binary, which is what `--dynamic` means by
+# "the deployment unit is a directory".
+check_rpaths() {
+  case "$PLATFORM" in
+    macos)
+      command -v otool >/dev/null 2>&1 || return 0
+      RPATHS=$(otool -l "$BINARY" 2>/dev/null \
+        | awk '/cmd LC_RPATH/{f=1} f&&/path /{print $2; f=0}')
+      ;;
+    linux)
+      command -v readelf >/dev/null 2>&1 || return 0
+      # Both tags: RUNPATH is the modern one, RPATH still emitted by
+      # older linkers, and either is honoured at load time.
+      RPATHS=$(readelf -d "$BINARY" 2>/dev/null \
+        | sed -n 's/.*(R\(UN\)\?PATH).*\[\(.*\)\]/\2/p' | tr ':' '\n')
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+
+  [ -z "$RPATHS" ] && return 0
+  echo "  search paths:"
+  while IFS= read -r rp; do
+    [ -z "$rp" ] && continue
+    echo "    $rp"
+    case "$rp" in
+      @executable_path*|@loader_path*|'$ORIGIN'*) ;;
+      /usr/lib/swift)
+        # The one absolute path that belongs here. macOS references the
+        # back-deployment compatibility shims (libswiftCompatibilitySpan
+        # and friends) as `@rpath/…`, so without it the binary does not
+        # launch at all. It is an OS directory under SIP: it says nothing
+        # about the build machine and nothing can be planted in it.
+        ;;
+      *)
+        echo "  ✗ absolute search path baked into the binary: $rp" >&2
+        FAILURES=$((FAILURES + 1))
+        ;;
+    esac
+  done <<< "$RPATHS"
+}
+
 if [ "$PROFILE" = "regression" ]; then
   case "$PLATFORM" in
     macos) DEPS=$(otool -L "$BINARY" | tail -n +2 | awk '{print $1}') ;;
@@ -126,6 +181,10 @@ if [ "$PROFILE" = "regression" ]; then
   exit 0
 fi
 
+# Not part of `regression`: that profile is deliberately the narrow,
+# blocking one — the named libraries and nothing else.
+check_rpaths
+
 case "$PLATFORM" in
   macos)
     DEPS=$(otool -L "$BINARY" | tail -n +2 | awk '{print $1}')
@@ -137,6 +196,14 @@ case "$PLATFORM" in
           # Expected: macOS cannot statically link libSystem or the
           # system frameworks. That's the documented boundary of
           # "standalone" on this platform (#460).
+          ;;
+        @rpath/libswiftCompatibility*.dylib)
+          # The Swift back-deployment shims are referenced as `@rpath/…`
+          # by the toolchain itself and resolve from `/usr/lib/swift`,
+          # which is the only rpath a macOS `aro build` emits and the
+          # only absolute one `check_rpaths` above permits. So this is a
+          # system dependency wearing a relative name, not a bundled
+          # library (GitLab #602).
           ;;
         @rpath/*|@loader_path/*|@executable_path/*)
           echo "  ✗ bundled/relative dependency: $dep" >&2
@@ -215,9 +282,11 @@ esac
 
 if [ "$FAILURES" -gt 0 ]; then
   echo
-  echo "FAIL: $FAILURES unexpected dynamic dependenc$([ "$FAILURES" -eq 1 ] && echo y || echo ies)." >&2
+  # "finding", not "dependency": the count now mixes dynamic
+  # dependencies with baked-in search paths (GitLab #602).
+  echo "FAIL: $FAILURES finding$([ "$FAILURES" -eq 1 ] && echo "" || echo s) against the standalone contract." >&2
   echo "If this is intentional, widen the allowlist in $0 and say why." >&2
   exit 1
 fi
 
-echo "OK: no unexpected dynamic dependencies."
+echo "OK: no unexpected dynamic dependencies, no absolute search paths."

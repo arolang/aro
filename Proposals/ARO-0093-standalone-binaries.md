@@ -112,6 +112,45 @@ file the user has to receive alongside the binary — and prints
 `vtool -show-build` so the minimum OS is part of the record rather
 than only of the prose.
 
+#### Search paths are part of the contract too
+
+A dependency list can be spotless while the binary still carries the
+build machine inside it. `LC_RPATH` names a *directory*, so nothing
+in `otool -L` reports it, and every output used to ship three
+(GitLab #602):
+
+```
+LC_RPATH /Users/<someone>/Projects/ARO/ARO-Lang/.build/debug
+LC_RPATH /Applications/Xcode.app/.../usr/lib/swift/macosx
+LC_RPATH /opt/homebrew/lib
+```
+
+None of them is a directory the target has. The first pointed at the
+directory holding `libARORuntime.a` — an *archive*, so there was
+never anything there to load. Worse than useless: an rpath into a
+user-writable directory is a load-order surface, since a
+`libswiftCore.dylib` dropped into `/opt/homebrew/lib` on the target
+is searched ahead of the system copy for any `@rpath` reference the
+binary carries.
+
+So the rule is: **no absolute search path, with one exception.**
+
+- `/usr/lib/swift` — required, not tolerated. The Swift
+  back-deployment shims (`libswiftCompatibilitySpan.dylib` and its
+  relatives) are referenced as `@rpath/…` by the toolchain itself, so
+  a binary with no rpath at all does not launch: *Library not loaded:
+  `@rpath/libswiftCompatibilitySpan.dylib` · no LC_RPATH's found*.
+  It is the path `swiftc` gives every macOS executable, it names an
+  OS directory under SIP, and it says nothing about the machine that
+  did the build.
+- `@executable_path` / `$ORIGIN` — only in `--dynamic`, whose
+  deployment unit is a directory by definition.
+- Everything else — a finding.
+
+`check-dynamic-deps.sh` reads `otool -l` (macOS) and `readelf -d`
+(Linux, both `RPATH` and `RUNPATH`) and fails on anything outside
+that list.
+
 #### Distributing a macOS binary
 
 A binary that reaches a user over the network is quarantined, and

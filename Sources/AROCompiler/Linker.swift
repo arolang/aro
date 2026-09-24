@@ -494,17 +494,21 @@ public final class CCompiler {
             args.append("-L\(libDir)")
             args.append("-lARORuntime")
 
-            // Add rpath - format depends on compiler
-            #if os(Linux)
-            // swiftc requires -Xlinker format
-            args.append("-Xlinker")
-            args.append("-rpath")
-            args.append("-Xlinker")
-            args.append(libDir)
-            #else
-            // clang uses -Wl, format
-            args.append("-Wl,-rpath,\(libDir)")
-            #endif
+            // No rpath here, and there never should have been one
+            // (GitLab #602). `runtimeLibraryPath` always names an
+            // *archive* — `findARORuntimeLibrary` looks for
+            // `libARORuntime.a` and nothing else — so the loader has
+            // nothing to find in this directory at run time. What the
+            // rpath did do is write the build machine's layout into
+            // every shipped binary:
+            //
+            //   LC_RPATH /Users/<someone>/Projects/ARO/ARO-Lang/.build/debug
+            //
+            // which leaks the developer's paths and, when it points at
+            // a user-writable directory, gives a planted dylib priority
+            // over the system one for any `@rpath` reference the binary
+            // carries. `-L` is the half that matters; it resolves at
+            // link time and leaves no trace in the output.
             #endif
         }
 
@@ -529,7 +533,27 @@ public final class CCompiler {
         // "the Swift runtime links statically" (GitLab #601).
         if let swiftLibPath = findSwiftLibPath() {
             args.append("-L\(swiftLibPath)")
-            args.append("-Wl,-rpath,\(swiftLibPath)")
+            // `-L` resolves at link time and leaves no trace. The rpath
+            // that used to accompany it named the *build machine's* Xcode:
+            //
+            //   LC_RPATH /Applications/Xcode.app/.../usr/lib/swift/macosx
+            //
+            // A directory the target does not have, and the thing the
+            // macOS contract says the output carries none of (ARO-0093
+            // §macOS, GitLab #602).
+            //
+            // `/usr/lib/swift` replaces it, and is not the same kind of
+            // entry. The back-deployment compatibility shims — currently
+            // `libswiftCompatibilitySpan.dylib` — are referenced as
+            // `@rpath/…` by design, so a binary with no rpath at all
+            // fails to launch with "Library not loaded: @rpath/
+            // libswiftCompatibilitySpan.dylib · no LC_RPATH's found".
+            // This is the path every Swift executable on macOS carries;
+            // `swiftc` emits it, and SwiftPM puts it first in `aro`'s own
+            // load commands. It names an OS directory, so it leaks
+            // nothing about the build machine and — being SIP-protected —
+            // is not a directory anything can plant a dylib in.
+            args.append("-Wl,-rpath,/usr/lib/swift")
 
             // Explicitly link Swift libraries with -l flags
             // These must come after -lARORuntime so the linker can resolve symbols
@@ -621,6 +645,14 @@ public final class CCompiler {
                 // is built `--static-swift-stdlib`. With the archives linked in,
                 // an rpath into the build machine's toolchain is the one thing
                 // standing between the output and running on a host with no Swift.
+                //
+                // `--dynamic` still carries it, deliberately (GitLab #602 asks
+                // for `$ORIGIN` alone). That mode's deployment unit is the
+                // binary *plus* the bundled `.so`s, and the bundle list is
+                // still the stale Swift 5 one (GitLab #604) — dropping the
+                // toolchain path before the bundle is complete would break
+                // `--dynamic` on the build machine too, which is a worse
+                // failure than a leaked path. It goes when #604 lands.
                 if !useStatic {
                     args.append("-Xlinker")
                     args.append("-rpath")
@@ -1111,10 +1143,19 @@ public final class CCompiler {
                         + "linking the static archive instead.\n"
             FileHandle.standardError.write(Data(warning.utf8))
         case (.staticLink, .dynamicLibrary):
-            debugLog("[LINKER] libgit2: no static archive found; linking the shared library. "
-                   + "The binary will carry a libgit2 dynamic dependency. "
-                   + "Run Scripts/build-static-libgit2.sh, or set "
-                   + "\(Libgit2Locator.overrideEnvVar)=/path/to/libgit2.a")
+            // Normal verbosity, not debugLog (GitLab #611). This is the
+            // default link mode failing to keep its own promise: nothing
+            // ships `lib/aro/libgit2.a` yet, so on an installed `aro` this
+            // branch is the *common* case, and the output carries a
+            // libgit2 dylib — a third-party dynamic dependency the
+            // standalone contract says it has none of. A build that
+            // quietly produces a binary the gate would reject teaches the
+            // user nothing until the target machine does.
+            let warning = "[aro build] --static: no static libgit2 found; linking the shared library. "
+                        + "The binary will depend on libgit2 being installed on the target. "
+                        + "Run Scripts/build-static-libgit2.sh, or set "
+                        + "\(Libgit2Locator.overrideEnvVar)=/path/to/libgit2.a\n"
+            FileHandle.standardError.write(Data(warning.utf8))
         case (.staticLink, .staticArchive):
             debugLog("[LINKER] libgit2: linking the static archive")
         }
