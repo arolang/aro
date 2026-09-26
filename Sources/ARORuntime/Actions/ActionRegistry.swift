@@ -3,11 +3,12 @@
 // ARO Runtime - Action Registry
 // ============================================================
 
-#if canImport(FoundationEssentials)
-import FoundationEssentials
-#else
+// Full Foundation, deliberately: the shadowing warning below writes to
+// `FileHandle.standardError`, and `FileHandle` is in the Compat README's
+// "Hard" bucket — it is not in `FoundationEssentials`, so the conditional
+// import compiled on macOS (where Essentials is absent) and failed on Linux.
+// It goes conditional when phase 5 replaces FileHandle, not before.
 import Foundation
-#endif
 import AROParser
 
 /// Global registry that binds action verbs to their implementations
