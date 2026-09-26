@@ -266,6 +266,44 @@ statement does not fail for you (GitLab #835).
 
 Do not use it for production code, it is terribly insecure.
 
+### Caller-Scoped Repositories (ARO-0094)
+
+A repository is application-scoped unless it says otherwise, which is what every
+repository was and still is by default. `Declare` says otherwise:
+
+```aro
+Declare the <catalogue-repository> with { scope: "application" }.
+Declare the <cart-repository>      with { scope: "session" }.
+Declare the <partial-repository>   with { scope: "connection" }.
+```
+
+Handlers do not restate it: `Store the <item> into the <cart-repository>.` is
+the same statement over HTTP, WebSocket and TCP, and writes to the calling
+caller's partition. `session` is an identity (authenticated, survives
+reconnects, revocable); `connection` is a transport lifetime that identifies
+nobody — a TCP peer gets the second until `Attach the <session> to the
+<connection>.` promotes it. **Promotion is irreversible within a connection.**
+
+A caller-scoped repository that cannot resolve its caller **throws** — never the
+application-wide repository, never an empty one. `aro check` reports the
+statically visible cases (a session repository in `Application-Start` or a file
+handler, a connection repository on an HTTP route, conflicting declarations).
+
+The scope value is a **string**: `{ scope: session }` is a variable reference
+and fails. `Declare` and `Attach` are in `ActionRoleCatalog.mustRunForEffect`
+because their argument is an expression, and the executor's expression fast path
+would otherwise bind the value and never run the action.
+
+Sessions are the runtime's: minting (256-bit CSPRNG id, HMAC-signed cookie,
+`HttpOnly`/`Secure`/`SameSite`), validating on every request, refreshing
+`last-seen`, rotating on `Attach`, and evicting on disconnect and expiry.
+Everything after that is ordinary ARO against the application-scoped
+`sessions-repository` and `connections-repository`, so logout is a `Delete`.
+`Configure the <session: secure> with false.` is how a laptop opts out of the
+TLS requirement. The cookie is declared in `openapi.yaml` as
+`securitySchemes: { type: apiKey, in: cookie }`; a cookie scheme is satisfied by
+a *validated session*, not by the cookie's presence.
+
 ### Key Types
 
 **Parser:**
@@ -299,6 +337,11 @@ table and ARO-0004 §11 is generated from it — prefer either over this summary
 `Store`, `Log`, `Send` and `Write` read as exports and declare `.response`. That
 is a known, deliberate inconsistency (GitLab #480, ARO-0004 §2.4), not a typo to
 fix here — roles drive data-flow analysis, so changing one changes behaviour.
+
+The five bullets are hand-picked but not hand-trusted: every name in them is
+checked against the runtime by `python3 Scripts/generate-action-reference.py
+--check`, which CI runs, so this summary cannot drift from the registry the way
+it had (GitLab #846). Add a name only if the runtime agrees it has that role.
 
 ### Statement Execution (ARO-0088)
 
@@ -686,6 +729,9 @@ The Compute action transforms data using built-in operations:
 | `replace` | Substring replacement | `Compute the <out: replace> from <t> with { find: "-", replace: "_" }.` |
 | `html-escape` | Escape `& < > " '` for HTML | `Compute the <safe: html-escape> from <input>.` |
 | `url-encode` / `url-decode` | Percent-encode a query value | `Compute the <enc: url-encode> from <query>.` |
+| `url-resolve` | Resolve a relative URL against a base | `Compute the <abs: url-resolve> from <href> with { base: <page> }.` |
+| `url-defragment` / `url-normalize` | Strip `#frag`; one spelling per address | `Compute the <clean: url-defragment> from <link>.` |
+| `url-parts` | scheme, host, port, path, query, fragment | `Compute the <p: url-parts> from <link>.` |
 | `base64-encode` / `base64-decode` | Standard Base64 | `Compute the <b64: base64-encode> from <creds>.` |
 | `base64url-encode` / `base64url-decode` | URL-safe Base64 (JWTs) | `Compute the <tok: base64url-encode> from <payload>.` |
 | `json-escape` | Escape for a JSON string literal | `Compute the <esc: json-escape> from <text>.` |
@@ -696,6 +742,10 @@ The Compute action transforms data using built-in operations:
 | `unique` | Remove duplicates, first wins | `Compute the <tags: unique> from <all>.` |
 | `random` | Random element, or Int below a bound | `Compute the <pick: random> from <options>.` |
 | `sha256` | SHA-256 hex digest (alias of `hash`) | `Compute the <d: sha256> from <payload>.` |
+| `basename` / `dirname` | Path head and tail | `Compute the <n: basename> from <path>.` |
+| `extension` / `stem` | Type and name, no dot | `Compute the <e: extension> from <path>.` |
+| `absolute` | Resolve `.`/`..` against the working directory | `Compute the <a: absolute> from <path>.` |
+| `path-join` | Join with exactly one separator | `Compute the <p: path-join> from <dir> with <name>.` |
 | `captures` | First regex match, as a record of its groups | `Compute the <p: captures> from <line> by /(?<k>\w+)=(?<v>.*)/.` |
 | `all-captures` | Every match, as a list of those records | `Compute the <ps: all-captures> from <line> by /…/.` |
 | `symmetric-difference` | Elements in exactly one of the two | `Compute the <changed: symmetric-difference> from <before> with <after>.` |
@@ -738,6 +788,19 @@ and `Map the <ns: name> from the <us>.` are the same statement. There is no
 per-element binding, so `with <item> * 0.9` has nothing to range over — it used
 to parse and die on `Undefined variable: item`, and `with 3` was discarded
 silently; both are check-time errors now. Use `for each` to compute per element.
+
+**Path qualifiers are pure functions** (ARO-0036 §9, GitLab #861) — none of
+them touches the filesystem. `extension` has no dot, a dotfile is a name rather
+than an extension, `dirname` of a bare filename is `"."`, and `path-join` uses
+exactly one separator. **An absolute right-hand component does not reset the
+path**: `path-join` of `/uploads` and `/etc/passwd` is `/uploads/etc/passwd`,
+deliberately unlike Python, because the call it exists for is joining a trusted
+directory to an untrusted name.
+
+`Configure the <mode> for the <file: "./run.sh"> with { permissions: "755" }.`
+sets permissions and binds `{ path, permissions, octal, previous }`; octal and
+the symbolic form `Stat` prints are both accepted, so a mode read off one file
+applies to another. `Touch the <m> for the <file: p>.` creates or stamps.
 
 **Regex capture groups** (ARO-0037 §7): the pattern comes from the same
 `by /pattern/flags` clause `Split` uses. `captures` binds the first match's
@@ -982,10 +1045,10 @@ Sources/
 │       └── RuntimeExecutionBridge.swift # Expression evaluation for built code
 └── AROCLI/             # CLI (run, compile, check, build commands)
 
-Examples/               # 115 examples organized by category (run `ls Examples/` for full list)
+Examples/               # 119 examples organized by category (run `ls Examples/` for full list)
 │                       #
 │                       # plan.md is the canonical description of an example:
-│                       # 106 of the 115 have one, and it is the prompt the
+│                       # 110 of the 119 have one, and it is the prompt the
 │                       # example was written from. expected.txt is its
 │                       # executable contract, and test.hint tells the
 │                       # integration harness how (or whether) to run it.
@@ -1029,6 +1092,7 @@ Examples/               # 115 examples organized by category (run `ls Examples/`
 ├── FileWatcher/        # File system monitoring
 ├── FileOperations/     # File I/O (read, write, copy, move)
 ├── FileMetadata/       # File stats and attributes
+├── PathOperations/     # basename/dirname/extension/stem/absolute/path-join, chmod, touch (ARO-0036 §9-10)
 ├── FormatAwareIO/      # Auto-detect JSON, YAML, CSV
 ├── DirectoryReplicator/ # Directory operations
 │
@@ -1153,7 +1217,7 @@ The `Proposals/` directory contains language specifications:
 | **0008 I/O Services** | HTTP, files, sockets, system objects |
 | **0009 Native Compilation** | LLVM, aro build, plugins in binaries |
 | **0010 Advanced Features** | Regex, dates, exec |
-| **0011 HTML Parsing** | Parse action for HTML documents (XML is a sketch) |
+| **0011 HTML Parsing** | Parse action for HTML documents, CSS `select` with `@attr` (XML is a sketch) |
 | **0014 Domain Modeling** | DDD patterns, entities, aggregates |
 | **0015 Testing Framework** | Colocated tests, Given/When/Then |
 | **0016 Interoperability** | External services, Call action, plugins |
@@ -1164,7 +1228,7 @@ The `Proposals/` directory contains language specifications:
 | **0031 Context-Aware Formatting** | Adaptive output for machine/human/developer |
 | **0034 Language Server Protocol** | LSP server, diagnostics, navigation |
 | **0035 Configurable Runtime** | Configure action for timeouts and settings |
-| **0036 Extended File Operations** | Exists, Stat, Make, Copy, Move actions |
+| **0036 Extended File Operations** | Exists, Stat, Make, Touch, Copy, Move, path qualifiers, permissions |
 | **0037 Regex Split** | Split action with regex delimiters, `captures` groups |
 | **0038 List Element Access** | first, last, index, range specifiers |
 | **0040 Format-Aware I/O** | Auto format detection for JSON, YAML, CSV |

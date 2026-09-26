@@ -87,6 +87,7 @@ is put together. 0006 explains why there is no error handling to learn.
 | 91 | [Jupyter Kernel](ARO-0091-jupyter-kernel.md) | `aro repl --json`, native ZMQ kernel, notebook semantics |
 | 92 | [The `aro ask` Assistant](ARO-0092-ask-assistant.md) | Local model, tool registry, approval model, `.context` |
 | 93 | [Standalone Binary Contract](ARO-0093-standalone-binaries.md) | What `aro build` output may depend on, per platform; `--static` / `--dynamic` / `--target` |
+| 94 | [Caller-Scoped Repositories](ARO-0094-caller-scoped-repositories.md) | `session` / `connection` repository scope over HTTP, WebSocket and TCP; session cookies (draft) |
 
 ## Runtime & Compiler Internals
 
@@ -138,10 +139,10 @@ prints the live table, including each action's valid prepositions.
 | Role | Actions |
 |------|---------|
 | REQUEST | Clone, Exists, Extract, List, ParseDispatch, Probe, Prompt, Pull, Read, Receive, Request, Retrieve, Select, Stat, Stream |
-| OWN | Accept, Assert, Call, Clear, Compare, Compute, Configure, Create, Delete, Execute, Filter, GitCheckout, Given, Group, Include, Join, Map, Merge, ParseHtml, Reduce, Reverse, Show, Sleep, Sort, Split, Stage, Then, Transform, Update, Validate, When |
+| OWN | Accept, Assert, Attach, Call, Clear, Compare, Compute, Configure, Create, Declare, Delete, Execute, Filter, GitCheckout, Given, Group, Include, Join, Map, Merge, ParseHtml, Reduce, Reverse, Show, Sleep, Sort, Split, Stage, Then, Transform, Update, Validate, When |
 | RESPONSE | Append, Broadcast, Log, Notify, Render, Repaint, Return, Send, Store, Throw, Write |
 | EXPORT | Emit, GitCommit, Publish, Push, Schedule, Tag |
-| SERVER | Close, Connect, Copy, Listen, Make, Move, Start, Stop, WaitForEvents |
+| SERVER | Close, Connect, Copy, Listen, Make, Move, Start, Stop, Touch, WaitForEvents |
 
 <!-- END GENERATED ROLE SUMMARY -->
 

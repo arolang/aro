@@ -943,7 +943,7 @@ public final class Parser {
     /// Check if the token could start an expression
     private func isExpressionStart(_ token: Token) -> Bool {
         switch token.kind {
-        case .stringLiteral, .intLiteral, .floatLiteral, .true, .false, .nil, .null:
+        case .stringLiteral, .intLiteral, .floatLiteral, .true, .false, .nil:
             return true
         case .leftAngle, .leftBracket, .leftBrace, .leftParen:
             return true
@@ -979,7 +979,7 @@ public final class Parser {
         // 4. Variable reference (without article): <Log> <data>
         //    Note: Standard syntax has article: <Log> the <result>
         switch token.kind {
-        case .stringLiteral, .intLiteral, .floatLiteral, .true, .false, .nil, .null:
+        case .stringLiteral, .intLiteral, .floatLiteral, .true, .false, .nil:
             return true
         case .leftBrace, .leftBracket:
             return true
@@ -1121,7 +1121,7 @@ public final class Parser {
     /// Check if the token is a literal value
     private func isLiteralToken(_ token: Token) -> Bool {
         switch token.kind {
-        case .stringLiteral, .intLiteral, .floatLiteral, .regexLiteral, .true, .false, .nil, .null:
+        case .stringLiteral, .intLiteral, .floatLiteral, .regexLiteral, .true, .false, .nil:
             return true
         default:
             return false
@@ -1400,7 +1400,7 @@ public final class Parser {
         case .false:
             advance()
             return .boolean(false)
-        case .nil, .null:
+        case .nil:
             advance()
             return .null
         case .leftBracket:
@@ -2220,16 +2220,38 @@ public final class Parser {
     /// Parses space-separated compound identifiers as a single string
     /// Each compound identifier can contain hyphens (e.g., "Application-Start Entry Point")
     /// Also supports angle bracket suffixes for filters (e.g., "status StateObserver<draft_to_placed>")
+    ///
+    /// **Every word is a word here.** This runs only between `(` and `)`, over
+    /// a feature set's name and its business activity, and both are prose —
+    /// the one place in ARO where the author names their own domain. A
+    /// keyword's reserved meaning belongs where a statement can start, and no
+    /// statement can start inside the header.
+    ///
+    /// It used to consult `isIdentifierLike`, an allowlist of keywords judged
+    /// acceptable as names. That list could only ever be extended one
+    /// bug-report at a time: `guard` was added for *Access Guard* (GitLab
+    /// #584), and `(Application-Start: Env Require)` still failed with
+    /// `Expected ')', but got the keyword 'Require'` — as did *Order Each
+    /// Item*, *Parallel Work Queue* and *Break Room Booking* (GitLab #855).
+    /// Worse, the failed header left the file with no entry point, so the
+    /// author was also told their application had no `Application-Start` when
+    /// it plainly did, four words earlier.
+    ///
+    /// `isWordShaped` is decided on the lexeme rather than the kind precisely
+    /// so it cannot go stale as keywords are added. The sequence still ends at
+    /// `:` or `)`, which are punctuation and so never word-shaped, and
+    /// `isIdentifierLike` is untouched for the places that genuinely need a
+    /// narrow answer.
     private func parseIdentifierSequence() throws -> String {
         var parts: [String] = []
 
-        while peek().kind.isIdentifierLike {
+        while peek().isWordShaped {
             // Parse compound identifier (handles hyphens)
             var compound = advance().lexeme
             while check(.hyphen) {
                 advance()
                 compound += "-"
-                if peek().kind.isIdentifierLike {
+                if peek().isWordShaped {
                     compound += advance().lexeme
                 } else {
                     // Put back the hyphen conceptually by breaking
@@ -2524,7 +2546,7 @@ extension Parser {
             advance()
             return LiteralExpression(value: .boolean(false), span: token.span)
 
-        case .nil, .null:
+        case .nil:
             advance()
             return LiteralExpression(value: .null, span: token.span)
 
@@ -2788,7 +2810,7 @@ extension Parser {
             if actualOp == .is || actualOp == .isNot {
                 // Check if next token is a boolean literal or nil
                 switch peek().kind {
-                case .true, .false, .nil, .null:
+                case .true, .false, .nil:
                     // Treat as equality comparison: <expr> == true/false/nil
                     let right = try parsePrefix()
                     let span = left.span.merged(with: right.span)

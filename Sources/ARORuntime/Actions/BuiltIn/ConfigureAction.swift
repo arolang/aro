@@ -161,6 +161,70 @@ public enum ConfigurableSettings {
         return nil
     }
 
+    /// Whether the statement configures a file — `Configure the <r> for the
+    /// <file: "./run.sh"> with { permissions: "755" }.` (ARO-0036 §10,
+    /// GitLab #861). Reaches the file service, so it needs `await`.
+    ///
+    /// The path is the *object*, matching `Stat`, `Exists` and `Delete`, and
+    /// not the result — which is what keeps this out of the way of
+    /// `Configure the <category: key>`, where the category is the result.
+    static func isFileSetting(object: ObjectDescriptor) -> Bool {
+        (object.base == "file" || object.base == "directory") && !object.specifiers.isEmpty
+    }
+
+    /// `Configure the <mode> for the <file: "./run.sh"> with { permissions: "755" }.`
+    ///
+    /// Binds `{ path, permissions, octal, previous }` — the previous mode
+    /// because a chmod cannot be read back once it has happened, and a program
+    /// that changes a mode usually wants to report what it changed.
+    static func applyFileSetting(
+        result: ResultDescriptor,
+        object: ObjectDescriptor,
+        context: ExecutionContext
+    ) async throws -> any Sendable {
+        let path = try context.resolveString(
+            base: object.base,
+            specifiers: object.specifiers,
+            excluding: ["file", "directory"],
+            field: "a file or directory path",
+            action: "Configure"
+        )
+
+        let settings = context.resolveAny("_with_") ?? context.resolveAny("_literal_")
+        guard let fields = settings as? [String: any Sendable] else {
+            throw ActionError.missingRequiredField(
+                field: "with { permissions: \"755\" }", action: "Configure the <file: …>")
+        }
+        guard let raw = fields["permissions"] ?? fields["mode"] else {
+            let known = fields.keys.sorted().joined(separator: ", ")
+            throw ActionError.invalidInput(
+                "Configure the <\(object.base): …>: the only file setting is 'permissions'",
+                received: known.isEmpty ? "{}" : known)
+        }
+        let text = raw as? String ?? String(describing: raw)
+        guard let mode = FileMode.parse(text) else {
+            throw ActionError.invalidInput(
+                "Configure the <\(object.base): …> with { permissions: … }: \(FileMode.expected)",
+                received: text)
+        }
+
+        guard let fileService = context.service(FileSystemService.self) else {
+            throw ActionError.missingService("FileSystemService")
+        }
+        let previous = try await fileService.setPermissions(path: path, mode: mode)
+
+        var record: [String: any Sendable] = [
+            "path": path,
+            "permissions": mode.symbolic,
+            "octal": mode.octal
+        ]
+        if let previous {
+            record["previous"] = previous.symbolic
+        }
+        context.bind(result.base, value: record, allowRebind: true)
+        return record
+    }
+
     /// `Configure the <application: concurrency> with 8.` and
     /// `Configure the <http-client: rate> with "10/s".` (ARO-0088 §10a,
     /// GitLab #862).
@@ -201,6 +265,79 @@ public enum ConfigurableSettings {
         }
 
         return try applyLimit(category: category, key: key, raw: value)
+    }
+
+    /// `Configure the <session> with { idle: "30m", absolute: "12h",
+    ///  cookie: "aro_session", same-site: "Strict", secure: false }.`
+    /// (ARO-0094 §8.2)
+    ///
+    /// Every field is optional and anything omitted keeps its default, which
+    /// is the conservative one: a 30-minute idle window, a 12-hour ceiling,
+    /// `SameSite=Lax`, and TLS required. `secure: false` is the one that has
+    /// to be written out, because it is the one that is only ever right on a
+    /// developer's machine.
+    static func applySessionSetting(key: String?,
+                                    object: ObjectDescriptor,
+                                    context: ExecutionContext) async throws -> any Sendable {
+        let raw = context.resolveAny("_with_")
+            ?? context.resolveAny("_literal_")
+            ?? context.resolveAny(object.base)
+
+        // One setting at a time, the way every other Configure reads
+        // (`Configure the <application: concurrency> with 4.`), or the whole
+        // policy in one object when that is less to write.
+        let fields: [String: any Sendable]
+        if let key {
+            fields = [key: raw]
+        } else if let object = raw as? [String: any Sendable] {
+            fields = object
+        } else {
+            throw ActionError.missingRequiredField(
+                field: "with { idle, absolute, cookie, same-site, secure, origins }",
+                action: "Configure the <session>")
+        }
+
+        let known = ["idle", "absolute", "cookie", "same-site", "sameSite", "secure", "origins"]
+        for name in fields.keys where !known.contains(name) {
+            throw ActionError.invalidInput(
+                "Configure the <session>: '\(name)' is not a session setting "
+                + "(idle, absolute, cookie, same-site, secure, origins)",
+                received: name)
+        }
+
+        var policy = await SessionService.shared.currentPolicy()
+        if let name = fields["cookie"] as? String, !name.isEmpty { policy.cookieName = name }
+        if let idle = duration(from: fields["idle"]) { policy.idleTimeout = idle }
+        if let absolute = duration(from: fields["absolute"]) { policy.absoluteTimeout = absolute }
+        if let sameSite = fields["same-site"] as? String ?? fields["sameSite"] as? String {
+            policy.sameSite = sameSite
+        }
+        if let secure = fields["secure"] as? Bool { policy.requiresSecureTransport = secure }
+        if let origins = fields["origins"] as? [any Sendable] {
+            policy.allowedOrigins = origins.compactMap { $0 as? String }
+        }
+        await SessionService.shared.configure(policy)
+
+        return ["cookie": policy.cookieName,
+                "idle": policy.idleTimeout,
+                "absolute": policy.absoluteTimeout,
+                "same-site": policy.sameSite,
+                "secure": policy.requiresSecureTransport] as [String: any Sendable]
+    }
+
+    /// Seconds from a number, or from `"30m"` / `"12h"` / `"7d"`.
+    private static func duration(from raw: (any Sendable)?) -> TimeInterval? {
+        if let seconds = raw as? Int { return TimeInterval(seconds) }
+        if let seconds = raw as? Double { return seconds }
+        guard let text = (raw as? String)?.trimmingCharacters(in: .whitespaces), !text.isEmpty else {
+            return nil
+        }
+        let units: [Character: TimeInterval] = ["s": 1, "m": 60, "h": 3600, "d": 86400]
+        if let unit = text.last, let multiplier = units[unit],
+           let value = Double(text.dropLast()) {
+            return value * multiplier
+        }
+        return Double(text)
     }
 
     /// Apply one limit. `nil` when `key` names no setting in `category`.
@@ -374,10 +511,12 @@ public struct ConfigureAction: SynchronousAction {
     ) throws -> any Sendable {
         try validatePreposition(object.preposition)
 
-        // Repository configuration reaches storage, which is an actor; so
-        // does store write-back, which reaches the flush service.
+        // Repository configuration reaches storage, which is an actor; store
+        // write-back reaches the flush service, and a file permission change
+        // reaches the file service. All three need `await`.
         if ConfigurableSettings.isRepositorySetting(result: result)
-            || ConfigurableSettings.isStoreSetting(result: result) {
+            || ConfigurableSettings.isStoreSetting(result: result)
+            || ConfigurableSettings.isFileSetting(object: object) {
             throw NeedsAsyncExecution()
         }
 
@@ -404,6 +543,11 @@ public struct ConfigureAction: SynchronousAction {
         // Decided before the synchronous body runs rather than by letting it
         // throw `NeedsAsyncExecution` and starting over — the sync path is
         // still the one the compiled runtime takes directly.
+        if ConfigurableSettings.isFileSetting(object: object) {
+            try validatePreposition(object.preposition)
+            return try await ConfigurableSettings.applyFileSetting(
+                result: result, object: object, context: context)
+        }
         if ConfigurableSettings.isRepositorySetting(result: result) {
             try validatePreposition(object.preposition)
             return try await ConfigurableSettings.applyRepositorySetting(
@@ -413,6 +557,11 @@ public struct ConfigureAction: SynchronousAction {
             try validatePreposition(object.preposition)
             return try await ConfigurableSettings.applyStoreSetting(
                 result: result, object: object, context: context)
+        }
+        if result.base == "session" {
+            try validatePreposition(object.preposition)
+            return try await ConfigurableSettings.applySessionSetting(
+                key: result.specifiers.first, object: object, context: context)
         }
         return try executeSynchronously(result: result, object: object, context: context)
     }

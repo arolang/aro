@@ -860,17 +860,11 @@ public final class FeatureSetExecutor: Sendable {
     /// Extra sentence appended to a statement-shaped error when the
     /// statement alone can't convey what went wrong (GitLab #486).
     private static func statementHint(for error: any Error) -> String? {
-        // A file-system failure is the second exception (GitLab #493): the
-        // statement `Delete the <gone> from "./f.txt"` reads fine, but only
-        // the underlying error says *why* it failed — the path is missing,
-        // not merely undeletable. Same for read/copy/move on missing paths.
-        if let fsError = error as? FileSystemError {
-            return fsError.description
-        }
-        guard let actionError = error as? ActionError,
-              case .unknownComputation = actionError
-        else { return nil }
-        return actionError.description
+        // The allowlist lives on `AROError` so the compiled bridge applies the
+        // same one — the two paths were separate, and only this one carried a
+        // hint, so `aro run` explained an unresolvable repository scope and
+        // `aro build` did not.
+        AROError.curatedHint(for: error)
     }
 
     /// Force everything still outstanding and rethrow the first failure.
@@ -1494,7 +1488,11 @@ public final class FeatureSetExecutor: Sendable {
                 // Execute loop body in iteration context
                 for bodyStatement in loop.body {
                     try await executeStatement(bodyStatement, context: iterationContext)
-                    if iterationContext.getResponse() != nil {
+                    if let response = iterationContext.getResponse() {
+                        // See `executeForEachLazy`: ending the loop is not
+                        // ending the feature set unless the response travels
+                        // with it (GitLab #665).
+                        context.setResponse(response)
                         return
                     }
                 }
@@ -1529,7 +1527,13 @@ public final class FeatureSetExecutor: Sendable {
 
             for bodyStatement in loop.body {
                 try await executeStatement(bodyStatement, context: iterationContext)
-                if iterationContext.getResponse() != nil {
+                if let response = iterationContext.getResponse() {
+                    // The response has to reach the FEATURE SET, not just end
+                    // the loop (GitLab #665). An iteration context is a plain
+                    // child, not a statement scope, so `setResponse` stored it
+                    // on the child and `getResponse` never propagated it — the
+                    // loop stopped and the statements after it ran anyway.
+                    context.setResponse(response)
                     return
                 }
             }
