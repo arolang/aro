@@ -316,7 +316,8 @@ struct CompilationStrategy: Sendable {
             if request.verbose {
                 print("Bundling Swift runtime libraries into \(bundleDir.path)...")
             }
-            let copied = bundleSwiftRuntimeSOs(into: bundleDir, verbose: request.verbose)
+            let copied = bundleSwiftRuntimeSOs(
+                for: request.binaryPath, into: bundleDir, verbose: request.verbose)
             if request.verbose {
                 print("  \(copied) Swift/Foundation .so files copied")
             }
@@ -549,58 +550,104 @@ struct CompilationStrategy: Sendable {
     /// Used by `--dynamic` mode so the produced binary plus the `.so`s next to
     /// it form a self-contained deployment unit — no system Swift install
     /// needed on the target.
-    private func bundleSwiftRuntimeSOs(into destination: URL, verbose: Bool) -> Int {
-        // The same list the linker pulled in. Suffix .so.5 / .so.6 etc. is
-        // resolved by also copying the unversioned symlink target.
-        let names = [
-            "libswiftCore",
-            "libswift_Concurrency",
-            "libswiftGlibc",
-            "libswiftDispatch",
-            "libBlocksRuntime",
-            "libswift_StringProcessing",
-            "libswift_RegexParser",
-            "libswiftSwiftOnoneSupport",
-            "libFoundation",
-            "libFoundationEssentials",
-            "libFoundationNetworking",
-            "libdispatch",
-            "libicudataswift",
-            "libicui18nswift",
-            "libicuucswift",
-        ]
+    private func bundleSwiftRuntimeSOs(
+        for binary: URL, into destination: URL, verbose: Bool
+    ) -> Int {
+        // Derived from the binary, not from a list (GitLab #604).
+        //
+        // This used to copy 15 hard-coded names. Three of them
+        // (`libicudataswift`, `libicui18nswift`, `libicuucswift`) do not
+        // exist in `swift:6.3-jammy` at all — they are Swift 5 spellings — and
+        // the list missed `lib_FoundationICU.so`,
+        // `libFoundationInternationalization.so`, `libFoundationXML.so`,
+        // `libswiftSynchronization.so`, `libswiftObservation.so` and
+        // `libswiftRegexBuilder.so`. `libgit2.so` was never copied either,
+        // while `--dynamic` *prefers* the host's.
+        //
+        // So the bundle did not run on a host without Swift, which is the one
+        // thing `--dynamic` is sold for. A list maintained by hand against a
+        // toolchain that keeps changing is the wrong shape: ask the binary
+        // what it actually needs.
+        //
+        // Everything `ldd` resolves is considered, and anything resolving
+        // inside the Swift lib directory is copied, plus libgit2 wherever it
+        // lives. The C library and its friends are deliberately left behind:
+        // they are the host contract `--dynamic` keeps, and copying a libc
+        // next to a binary is how you get two of them.
+        guard let needed = resolvedSharedLibraries(of: binary, verbose: verbose) else {
+            FileHandle.standardError.write(Data(
+                "[bundle] could not read \(binary.lastPathComponent)'s dynamic dependencies; nothing bundled\n".utf8))
+            return 0
+        }
         guard let swiftLibPath = findSwiftLibPath() else {
             FileHandle.standardError.write(Data("[bundle] swift lib path not found; skipping\n".utf8))
             return 0
         }
+
+        let swiftRoot = URL(fileURLWithPath: swiftLibPath).resolvingSymlinksInPath().path
         let fm = FileManager.default
         var copied = 0
-        let dirContents = (try? fm.contentsOfDirectory(atPath: swiftLibPath)) ?? []
-        for name in names {
-            // Match libfoo.so, libfoo.so.X, libfoo.so.X.Y to handle versioned
-            // SONAMEs the runtime loader expects.
-            let candidates = dirContents.filter { $0.hasPrefix("\(name).so") }
-            for entry in candidates {
-                let src = URL(fileURLWithPath: swiftLibPath).appendingPathComponent(entry)
-                let dst = destination.appendingPathComponent(entry)
-                try? fm.removeItem(at: dst)
-                do {
-                    // Resolve symlinks so the destination has the actual file,
-                    // not a dangling link into /usr/share/swift.
-                    let resolved = src.resolvingSymlinksInPath()
-                    try fm.copyItem(at: resolved, to: dst)
-                    copied += 1
-                    if verbose {
-                        print("    \(entry)")
-                    }
-                } catch {
-                    if verbose {
-                        print("    (skip) \(entry): \(error.localizedDescription)")
-                    }
+
+        for path in needed {
+            let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            let isSwift = resolved.path.hasPrefix(swiftRoot)
+            let isGit2 = name.hasPrefix("libgit2.so")
+            guard isSwift || isGit2 else { continue }
+
+            // Copy under the SONAME the loader will ask for, with the real
+            // file behind it — a symlink into /usr/share/swift is exactly
+            // the dependency this bundle exists to remove.
+            let dst = destination.appendingPathComponent(name)
+            try? fm.removeItem(at: dst)
+            do {
+                try fm.copyItem(at: resolved, to: dst)
+                copied += 1
+                if verbose { print("    \(name)") }
+            } catch {
+                if verbose {
+                    print("    (skip) \(name): \(error.localizedDescription)")
                 }
             }
         }
         return copied
+    }
+
+    /// Every shared library `binary` resolves to, via `ldd`.
+    ///
+    /// Returns nil when `ldd` cannot be run or says nothing useful, so the
+    /// caller can report that rather than silently bundling an empty set —
+    /// the failure this replaces was precisely a bundle that looked like it
+    /// had worked.
+    private func resolvedSharedLibraries(of binary: URL, verbose: Bool) -> [String]? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["ldd", binary.path]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()
+        do {
+            try process.run()
+        } catch {
+            if verbose { print("    (ldd unavailable: \(error.localizedDescription))") }
+            return nil
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              let text = String(data: data, encoding: .utf8) else { return nil }
+
+        // `        libswiftCore.so => /usr/lib/swift/linux/libswiftCore.so (0x…)`
+        var paths: [String] = []
+        for line in text.split(separator: "\n") {
+            guard let arrow = line.range(of: "=> ") else { continue }
+            let after = line[arrow.upperBound...]
+            guard let open = after.firstIndex(of: "(") else { continue }
+            let path = after[..<open].trimmingCharacters(in: .whitespaces)
+            guard !path.isEmpty, path != "not found" else { continue }
+            paths.append(path)
+        }
+        return paths.isEmpty ? nil : paths
     }
 
     /// Locate the Swift dynamic library directory the same way the linker does.

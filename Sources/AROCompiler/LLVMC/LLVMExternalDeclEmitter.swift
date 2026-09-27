@@ -40,6 +40,7 @@ public final class LLVMExternalDeclEmitter {
     private var _contextPrintError: Function?
     private var _contextDrainDeferred: Function?
     private var _setBuildLinkMode: Function?
+    private var _registerFeatureSet: Function?
     private var _loadPrecompiledPlugins: Function?
     private var _setEmbeddedOpenapi: Function?
     private var _httpSetBodyPolicy: Function?
@@ -278,6 +279,17 @@ public final class LLVMExternalDeclEmitter {
         _setBuildLinkMode = ctx.module.declareFunction(
             "aro_set_build_link_mode",
             types.voidFunctionType(parameters: [ptr])
+        )
+
+        // void @aro_register_feature_set(i8* operationId, i8* function)
+        //
+        // Route dispatch used to resolve the entry point with
+        // `dlsym(dlopen(nil), "aro_fs_<opId>")`, which returns NULL in a
+        // fully static binary — no dynamic symbol table — so every route
+        // 500'd (GitLab #607). `main` registers them by name instead.
+        _registerFeatureSet = ctx.module.declareFunction(
+            "aro_register_feature_set",
+            types.voidFunctionType(parameters: [ptr, ptr])
         )
 
         // i32 @aro_load_precompiled_plugins()
@@ -629,6 +641,7 @@ public final class LLVMExternalDeclEmitter {
     public var contextPrintError: Function { _contextPrintError! }
     public var contextDrainDeferred: Function { _contextDrainDeferred! }
     public var setBuildLinkMode: Function { _setBuildLinkMode! }
+    public var registerFeatureSet: Function { _registerFeatureSet! }
     public var loadPrecompiledPlugins: Function { _loadPrecompiledPlugins! }
     public var setEmbeddedOpenapi: Function { _setEmbeddedOpenapi! }
     public var httpSetBodyPolicy: Function { _httpSetBodyPolicy! }

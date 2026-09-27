@@ -98,7 +98,14 @@ FAILURES=0
 
 # Libraries this epic removed. Any of them reappearing is a
 # regression whatever else the binary depends on.
-FORBIDDEN="libgit2 libxml2"
+#
+# libssl/libcrypto joined the list with GitLab #612: the Linux static
+# libgit2 used to be built `USE_HTTPS=OpenSSL`, which made the "static"
+# archive need two .so files the Static Linux SDK does not ship and whose
+# sonames differ across distributions. It is built `USE_HTTPS=OFF` now, and
+# this is what keeps it that way — the previous arrangement passed the gate
+# precisely because the gate did not look for them.
+FORBIDDEN="libgit2 libxml2 libssl libcrypto"
 
 # Search paths baked into the binary (GitLab #602).
 #

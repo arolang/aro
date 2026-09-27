@@ -132,6 +132,11 @@ jobs:
           fi
           COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
           BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          # GitLab #624: the Swift that builds libARORuntime.a is the only
+          # toolchain it can safely be linked against on Linux, so record it.
+          # Named ARO_ to avoid shadowing the workflow-level SWIFT_VERSION.
+          ARO_SWIFT_VERSION=$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9.]*\).*/\1/p' | head -1)
+          ARO_SWIFT_VERSION=${ARO_SWIFT_VERSION:-unknown}
 
           cat > Sources/AROVersion/Version.swift << 'EOF'
           // ============================================================
@@ -151,6 +156,9 @@ jobs:
 
               /// Build date in ISO 8601 format (embedded at build time)
               public static let buildDate: String = "BUILD_DATE_PLACEHOLDER"
+
+              /// Swift toolchain libARORuntime.a was compiled with (GitLab #624)
+              public static let swiftVersion: String = "SWIFT_VERSION_PLACEHOLDER"
 
               /// Whether this is a release build
               public static let isRelease: Bool = {
@@ -173,6 +181,7 @@ jobs:
           sed -i "s|VERSION_PLACEHOLDER|$VERSION|g" Sources/AROVersion/Version.swift
           sed -i "s|COMMIT_PLACEHOLDER|$COMMIT|g" Sources/AROVersion/Version.swift
           sed -i "s|BUILD_DATE_PLACEHOLDER|$BUILD_DATE|g" Sources/AROVersion/Version.swift
+          sed -i "s|SWIFT_VERSION_PLACEHOLDER|$ARO_SWIFT_VERSION|g" Sources/AROVersion/Version.swift
 
           echo "Generated version file with:"
           echo "  Version: $VERSION"
@@ -284,6 +293,11 @@ jobs:
           fi
           COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
           BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          # GitLab #624: the Swift that builds libARORuntime.a is the only
+          # toolchain it can safely be linked against on Linux, so record it.
+          # Named ARO_ to avoid shadowing the workflow-level SWIFT_VERSION.
+          ARO_SWIFT_VERSION=$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9.]*\).*/\1/p' | head -1)
+          ARO_SWIFT_VERSION=${ARO_SWIFT_VERSION:-unknown}
 
           cat > Sources/AROVersion/Version.swift << 'EOF'
           // ============================================================
@@ -303,6 +317,9 @@ jobs:
 
               /// Build date in ISO 8601 format (embedded at build time)
               public static let buildDate: String = "BUILD_DATE_PLACEHOLDER"
+
+              /// Swift toolchain libARORuntime.a was compiled with (GitLab #624)
+              public static let swiftVersion: String = "SWIFT_VERSION_PLACEHOLDER"
 
               /// Whether this is a release build
               public static let isRelease: Bool = {
@@ -325,6 +342,7 @@ jobs:
           sed -i '' "s|VERSION_PLACEHOLDER|$VERSION|g" Sources/AROVersion/Version.swift
           sed -i '' "s|COMMIT_PLACEHOLDER|$COMMIT|g" Sources/AROVersion/Version.swift
           sed -i '' "s|BUILD_DATE_PLACEHOLDER|$BUILD_DATE|g" Sources/AROVersion/Version.swift
+          sed -i '' "s|SWIFT_VERSION_PLACEHOLDER|$ARO_SWIFT_VERSION|g" Sources/AROVersion/Version.swift
 
           echo "Generated version file with:"
           echo "  Version: $VERSION"
@@ -542,6 +560,11 @@ jobs:
           fi
           COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
           BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          # GitLab #624: the Swift that builds libARORuntime.a is the only
+          # toolchain it can safely be linked against on Linux, so record it.
+          # Named ARO_ to avoid shadowing the workflow-level SWIFT_VERSION.
+          ARO_SWIFT_VERSION=$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9.]*\).*/\1/p' | head -1)
+          ARO_SWIFT_VERSION=${ARO_SWIFT_VERSION:-unknown}
           echo "ARO_VERSION=$VERSION" >> "$GITHUB_ENV"
           cat > Sources/AROVersion/Version.swift << EOF
           import Foundation
@@ -549,6 +572,7 @@ jobs:
               public static let version: String = "$VERSION"
               public static let commit: String = "$COMMIT"
               public static let buildDate: String = "$BUILD_DATE"
+              public static let swiftVersion: String = "$ARO_SWIFT_VERSION"
               public static let isRelease: Bool = { !version.contains("-dirty") && !version.hasPrefix("dev") }()
               public static var fullVersion: String { "\(version) (\(commit)) built on \(buildDate)" }
               public static var shortVersion: String { version }
@@ -952,6 +976,11 @@ jobs:
           fi
           COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
           BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          # GitLab #624: the Swift that builds libARORuntime.a is the only
+          # toolchain it can safely be linked against on Linux, so record it.
+          # Named ARO_ to avoid shadowing the workflow-level SWIFT_VERSION.
+          ARO_SWIFT_VERSION=$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9.]*\).*/\1/p' | head -1)
+          ARO_SWIFT_VERSION=${ARO_SWIFT_VERSION:-unknown}
 
           cat > Sources/AROVersion/Version.swift << 'EOF'
           // ============================================================
@@ -971,6 +1000,9 @@ jobs:
 
               /// Build date in ISO 8601 format (embedded at build time)
               public static let buildDate: String = "BUILD_DATE_PLACEHOLDER"
+
+              /// Swift toolchain libARORuntime.a was compiled with (GitLab #624)
+              public static let swiftVersion: String = "SWIFT_VERSION_PLACEHOLDER"
 
               /// Whether this is a release build
               public static let isRelease: Bool = {
@@ -993,6 +1025,7 @@ jobs:
           sed -i "s|VERSION_PLACEHOLDER|$VERSION|g" Sources/AROVersion/Version.swift
           sed -i "s|COMMIT_PLACEHOLDER|$COMMIT|g" Sources/AROVersion/Version.swift
           sed -i "s|BUILD_DATE_PLACEHOLDER|$BUILD_DATE|g" Sources/AROVersion/Version.swift
+          sed -i "s|SWIFT_VERSION_PLACEHOLDER|$ARO_SWIFT_VERSION|g" Sources/AROVersion/Version.swift
 
           echo "Generated version file with:"
           echo "  Version: $VERSION"

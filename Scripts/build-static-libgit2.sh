@@ -57,10 +57,23 @@ done
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PREFIX="${PREFIX:-$REPO_ROOT/Vendor/libgit2}"
 
-# Match whatever the headers in Sources/Clibgit2 were built against
-# when we can; a mismatched ABI is worse than a dynamic dependency.
+# Pinned, not discovered (GitLab #611).
+#
+# This used to be `pkg-config --modversion libgit2` — the version of
+# whatever the *host* happened to have installed — falling back to 1.9.6.
+# So the archive shipped in a release depended on the build machine, and
+# two CI runners with different libgit2 packages produced two different
+# ARO releases. That is the opposite of what vendoring is for.
+#
+# `Sources/Clibgit2` is a shim over the system `git2.h`, so nothing in the
+# tree pins the ABI on its behalf; this line is the pin. Bump it
+# deliberately, having checked the release notes, rather than by upgrading
+# a laptop.
+#
+# `--version` still overrides, for exactly that deliberate bump.
+LIBGIT2_PINNED_VERSION="1.9.7"
 if [ -z "$VERSION" ]; then
-  VERSION="$(pkg-config --modversion libgit2 2>/dev/null || echo "1.9.6")"
+  VERSION="$LIBGIT2_PINNED_VERSION"
 fi
 
 command -v cmake >/dev/null || { echo "error: cmake is required" >&2; exit 1; }
@@ -93,7 +106,23 @@ SRC="$WORK/libgit2-${VERSION}"
 
 case "$(uname -s)" in
   Darwin) TLS_BACKEND="SecureTransport" ;;
-  *)      TLS_BACKEND="OpenSSL" ;;
+  # Linux: no TLS backend at all (GitLab #612).
+  #
+  # `USE_HTTPS=OpenSSL` made the "static" archive need libssl.so and
+  # libcrypto.so — which the `standalone` profile forbids, which the Swift
+  # Static Linux SDK does not ship, and whose sonames differ across
+  # distributions (libssl.so.3 vs .1.1). An archive that is not
+  # self-contained is the same failure this script exists to avoid, just
+  # less obvious than the dynamic libgit2 it replaces.
+  #
+  # SecureTransport on Darwin is fine: it is part of the OS, which is
+  # exactly the macOS contract (ARO-0093 §macOS).
+  #
+  # What this costs: libgit2 cannot itself speak HTTPS on Linux, so
+  # `Clone` and `Fetch` over https:// fall back to the `git` CLI — which
+  # `Push` and `Pull` already require, so it is a boundary the Git actions
+  # already live with rather than a new one.
+  *)      TLS_BACKEND="OFF" ;;
 esac
 
 echo "==> configuring (TLS: $TLS_BACKEND)"

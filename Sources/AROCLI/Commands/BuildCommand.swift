@@ -351,9 +351,29 @@ struct BuildCommand: AsyncParsableCommand {
         let templatesJSON = BuildAssetCollector.templatesJSON(rootPath: appConfig.rootPath, verbose: verbose)
 
         #if os(Windows)
-        print("Error: Native compilation is not yet supported on Windows.")
-        print("The 'aro build' command requires LLVM which is not available on Windows.")
-        print("Use 'aro run' to execute ARO programs in interpreter mode instead.")
+        // `aro build` does not exist on Windows (GitLab #613).
+        //
+        // `CompilationStrategy` is wrapped in `#if !os(Windows)` because it
+        // depends on `AROCompiler`, which needs LLVM. So the Windows link
+        // path in `Linker.swift` and all of `WindowsCRT.swift` are
+        // unreachable, and `--static` / `--dynamic` / `--target` are parsed
+        // and discarded here rather than meaning anything.
+        //
+        // Said plainly, because the flags being accepted is what makes this
+        // confusing: a Windows user can write `aro build --static` and get
+        // an error that talks about LLVM, with no hint that the flag would
+        // have been ignored even if the command had run.
+        FileHandle.standardError.write(Data("""
+            Error: `aro build` is not available on Windows.
+
+            Native compilation needs LLVM, which this build does not link on             Windows, so no binary can be produced — and --static, --dynamic             and --target have no effect here.
+
+            Use `aro run` to execute the application in the interpreter,             which is fully supported on Windows.
+
+            Tracked as GitLab #613; ARO-0093 §Windows records what the
+            target needs.
+
+            """.utf8))
         throw ExitCode.failure
         #else
         // Hand the native-compilation pipeline to CompilationStrategy (#354):

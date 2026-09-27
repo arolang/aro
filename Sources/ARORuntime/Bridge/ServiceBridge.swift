@@ -1074,6 +1074,32 @@ private func convertAnyToSendable(_ value: Any) -> any Sendable {
 /// Sendable-safety: see "Compiled-binary bootstrap registries" note above.
 nonisolated(unsafe) public var httpRouteHandlers: [String: (UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?] = [:]
 
+/// Register a compiled feature set under its operationId (GitLab #607).
+///
+/// Route dispatch used to resolve the entry point with
+/// `dlsym(dlopen(nil, RTLD_NOW), "aro_fs_<opId>")`. A fully static binary has
+/// no dynamic symbol table, so `dlsym` returns NULL and **every route 500s** —
+/// the thing `--static` exists to produce was the thing that could not serve.
+/// It also forced `-rdynamic` onto the link line, which exports every symbol
+/// and defeats `--gc-sections`.
+///
+/// The generated `main` now calls this once per feature set during bootstrap,
+/// the same phase that registers plugins and event handlers, so the table is
+/// complete before the accept loop starts. Sendable-safety: see the
+/// "Compiled-binary bootstrap registries" note above — written during
+/// single-threaded bootstrap, read-only thereafter.
+@_cdecl("aro_register_feature_set")
+public func aro_register_feature_set(
+    _ operationId: UnsafePointer<CChar>?,
+    _ function: UnsafeMutableRawPointer?
+) {
+    guard let operationId, let function else { return }
+    let opId = String(cString: operationId)
+    typealias FSFunction = @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?
+    let fn = unsafeBitCast(function, to: FSFunction.self)
+    httpRouteHandlers[opId] = { context in fn(context) }
+}
+
 /// Route registry for matching paths to operationIds
 /// Sendable-safety: see bootstrap note above; appends also hold `httpServerLock`.
 nonisolated(unsafe) public var httpRoutes: [(method: String, path: String, operationId: String)] = []
@@ -1623,30 +1649,16 @@ public func aro_native_http_server_start(_ port: Int32, _ contextPtr: UnsafeMuta
                     return NativeHTTPResponse(response)
                 }
 
-                // Try to find the compiled feature set function via dlsym
-                // Must match LLVMCodeGenerator.mangleFeatureSetName()
-                let functionName = "aro_fs_" + opId
-                    .replacingOccurrences(of: "-", with: "_")
-                    .replacingOccurrences(of: " ", with: "_")
-                    .lowercased()
-                if let handle = dlopen(nil, RTLD_NOW),
-                   let sym = dlsym(handle, functionName) {
-                    typealias FSFunction = @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?
-                    let function = unsafeBitCast(sym, to: FSFunction.self)
-                    _ = function(requestContext)
-                    if let streamed = streamedResponse(requestContext) {
-                        if contextPtr == nil, let ctx = requestContext {
-                            aro_context_destroy(ctx)
-                        }
-                        return streamed
-                    }
-                    let response = getContextResponse(requestContext, operationId: opId, requestPath: pathWithoutQuery)
-                    // Clean up if we created the context
-                    if contextPtr == nil, let ctx = requestContext {
-                        aro_context_destroy(ctx)
-                    }
-                    return NativeHTTPResponse(response)
-                }
+                // There is no `dlsym` fallback any more (GitLab #607).
+                //
+                // This used to try `dlsym(dlopen(nil, RTLD_NOW),
+                // "aro_fs_<opId>")` when the table had no entry. A fully
+                // static binary has no dynamic symbol table, so that lookup
+                // returned NULL and every route 500'd — and keeping it
+                // working required `-rdynamic`, which exports every symbol
+                // and defeats `--gc-sections`. `main` registers every
+                // feature set at bootstrap instead, so a miss here means the
+                // route genuinely has no handler, which is the 501 below.
 
                 // Clean up if we created the context but didn't find handler
                 if contextPtr == nil, let ctx = requestContext {

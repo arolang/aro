@@ -4,6 +4,7 @@
 // ============================================================
 
 import Foundation
+import AROVersion
 
 /// Emits LLVM IR to object files using llc command-line tool
 public final class LLVMEmitter {
@@ -400,13 +401,16 @@ public final class CCompiler {
         #if os(Linux)
         debugLog("[LINKER] 2. Adding object files...")
 
-        // On Linux, export all symbols to the dynamic symbol table
-        // This is required for dlsym() to find feature set functions (aro_fs_*)
-        // when handling HTTP requests in compiled binaries.
-        // A musl static build has no dynamic symbol table (GitLab #454/#459).
-        if outputType == .executable && !options.buildTarget.isMusl {
-            args.append("-rdynamic")
-        }
+        // No `-rdynamic` (GitLab #607).
+        //
+        // It was here so `dlsym` could find `aro_fs_*` for HTTP route
+        // dispatch. That lookup is gone: `main` registers every feature set
+        // by name through `aro_register_feature_set`, which works in every
+        // link mode — including the fully static one, where there is no
+        // dynamic symbol table for `dlsym` to search and every route 500'd.
+        //
+        // Removing it is not just tidiness. `-rdynamic` exports every symbol,
+        // which is what made `--gc-sections` below collect almost nothing.
         #endif
 
         // Object files
@@ -592,11 +596,48 @@ public final class CCompiler {
             // sibling so `--static` links against the archives.
             let swiftStaticLibPath = swiftLibPath
                 .replacingOccurrences(of: "/swift/linux", with: "/swift_static/linux")
+            // The shipped archive and the host toolchain must be the same
+            // Swift series (GitLab #624). Local builds record no version and
+            // skip this; see `SwiftRuntimeVersionGuard`.
+            if let refusal = SwiftRuntimeVersionGuard.mismatch(
+                hostToolchainVersion: SwiftRuntimeVersionGuard.hostToolchainVersion()
+            ) {
+                throw LinkerError.linkFailed(refusal)
+            }
+
             let staticAvailable = options.linkMode == .staticLink
                 && FileManager.default.fileExists(atPath: swiftStaticLibPath)
                 && FileManager.default.fileExists(atPath: "\(swiftStaticLibPath)/libswiftCore.a")
+
+            // `--static` that cannot link statically is an error, not a
+            // quieter build (GitLab #605).
+            //
+            // This printed a note, linked dynamically with an `$ORIGIN`
+            // rpath, and exited 0 — and copied no bundle either, because
+            // bundling keys off `effectiveLinkMode`, which was still
+            // `.staticLink`. So the output was a dynamically-linked binary
+            // with an rpath pointing at libraries nobody had put there: it
+            // passed every check the developer ran and failed on the
+            // container it was built for.
+            //
+            // The branch's own musl path already refuses in this situation
+            // and says why. The glibc path did the opposite, which is the
+            // worse half of an inconsistency — a flag whose meaning depends
+            // on what happens to be installed is not a flag.
             if options.linkMode == .staticLink && !staticAvailable {
-                FileHandle.standardError.write(Data("[LINKER] --static requested but swift_static/linux not found at \(swiftStaticLibPath); falling back to dynamic link with $ORIGIN rpath.\n".utf8))
+                throw LinkerError.linkFailed("""
+                    --static requires the Swift static SDK, and \
+                    \(swiftStaticLibPath)/libswiftCore.a is not there.
+
+                    Install the static stdlib for this toolchain, or point \
+                    SWIFT_LIB_PATH at a toolchain that has one — its \
+                    swift_static/linux directory is what --static links \
+                    against.
+
+                    Use --dynamic if a binary that resolves Swift from the \
+                    host is what you want; that is a different deployment \
+                    unit, and saying so is the point of the two flags.
+                    """)
             }
             let useStatic = staticAvailable
 
@@ -673,7 +714,21 @@ public final class CCompiler {
                     // swiftrt.o must be linked FIRST to initialize Swift runtime before any Swift code runs
                     args.insert(rtPath, at: 1)  // Insert right after compiler, before object files
                 } else {
-                    FileHandle.standardError.write(Data("[LINKER] WARNING: swiftrt.o not found - binary may hang\n".utf8))
+                    // Also an error (GitLab #605). "Binary may hang" is not
+                    // a warning anyone can act on after the fact, and a hang
+                    // is the least debuggable failure there is: `swiftrt.o`
+                    // initialises the Swift runtime before any Swift code
+                    // runs, so without it the binary is not merely degraded.
+                    throw LinkerError.linkFailed("""
+                        swiftrt.o was not found under \(swiftLibPath).
+
+                        It initialises the Swift runtime before main, and a \
+                        binary linked without it hangs rather than failing, \
+                        so this stops here instead.
+
+                        Point SWIFT_LIB_PATH at a complete toolchain \
+                        directory.
+                        """)
                 }
 
                 if useStatic {
@@ -721,17 +776,10 @@ public final class CCompiler {
         args.append(contentsOf: Libgit2Locator.linkerArguments(for: libgit2Linkage))
         args.append("-lgit2")    // libgit2 for Git actions
 
-        // Export symbols to dynamic symbol table for dlsym lookup.
-        // Required for HTTP binaries to find compiled feature set
-        // functions at runtime.
-        //
-        // Not under musl: a fully static binary has no dynamic symbol
-        // table to export into, and `-rdynamic` there is at best inert.
-        // The feature-set lookup uses the static registry instead —
-        // that is the same trade GitLab #459 describes for plugins.
-        if !options.buildTarget.isMusl {
-            args.append("-rdynamic")
-        }
+        // No `-rdynamic` here either (GitLab #607). The comment that used to
+        // sit here said "the feature-set lookup uses the static registry
+        // instead" — describing a registry that did not exist yet. It does
+        // now, so the claim and the code agree.
 
         // Dead code stripping on Linux
         if options.deadStrip {

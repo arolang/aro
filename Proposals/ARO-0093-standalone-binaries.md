@@ -188,7 +188,32 @@ aro build ./MyApp --sign "Developer ID Application: You (TEAMID)" \
   invalidates it — and Gatekeeper reports an invalidated signature
   as *damaged*, which is a worse diagnostic than *unsigned*.
 
-### Windows — *static CRT, dynamic Swift runtime*
+### Windows — *not yet a target at all*
+
+**`aro build` does not run on Windows** (GitLab #613). It needs
+LLVM, which this build does not link there, so
+`CompilationStrategy` is compiled out — and with it the Windows
+link path in `Linker.swift` and all of `WindowsCRT.swift`. The
+command refuses and names the gap; `--static`, `--dynamic` and
+`--target` are parsed and discarded.
+
+Everything below this paragraph therefore describes code that is
+written and unreachable. It is kept rather than deleted because it
+is the design the target will be built to, and deleting it would
+lose the reasoning; but nothing in it is observable today, and no
+claim in this section should be read as a property of a shipped
+Windows binary — there is no shipped Windows binary.
+
+What reaching it needs, in order: LLVM object emission on Windows,
+`lld-link` with `swiftrt.obj`, a `--dynamic` that copies the Swift
+runtime DLLs and `libgit2.dll` beside the `.exe` (the Windows
+loader searches the executable's directory first, so no rpath
+equivalent is required), `--static` refusing with a clear message
+until `swift_static` exists on Windows, and
+`check-dynamic-deps.sh --platform windows` via
+`llvm-readobj --coff-imports`.
+
+#### The design, once it runs — *static CRT, dynamic Swift runtime*
 
 `aro build --static` links the **static C runtime** (`/MT`:
 `libucrt`, `libvcruntime`, `libcmt`), so the `.exe` does not need

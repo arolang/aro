@@ -528,6 +528,11 @@ build:linux:
       fi
       COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
       BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+      # GitLab #624: the Swift that builds libARORuntime.a is the only
+      # toolchain it can safely be linked against on Linux, so record it.
+      # Named ARO_ to avoid shadowing the workflow-level SWIFT_VERSION.
+      ARO_SWIFT_VERSION=$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9.]*\).*/\1/p' | head -1)
+      ARO_SWIFT_VERSION=${ARO_SWIFT_VERSION:-unknown}
 
       cat > Sources/AROVersion/Version.swift << 'EOF'
       // ============================================================
@@ -547,6 +552,9 @@ build:linux:
 
           /// Build date in ISO 8601 format (embedded at build time)
           public static let buildDate: String = "BUILD_DATE_PLACEHOLDER"
+
+          /// Swift toolchain libARORuntime.a was compiled with (GitLab #624)
+          public static let swiftVersion: String = "SWIFT_VERSION_PLACEHOLDER"
 
           /// Whether this is a release build
           public static let isRelease: Bool = {
@@ -569,6 +577,7 @@ build:linux:
       sed -i "s|VERSION_PLACEHOLDER|$VERSION|g" Sources/AROVersion/Version.swift
       sed -i "s|COMMIT_PLACEHOLDER|$COMMIT|g" Sources/AROVersion/Version.swift
       sed -i "s|BUILD_DATE_PLACEHOLDER|$BUILD_DATE|g" Sources/AROVersion/Version.swift
+      sed -i "s|SWIFT_VERSION_PLACEHOLDER|$ARO_SWIFT_VERSION|g" Sources/AROVersion/Version.swift
 
       echo "Generated version file with:"
       echo "  Version: $VERSION"
@@ -596,9 +605,19 @@ build:linux:
     - .build/release/aro check ./Examples/UserService
 
     # Prepare artifact directory
-    - mkdir -p aro-dist
+    - mkdir -p aro-dist/lib/aro
     - cp .build/release/aro aro-dist/
     - cp .build/x86_64-unknown-linux-gnu/release/libARORuntime.a aro-dist/
+
+    # Ship the static libgit2 the default link mode looks for (GitLab #611).
+    #
+    # `Libgit2Locator.installedRelativePath` is `../lib/aro/libgit2.a`, and
+    # nothing put a file there — so every installed `aro` fell through to the
+    # host's libgit2 dylib and produced a binary carrying a third-party
+    # dynamic dependency that the standalone contract says it has none of.
+    # The archive was built per CI job and thrown away.
+    - PREFIX="$PWD/Vendor/libgit2" ./Scripts/build-static-libgit2.sh
+    - cp Vendor/libgit2/lib/libgit2.a aro-dist/lib/aro/libgit2.a
 
     # Show artifact contents
     - ls -la aro-dist/
@@ -619,11 +638,29 @@ build:linux:
 # Two gates, because there are two different promises.
 #
 # `static:deps` holds the toolchain binary to the *fully static* bar —
-# `ldd` must say "not a dynamic executable". That is unreachable until the
-# musl SDK lands (#454): full Foundation on Linux is dynamic-only. It stays
-# allow_failure until then, with the reason written down, because a gate
-# whose expected failure is recorded is worth having and a gate that is
-# switched off is not.
+# `ldd` must say "not a dynamic executable".
+#
+# The reason recorded here used to be "unreachable until the musl SDK
+# lands (#454): full Foundation on Linux is dynamic-only". **Both halves
+# were wrong** (GitLab #610, #600), and a gate whose recorded reason is
+# wrong is worse than one with no reason at all: it tells the next person
+# not to look.
+#
+# Foundation on Linux is not dynamic-only — `swift_static/linux` ships
+# `libFoundation.a` and friends, and they are linked inside the `-Bstatic`
+# bracket now. What actually keeps the *toolchain* off the bar is its own
+# third-party dependencies, which have nothing to do with Foundation or
+# musl:
+#
+#   libLLVM-20   — Swifty-LLVM, needed only inside `aro build`
+#   libzmq       — `aro kernel`, needed only for Jupyter
+#   libgit2      — Git actions
+#   libcurl      — behind FoundationNetworking
+#
+# None of those is blocked on a toolchain SDK; each is a decision about
+# static linking or lazy loading. The job prints them so the list stays
+# honest rather than living in this comment, and remains allow_failure
+# until they are dealt with.
 #
 # `static:deps:app` holds an actual `aro build` output to the bar that is
 # reachable *today*, which is narrower than it first looks: on Linux,
@@ -646,6 +683,16 @@ static:deps:
       artifacts: true
   script:
     - chmod +x Scripts/check-dynamic-deps.sh
+    # Print what the toolchain actually depends on before asserting
+    # anything, so a failure names the libraries rather than a profile
+    # (GitLab #610). This is the list the comment above used to assert
+    # from memory.
+    - |
+      echo "== third-party dynamic dependencies of the aro toolchain =="
+      ldd aro-dist/aro 2>/dev/null \
+        | grep -vE "linux-vdso|ld-linux|libc\.so|libm\.so|libpthread|libdl\.so|librt\.so|libstdc\+\+|libgcc_s" \
+        || echo "(ldd reported nothing)"
+      echo "=========================================================="
     - ./Scripts/check-dynamic-deps.sh aro-dist/aro --platform linux --profile static
 
 static:deps:app:
@@ -1364,7 +1411,7 @@ release:
     # Package Linux binary
     - cd aro-dist
     - chmod +x aro
-    - tar -czvf ../aro-linux-amd64.tar.gz aro libARORuntime.a
+    - tar -czvf ../aro-linux-amd64.tar.gz aro libARORuntime.a lib/aro/libgit2.a
     - cd ..
 
     # Show package contents

@@ -164,7 +164,11 @@ public enum Libgit2Locator {
         // Under musl the OpenSSL archives come from the SDK (GitLab #457).
         return .staticArchive(
             searchPath: dir, archive: archive,
-            systemFrameworks: [], systemLibraries: ["-lssl", "-lcrypto"])
+            // No -lssl/-lcrypto (GitLab #612): the Linux archive is built
+            // `USE_HTTPS=OFF`, so it needs no OpenSSL — and linking it
+            // would reintroduce the dynamic dependency the static archive
+            // exists to remove.
+            systemFrameworks: [], systemLibraries: [])
         #endif
     }
 
