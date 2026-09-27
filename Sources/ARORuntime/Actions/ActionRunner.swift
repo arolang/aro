@@ -521,8 +521,13 @@ extension ActionRunner {
                     context: "\(verb) (fire-and-forget)",
                     recoverable: true
                 ))
-                FileHandle.standardError.write(Data((
-                    "[ARO] Fire-and-forget \(verb) failed: \(error)\n").utf8))
+                // `AROStandardError`, not `FileHandle`: this file is flipped
+                // to `FoundationEssentials`, which has no `FileHandle`
+                // (GitLab #600 / Compat/README.md). The Foundation idiom
+                // compiles on macOS, where the `#else` branch imports full
+                // Foundation, and fails only on Linux.
+                AROStandardError.write(
+                    "[ARO] Fire-and-forget \(verb) failed: \(error)\n")
             }
         }
     }
