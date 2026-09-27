@@ -721,7 +721,16 @@ static:deps:app:
     # libgit2.so.1.1". `integration:linux` installs the same set for the
     # same reason.
     - apt-get update -qq
-    - apt-get install -y -qq cmake libssl-dev curl ca-certificates wget gnupg libgit2-dev >/dev/null
+    # `libzmq5` joined the list when this job first actually ran (GitLab
+    # #610). It had been skipped in every prior pipeline — it `needs`
+    # build:linux's artifacts, and that job was not completing — so the
+    # toolchain's own runtime dependencies had never been exercised here.
+    # The first real run got as far as
+    #   ./aro-dist/aro: error while loading shared libraries: libzmq.so.5
+    # which is #610's point exactly: `aro` needs libLLVM, libzmq, libgit2
+    # and libcurl to *start*, and the release tarball's instructions
+    # mention none of them.
+    - apt-get install -y -qq cmake libssl-dev curl ca-certificates wget gnupg libgit2-dev libzmq5 >/dev/null
     - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
     - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
     # llvm-20 and clang-20, not just libllvm20: `aro build` shells out to
