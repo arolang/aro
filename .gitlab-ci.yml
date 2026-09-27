@@ -616,7 +616,12 @@ build:linux:
     # host's libgit2 dylib and produced a binary carrying a third-party
     # dynamic dependency that the standalone contract says it has none of.
     # The archive was built per CI job and thrown away.
+    #
+    # `cmake` is not in the CI image; the script requires it and says so
+    # rather than producing a half-built archive.
+    - apt-get update -qq && apt-get install -y --no-install-recommends cmake
     - PREFIX="$PWD/Vendor/libgit2" ./Scripts/build-static-libgit2.sh
+    - test -f Vendor/libgit2/lib/libgit2.a
     - cp Vendor/libgit2/lib/libgit2.a aro-dist/lib/aro/libgit2.a
 
     # Show artifact contents

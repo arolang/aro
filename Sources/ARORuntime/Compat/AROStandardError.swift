@@ -52,7 +52,7 @@ public enum AROStandardError {
     /// unlikely, and dropping the tail of a diagnostic because it was
     /// unlikely is the kind of thing that wastes an afternoon later.
     public static func write(_ text: String) {
-        var bytes = Array(text.utf8)
+        let bytes = Array(text.utf8)
         var offset = 0
         while offset < bytes.count {
             let written = bytes[offset...].withUnsafeBytes { buffer in
