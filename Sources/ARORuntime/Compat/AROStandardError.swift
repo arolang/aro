@@ -34,14 +34,52 @@ import WinSDK
 /// Write to standard error without Foundation.
 public enum AROStandardError {
 
-    /// Write `text` to stderr, verbatim. Supply your own newline, as the
-    /// `FileHandle` idiom does.
+    /// Write `text` to standard error, verbatim. Supply your own newline, as
+    /// the `FileHandle` idiom does.
     ///
-    /// Flushed immediately: stderr is unbuffered on most platforms but not
-    /// guaranteed to be, and a warning that arrives after the crash it was
-    /// warning about is not a warning.
+    /// Writes to **file descriptor 2** rather than through `stderr`. The
+    /// `FILE *stderr` global is a `var` in Glibc's Swift overlay, so Swift 6
+    /// rejects touching it from anywhere concurrency-checked — "reference to
+    /// var 'stderr' is not concurrency-safe because it involves shared
+    /// mutable state" — and that is a Linux-only error, invisible on Darwin
+    /// where it is a `let`.
+    ///
+    /// `write(2)` also needs no flush: it is a syscall, not a buffered
+    /// stream, so a warning cannot be sitting in a buffer when the process
+    /// dies — which is precisely when a warning matters.
+    ///
+    /// Partial writes are looped over. A short `write` on a small buffer is
+    /// unlikely, and dropping the tail of a diagnostic because it was
+    /// unlikely is the kind of thing that wastes an afternoon later.
     public static func write(_ text: String) {
-        fputs(text, stderr)
-        fflush(stderr)
+        var bytes = Array(text.utf8)
+        var offset = 0
+        while offset < bytes.count {
+            let written = bytes[offset...].withUnsafeBytes { buffer in
+                #if canImport(Glibc) || canImport(Musl) || canImport(Darwin)
+                return unistd_write(2, buffer.baseAddress, buffer.count)
+                #else
+                return -1
+                #endif
+            }
+            if written <= 0 { break }
+            offset += written
+        }
+    }
+
+    /// `write(2)`, named so the call above is not shadowed by
+    /// `AROStandardError.write(_:)` itself.
+    private static func unistd_write(
+        _ fd: Int32, _ buffer: UnsafeRawPointer?, _ count: Int
+    ) -> Int {
+        #if canImport(Darwin)
+        return Darwin.write(fd, buffer, count)
+        #elseif canImport(Glibc)
+        return Glibc.write(fd, buffer, count)
+        #elseif canImport(Musl)
+        return Musl.write(fd, buffer, count)
+        #else
+        return -1
+        #endif
     }
 }
