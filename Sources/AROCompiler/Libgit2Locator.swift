@@ -159,15 +159,20 @@ public enum Libgit2Locator {
             searchPath: dir, archive: archive,
             systemFrameworks: macOSFrameworks, systemLibraries: macOSSystemLibraries)
         #else
-        // On Linux the static build uses bundled zlib and OpenSSL per the
-        // script; no framework concept applies, and glibc supplies iconv.
-        // Under musl the OpenSSL archives come from the SDK (GitLab #457).
+        // On Linux the static build uses bundled zlib and **no TLS backend**
+        // (`USE_HTTPS=OFF`, GitLab #612). No framework concept applies, and
+        // glibc supplies iconv.
+        //
+        // It used to be built `USE_HTTPS=OpenSSL` and linked `-lssl
+        // -lcrypto`, which made the "static" archive need two `.so` files
+        // the Swift Static Linux SDK does not ship and whose sonames differ
+        // across distributions — an archive that is not self-contained,
+        // which is the failure vendoring libgit2 exists to avoid. libgit2
+        // therefore cannot speak HTTPS itself here; `Clone` and `Fetch`
+        // over https fall back to the `git` CLI that `Push` and `Pull`
+        // already require.
         return .staticArchive(
             searchPath: dir, archive: archive,
-            // No -lssl/-lcrypto (GitLab #612): the Linux archive is built
-            // `USE_HTTPS=OFF`, so it needs no OpenSSL — and linking it
-            // would reintroduce the dynamic dependency the static archive
-            // exists to remove.
             systemFrameworks: [], systemLibraries: [])
         #endif
     }

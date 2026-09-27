@@ -79,10 +79,23 @@ struct Libgit2LocatorTests {
         #expect(systemLibraries == Libgit2Locator.macOSSystemLibraries)
     }
     #else
-    @Test("Off Darwin the archive brings the TLS archives instead")
-    func nonDarwinStaticLinkageCarriesTLS() {
-        // No framework concept; glibc supplies iconv. Under musl the
-        // OpenSSL archives come from the SDK (GitLab #457).
+    @Test("Off Darwin the archive brings no TLS libraries at all")
+    func nonDarwinStaticLinkageCarriesNoTLS() {
+        // This used to assert `-lssl` and `-lcrypto`, because the Linux
+        // archive was built `USE_HTTPS=OpenSSL`. That made the *static*
+        // libgit2 need two `.so` files the Swift Static Linux SDK does not
+        // ship, whose sonames differ across distributions
+        // (libssl.so.3 vs .1.1), and which the `standalone` profile forbids
+        // — an archive that is not self-contained, which is the failure
+        // vendoring libgit2 exists to avoid (GitLab #612).
+        //
+        // It is built `USE_HTTPS=OFF` now, so it links nothing extra.
+        // libgit2 cannot speak HTTPS itself on Linux as a result, and
+        // `Clone`/`Fetch` over https fall back to the `git` CLI that
+        // `Push`/`Pull` already require — a boundary the Git actions
+        // already live with rather than a new one.
+        //
+        // No framework concept off Darwin; glibc supplies iconv.
         let linkage = Libgit2Locator.resolve(
             searchRoots: [],
             environment: [Libgit2Locator.overrideEnvVar: "/custom/libgit2.a"],
@@ -92,8 +105,7 @@ struct Libgit2LocatorTests {
             return
         }
         #expect(frameworks.isEmpty)
-        #expect(systemLibraries.contains("-lssl"))
-        #expect(systemLibraries.contains("-lcrypto"))
+        #expect(systemLibraries.isEmpty)
     }
     #endif
 
