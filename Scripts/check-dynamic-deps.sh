@@ -289,6 +289,13 @@ if [ "$PROFILE" = "toolchain" ]; then
   while IFS= read -r soname; do
     [ -z "$soname" ] && continue
     case "$soname" in
+      # Not dependencies: the ELF interpreter is the thing that *resolves*
+      # dependencies, and the vDSO is mapped by the kernel. Swift emits a
+      # DT_NEEDED entry for the loader on Linux, so reading DT_NEEDED sees
+      # it where `ldd` listed it separately and this script's other branch
+      # already skipped it by name.
+      ld-linux*|ld-musl*|linux-vdso*)
+        ;;
       # The C runtime and what ships beside it.
       libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|libutil.so*|libresolv.so*)
         ;;
