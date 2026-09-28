@@ -1156,6 +1156,28 @@ public final class CCompiler {
             return ["-lFoundation", "-lFoundationEssentials", "-lFoundationNetworking"]
         }
 
+        // Ask the toolchain first (GitLab #600).
+        //
+        // `static-stdlib-args.lnk` is what `swiftc --static-stdlib` itself
+        // reads, so it names every archive in the order the toolchain wants
+        // them — including the ones a hand-kept list forgets. The list below
+        // forgot `CFURLSessionInterface`, `swiftSynchronization` and the
+        // Dispatch archives, which is 546 undefined references at link time:
+        //
+        //     undefined reference to 'CFURLSessionEasyCodeCOULDNT_CONNECT'
+        //     undefined reference to '$s15Synchronization12_MutexHandleV…'
+        //     undefined reference to '$s8Dispatch0A2IOC4read…'
+        //
+        // Only `-l` entries naming an archive that is actually present are
+        // taken. The file also names system libraries (`-lcurl`, `-licuuc`)
+        // which are not in `swift_static` and must stay outside the
+        // `-Bstatic` bracket; they are filtered out here and the caller's
+        // dynamic section supplies them.
+        if let fromToolchain = archivesFromStaticStdlibArgs(in: staticLibPath),
+           !fromToolchain.isEmpty {
+            return fromToolchain
+        }
+
         // Dependency order, most dependent first: the umbrella modules, then
         // what they rest on. A static linker resolves left to right, so
         // `-lFoundation` has to precede `-l_FoundationICU`.
@@ -1179,6 +1201,29 @@ public final class CCompiler {
             return ["-lFoundation", "-lFoundationEssentials", "-lFoundationNetworking"]
         }
         return available.map { "-l\($0)" }
+    }
+
+    /// The `-l` entries of `static-stdlib-args.lnk` that name an archive
+    /// present in `staticLibPath`, in the file's own order.
+    ///
+    /// Returns nil when the file is absent or unreadable, so the caller
+    /// falls back to its own list rather than linking nothing.
+    static func archivesFromStaticStdlibArgs(in staticLibPath: String) -> [String]? {
+        let path = "\(staticLibPath)/static-stdlib-args.lnk"
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+
+        var seen = Set<String>()
+        var out: [String] = []
+        for token in text.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }) {
+            guard token.hasPrefix("-l") else { continue }
+            let name = String(token.dropFirst(2))
+            guard !name.isEmpty else { continue }
+            // Present as an archive here, or it belongs to the dynamic side.
+            guard FileManager.default.fileExists(atPath: "\(staticLibPath)/lib\(name).a") else { continue }
+            guard seen.insert(name).inserted else { continue }
+            out.append("-l\(name)")
+        }
+        return out
     }
 
     private func findSwiftLibPath() -> String? {

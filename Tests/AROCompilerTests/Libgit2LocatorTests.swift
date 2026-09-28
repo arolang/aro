@@ -268,3 +268,55 @@ struct Libgit2LocatorTests {
         #expect(entries.contains("libgit2.a"))
     }
 }
+
+// MARK: - Foundation archive list (GitLab #600)
+
+@Suite("Static Foundation archives come from the toolchain (#600)")
+struct StaticStdlibArgsTests {
+
+    private func withTempDir(_ body: (String) throws -> Void) rethrows {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aro-lnk-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try body(dir.path)
+    }
+
+    @Test("Only `-l` entries with a matching archive are taken, in file order")
+    func readsTheToolchainList() throws {
+        // The hand-kept list this replaces forgot `CFURLSessionInterface`,
+        // `swiftSynchronization` and the Dispatch archives, which is 546
+        // undefined references at link time. The toolchain's own file names
+        // them; reading it is how the list stops going stale.
+        try withTempDir { dir in
+            let fm = FileManager.default
+            for name in ["Foundation", "CFURLSessionInterface", "swiftSynchronization"] {
+                fm.createFile(atPath: "\(dir)/lib\(name).a", contents: Data())
+            }
+            // `curl` and `icuuc` are named by the file but live in /usr/lib,
+            // not here: they must not enter the `-Bstatic` bracket.
+            try "-lFoundation -lcurl -lCFURLSessionInterface -licuuc -lswiftSynchronization"
+                .write(toFile: "\(dir)/static-stdlib-args.lnk", atomically: true, encoding: .utf8)
+
+            let archives = CCompiler.archivesFromStaticStdlibArgs(in: dir)
+            #expect(archives == ["-lFoundation", "-lCFURLSessionInterface", "-lswiftSynchronization"])
+        }
+    }
+
+    @Test("A missing file falls back rather than linking nothing")
+    func missingFileFallsBack() throws {
+        try withTempDir { dir in
+            #expect(CCompiler.archivesFromStaticStdlibArgs(in: dir) == nil)
+            // The caller's own candidate list still produces something.
+            #expect(!CCompiler.foundationArchives(in: dir, static: true).isEmpty)
+        }
+    }
+
+    @Test("Dynamic mode is unchanged")
+    func dynamicModeUnchanged() throws {
+        try withTempDir { dir in
+            #expect(CCompiler.foundationArchives(in: dir, static: false)
+                    == ["-lFoundation", "-lFoundationEssentials", "-lFoundationNetworking"])
+        }
+    }
+}
