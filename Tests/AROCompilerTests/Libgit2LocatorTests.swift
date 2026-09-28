@@ -282,6 +282,35 @@ struct StaticStdlibArgsTests {
         try body(dir.path)
     }
 
+    @Test("The toolchain's entries are added to the Foundation list, not substituted")
+    func toolchainEntriesAreAdditive() throws {
+        // `static-stdlib-args.lnk` is the *stdlib* argument list and does not
+        // name `-lFoundation`. Using it alone traded 546 undefined references
+        // for 2184 — now `FileHandle` and `NSCondition` themselves. The two
+        // lists cover different halves of the link.
+        try withTempDir { dir in
+            let fm = FileManager.default
+            for name in ["Foundation", "FoundationEssentials", "CFURLSessionInterface"] {
+                fm.createFile(atPath: "\(dir)/lib\(name).a", contents: Data())
+            }
+            try "-lswiftCore -lCFURLSessionInterface"
+                .write(toFile: "\(dir)/static-stdlib-args.lnk", atomically: true, encoding: .utf8)
+
+            let archives = CCompiler.foundationArchives(in: dir, static: true)
+            #expect(archives.contains("-lFoundation"))
+            #expect(archives.contains("-lFoundationEssentials"))
+            #expect(archives.contains("-lCFURLSessionInterface"))
+            // Foundation first: a static linker resolves left to right.
+            let foundation = archives.firstIndex(of: "-lFoundation")!
+            let shim = archives.firstIndex(of: "-lCFURLSessionInterface")!
+            #expect(foundation < shim)
+            // `swiftCore` has no archive here, so it is not emitted.
+            #expect(!archives.contains("-lswiftCore"))
+            // Nothing is named twice.
+            #expect(Set(archives).count == archives.count)
+        }
+    }
+
     @Test("Only `-l` entries with a matching archive are taken, in file order")
     func readsTheToolchainList() throws {
         // The hand-kept list this replaces forgot `CFURLSessionInterface`,

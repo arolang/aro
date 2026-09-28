@@ -1171,12 +1171,13 @@ public final class CCompiler {
         // Only `-l` entries naming an archive that is actually present are
         // taken. The file also names system libraries (`-lcurl`, `-licuuc`)
         // which are not in `swift_static` and must stay outside the
-        // `-Bstatic` bracket; they are filtered out here and the caller's
-        // dynamic section supplies them.
-        if let fromToolchain = archivesFromStaticStdlibArgs(in: staticLibPath),
-           !fromToolchain.isEmpty {
-            return fromToolchain
-        }
+        // `-Bstatic` bracket; they are filtered out there.
+        //
+        // **Added to the Foundation list, not substituted for it.** The file
+        // is the *stdlib* argument list and does not name `-lFoundation` at
+        // all; using it alone traded 546 undefined references for 2184, now
+        // for `FileHandle` and `NSCondition` themselves. The two lists cover
+        // different halves and the link needs both.
 
         // Dependency order, most dependent first: the umbrella modules, then
         // what they rest on. A static linker resolves left to right, so
@@ -1200,7 +1201,18 @@ public final class CCompiler {
         guard !available.isEmpty else {
             return ["-lFoundation", "-lFoundationEssentials", "-lFoundationNetworking"]
         }
-        return available.map { "-l\($0)" }
+
+        var out = available.map { "-l\($0)" }
+
+        // Then whatever else the toolchain says it needs and this list does
+        // not already name: `CFURLSessionInterface` (Foundation's curl shim),
+        // `swiftSynchronization`, Dispatch's archives. Those three were 546
+        // undefined references before the file was consulted at all.
+        if let fromToolchain = archivesFromStaticStdlibArgs(in: staticLibPath) {
+            let already = Set(out)
+            out.append(contentsOf: fromToolchain.filter { !already.contains($0) })
+        }
+        return out
     }
 
     /// The `-l` entries of `static-stdlib-args.lnk` that name an archive
