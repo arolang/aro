@@ -578,6 +578,13 @@ public final class CCompiler {
         // its own sysroot, its own archives, and `-static`. Handling it
         // by patching the glibc path below would mean every flag there
         // needing a musl caveat; it gets its own branch instead.
+        // Which Foundation C shims the link actually took, for the system
+        // libraries they wrap (GitLab #600). Declared out here because the
+        // `-lcurl` that `_CFURLSessionInterface` needs belongs *outside* the
+        // `-Bstatic` bracket, which is past the end of the block that knows
+        // the answer.
+        var linkedFoundationArchives: [String] = []
+
         if options.buildTarget.isMusl {
             try appendMuslArguments(&args, options: options)
         } else if let swiftLibPath = findSwiftLibPath() {
@@ -707,7 +714,8 @@ public final class CCompiler {
                 args.append("-lswift_StringProcessing")
                 args.append("-lswift_RegexParser")
                 args.append(contentsOf: Self.stdlibExtras(in: swiftStaticLibPath, static: useStatic))
-                args.append(contentsOf: Self.foundationArchives(in: swiftStaticLibPath, static: useStatic))
+                linkedFoundationArchives = Self.foundationArchives(in: swiftStaticLibPath, static: useStatic)
+                args.append(contentsOf: linkedFoundationArchives)
                 if useStatic {
                     args.append("-Xlinker")
                     args.append("--end-group")
@@ -769,7 +777,8 @@ public final class CCompiler {
                 args.append("-lswift_RegexParser")
                 args.append("-lswiftSwiftOnoneSupport")
                 args.append(contentsOf: Self.stdlibExtras(in: swiftStaticLibPath, static: useStatic))
-                args.append(contentsOf: Self.foundationArchives(in: swiftStaticLibPath, static: useStatic))
+                linkedFoundationArchives = Self.foundationArchives(in: swiftStaticLibPath, static: useStatic)
+                args.append(contentsOf: linkedFoundationArchives)
                 if useStatic {
                     args.append("-Wl,--end-group")
                     args.append("-Wl,-Bdynamic")
@@ -801,9 +810,12 @@ public final class CCompiler {
             // otherwise — ARO-0093 lists libc, libcurl and libz as the
             // dynamic remainder on Linux. `--target linux-musl` takes the
             // branch above instead and resolves them from the SDK.
-            let shims = Self.foundationArchives(in: swiftStaticLibPath, static: useStatic)
-            if shims.contains("-l_CFURLSessionInterface") { args.append("-lcurl") }
-            if shims.contains("-l_CFXMLInterface") { args.append("-lxml2") }
+            if linkedFoundationArchives.contains("-l_CFURLSessionInterface") {
+                args.append("-lcurl")
+            }
+            if linkedFoundationArchives.contains("-l_CFXMLInterface") {
+                args.append("-lxml2")
+            }
         }
         // No unconditional -lxml2: the Parse action moved from Kanna to pure-Swift
         // SwiftSoup, so nothing in the runtime links libxml2 any more
