@@ -679,6 +679,24 @@ public final class CCompiler {
                 if useStatic {
                     args.append("-Xlinker")
                     args.append("-Bstatic")
+                    // Resolve the archives as a group (GitLab #600).
+                    //
+                    // A static linker resolves left to right and takes one
+                    // pass, so an archive can only satisfy something named
+                    // *before* it. These are mutually dependent — Foundation
+                    // calls DispatchIO, swiftDispatch calls back into
+                    // Foundation — and no single ordering satisfies both.
+                    // Hand-ordering got it to 538 undefined references, all
+                    // of them Synchronization, DispatchIO and CFURLSession:
+                    // archives named too early to be seen by what needed
+                    // them.
+                    //
+                    // `--start-group` makes the linker repeat the set until
+                    // it stops resolving anything, which is the standard
+                    // answer to circular static dependencies and removes the
+                    // ordering question rather than answering it again.
+                    args.append("-Xlinker")
+                    args.append("--start-group")
                 }
                 args.append("-lswiftCore")
                 args.append("-lswift_Concurrency")
@@ -690,6 +708,8 @@ public final class CCompiler {
                 args.append("-lswift_RegexParser")
                 args.append(contentsOf: Self.foundationArchives(in: swiftStaticLibPath, static: useStatic))
                 if useStatic {
+                    args.append("-Xlinker")
+                    args.append("--end-group")
                     args.append("-Xlinker")
                     args.append("-Bdynamic")
                 }
@@ -733,6 +753,10 @@ public final class CCompiler {
 
                 if useStatic {
                     args.append("-Wl,-Bstatic")
+                    // Same group as the swiftc branch above (GitLab #600):
+                    // these archives are mutually dependent and a single
+                    // left-to-right pass cannot satisfy them.
+                    args.append("-Wl,--start-group")
                 }
                 args.append("-lswiftCore")
                 args.append("-lswift_Concurrency")
@@ -745,6 +769,7 @@ public final class CCompiler {
                 args.append("-lswiftSwiftOnoneSupport")
                 args.append(contentsOf: Self.foundationArchives(in: swiftStaticLibPath, static: useStatic))
                 if useStatic {
+                    args.append("-Wl,--end-group")
                     args.append("-Wl,-Bdynamic")
                 }
             }
