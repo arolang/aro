@@ -706,6 +706,7 @@ public final class CCompiler {
                 args.append("-lBlocksRuntime")
                 args.append("-lswift_StringProcessing")
                 args.append("-lswift_RegexParser")
+                args.append(contentsOf: Self.stdlibExtras(in: swiftStaticLibPath, static: useStatic))
                 args.append(contentsOf: Self.foundationArchives(in: swiftStaticLibPath, static: useStatic))
                 if useStatic {
                     args.append("-Xlinker")
@@ -767,6 +768,7 @@ public final class CCompiler {
                 args.append("-lswift_StringProcessing")
                 args.append("-lswift_RegexParser")
                 args.append("-lswiftSwiftOnoneSupport")
+                args.append(contentsOf: Self.stdlibExtras(in: swiftStaticLibPath, static: useStatic))
                 args.append(contentsOf: Self.foundationArchives(in: swiftStaticLibPath, static: useStatic))
                 if useStatic {
                     args.append("-Wl,--end-group")
@@ -787,8 +789,23 @@ public final class CCompiler {
             args.append("-lm")
             args.append("-lstdc++")  // C++ standard library for BoringSSL
             args.append("-lz")       // zlib for compression
+
+            // What the Foundation C shims call into, when they were linked
+            // (GitLab #600). `lib_CFURLSessionInterface.a` is a thin wrapper
+            // over libcurl and `lib_CFXMLInterface.a` over libxml2, so naming
+            // the archive without the library it wraps trades one set of
+            // undefined references for another.
+            //
+            // Outside the `-Bstatic` bracket deliberately: these are the
+            // host's, and a glibc `--static` build was never claiming
+            // otherwise — ARO-0093 lists libc, libcurl and libz as the
+            // dynamic remainder on Linux. `--target linux-musl` takes the
+            // branch above instead and resolves them from the SDK.
+            let shims = Self.foundationArchives(in: swiftStaticLibPath, static: useStatic)
+            if shims.contains("-l_CFURLSessionInterface") { args.append("-lcurl") }
+            if shims.contains("-l_CFXMLInterface") { args.append("-lxml2") }
         }
-        // No -lxml2: the Parse action moved from Kanna to pure-Swift
+        // No unconditional -lxml2: the Parse action moved from Kanna to pure-Swift
         // SwiftSoup, so nothing in the runtime links libxml2 any more
         // (GitLab #456). The flag survived the migration and was
         // making every produced binary depend on a system library it
@@ -1216,7 +1233,28 @@ public final class CCompiler {
             "_FoundationICU",
             "_FoundationCollections",
             "_FoundationCShims",
-            "CoreFoundation"
+            "CoreFoundation",
+
+            // The C shims the two umbrella modules above rest on, by the
+            // names the toolchain actually files them under (GitLab #600).
+            //
+            // This is what the remaining 368 undefined references were.
+            // `CFURLSessionEasyHandleInit` and the rest live in
+            // `lib_CFURLSessionInterface.a` — with a **leading underscore**,
+            // which is why a list spelling it `CFURLSessionInterface` found
+            // nothing and why the symbols did not move when the archives were
+            // reordered or wrapped in `--start-group`. The `ls` in
+            // `static:deps:app` settles it: the image ships
+            // `lib_CFURLSessionInterface.a`, `lib_CFXMLInterface.a` and
+            // `libswiftSynchronization.a`. They were never missing; they were
+            // never named.
+            //
+            // The other half of the earlier inference was that
+            // `static-stdlib-args.lnk` would supply them. It does when the
+            // toolchain ships it, and `swift:6.3-jammy` does not — so naming
+            // them here is what makes the link work on the image CI runs.
+            "_CFURLSessionInterface",
+            "_CFXMLInterface"
         ]
         let available = candidates.filter {
             FileManager.default.fileExists(atPath: "\(staticLibPath)/lib\($0).a")
@@ -1238,6 +1276,25 @@ public final class CCompiler {
             out.append(contentsOf: fromToolchain.filter { !already.contains($0) })
         }
         return out
+    }
+
+    /// Standard-library archives beyond the fixed set above, when the
+    /// toolchain ships them.
+    ///
+    /// `libswiftSynchronization.a` is the one that matters (GitLab #600):
+    /// `Synchronization.Mutex` is referenced from Foundation and from ARO's
+    /// own runtime, and it was in the 368 undefined references purely because
+    /// nothing named it. Guarded by existence rather than appended blindly —
+    /// the module is new enough that an older toolchain has no archive for it
+    /// and `-lswiftSynchronization` would fail the link outright.
+    ///
+    /// Empty in dynamic mode: the shared libraries come from the toolchain's
+    /// rpath and need no naming.
+    static func stdlibExtras(in staticLibPath: String, static useStatic: Bool) -> [String] {
+        guard useStatic else { return [] }
+        return ["swiftSynchronization", "swiftObservation"]
+            .filter { FileManager.default.fileExists(atPath: "\(staticLibPath)/lib\($0).a") }
+            .map { "-l\($0)" }
     }
 
     /// The `-l` entries of `static-stdlib-args.lnk` that name an archive

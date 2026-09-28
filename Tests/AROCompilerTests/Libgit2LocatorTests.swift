@@ -341,6 +341,51 @@ struct StaticStdlibArgsTests {
         }
     }
 
+    @Test("The archives the toolchain files under a leading underscore are named",
+          arguments: ["_CFURLSessionInterface", "_CFXMLInterface"])
+    func underscoredShimsAreNamed(archive: String) throws {
+        // This is what the last 368 undefined references were (GitLab #600).
+        // `swift:6.3-jammy` ships `lib_CFURLSessionInterface.a` — with the
+        // underscore — and ships no `static-stdlib-args.lnk` to fall back on,
+        // so a list spelling it `CFURLSessionInterface` found nothing and
+        // `CFURLSessionEasyHandleInit` stayed undefined through three
+        // interventions that all assumed the archive was absent.
+        try withTempDir { dir in
+            FileManager.default.createFile(atPath: "\(dir)/lib\(archive).a", contents: Data())
+            FileManager.default.createFile(atPath: "\(dir)/libFoundation.a", contents: Data())
+            let archives = CCompiler.foundationArchives(in: dir, static: true)
+            #expect(archives.contains("-l\(archive)"),
+                    Comment(rawValue: "\(archive) is shipped and not linked — the"
+                            + " symbols it defines stay undefined (#600)"))
+        }
+    }
+
+    @Test("A shim the toolchain does not ship is not named")
+    func absentShimIsNotNamed() throws {
+        // The whole list is existence-filtered, so an older toolchain links
+        // with what it has rather than failing on a missing archive.
+        try withTempDir { dir in
+            FileManager.default.createFile(atPath: "\(dir)/libFoundation.a", contents: Data())
+            let archives = CCompiler.foundationArchives(in: dir, static: true)
+            #expect(!archives.contains("-l_CFURLSessionInterface"))
+            #expect(!archives.contains("-l_CFXMLInterface"))
+        }
+    }
+
+    @Test("Synchronization is linked when shipped, and only then")
+    func synchronizationIsNamedWhenShipped() throws {
+        try withTempDir { dir in
+            #expect(CCompiler.stdlibExtras(in: dir, static: true).isEmpty)
+            FileManager.default.createFile(
+                atPath: "\(dir)/libswiftSynchronization.a", contents: Data())
+            #expect(CCompiler.stdlibExtras(in: dir, static: true)
+                    == ["-lswiftSynchronization"])
+            // Dynamic mode names none of them: the .so files come from the
+            // toolchain's rpath.
+            #expect(CCompiler.stdlibExtras(in: dir, static: false).isEmpty)
+        }
+    }
+
     @Test("Dynamic mode is unchanged")
     func dynamicModeUnchanged() throws {
         try withTempDir { dir in

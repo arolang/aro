@@ -711,17 +711,20 @@ static:deps:app:
   # next real thing: cmake missing → libzmq5 missing → 546 undefined
   # references → 368.
   #
-  # What is left is `Synchronization` and `CFURLSession*`, and they did not
-  # move when the archives were reordered, when the toolchain's own
-  # `static-stdlib-args.lnk` was consulted, or when the whole set was wrapped
-  # in `--start-group` (which did resolve the DispatchIO family). That
-  # pattern says the archives are not in `swift_static/linux` to be linked —
-  # which is #600's actual remaining work, not a gate configuration.
+  # The `Synchronization` and `CFURLSession*` survivors did not move when the
+  # archives were reordered, when `static-stdlib-args.lnk` was consulted, or
+  # when the set was wrapped in `--start-group` — and the inference drawn from
+  # that, that the archives were not shipped, was wrong. The `ls` below is
+  # what settled it: the image ships `lib_CFURLSessionInterface.a`,
+  # `lib_CFXMLInterface.a` and `libswiftSynchronization.a`. They were never
+  # missing. They were never *named* — the linker's list spelled the first one
+  # `CFURLSessionInterface`, without the leading underscore the toolchain
+  # files it under, and `swift:6.3-jammy` ships no `static-stdlib-args.lnk`
+  # for the fallback to read. `Linker.foundationArchives` names all three now.
   #
-  # So it runs and reports rather than blocking, exactly as `static:deps`,
-  # `static:musl` and `static:musl:alpine` already do for their own unfinished
-  # halves. The `ls` below is there so the next person can see in one glance
-  # which archives the image ships, instead of inferring it from link errors.
+  # Still `allow_failure` until a pipeline shows this green, exactly as
+  # `static:deps`, `static:musl` and `static:musl:alpine` are for their own
+  # unfinished halves.
   allow_failure: true
   rules:
     - if: $CI_COMMIT_TAG
@@ -755,6 +758,10 @@ static:deps:app:
     # remaining undefined references name archives; this says whether they
     # exist.
     - ls -1 /usr/lib/swift_static/linux/*.a 2>/dev/null | xargs -n1 basename || echo "(no swift_static/linux)"
+    # And whether the toolchain's own argument list is there to fall back on.
+    # It is not, on this image — which is why the archive names above have to
+    # be right rather than merely close (GitLab #600).
+    - ls -l /usr/lib/swift_static/linux/static-stdlib-args.lnk 2>/dev/null || echo "(no static-stdlib-args.lnk)"
     - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
     - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
     # llvm-20 and clang-20, not just libllvm20: `aro build` shells out to
