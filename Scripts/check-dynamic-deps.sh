@@ -43,6 +43,38 @@
 #               binary whether or not the program used Git (#455);
 #               this is what stops either coming back quietly.
 #
+#               Judged on what the binary itself *names* (DT_NEEDED),
+#               not on `ldd`'s transitive closure — see below.
+#
+#   toolchain   (Linux) — for the `aro` binary itself rather than for
+#               what it produces. Asserts that its direct dependencies
+#               are exactly the documented set and nothing new has
+#               joined them. It is a different question from the other
+#               profiles and needs to be asked differently: `aro` is an
+#               ordinary dynamically linked program that needs LLVM,
+#               libgit2, libzmq and libcurl to *start*, which is the
+#               whole point of GitLab #610. Asserting `static` of it
+#               was a category error — ARO-0093's static claim is about
+#               `aro build` output, not about the compiler.
+#
+# ## Direct dependencies, not the transitive closure
+#
+# `ldd` prints everything the loader will end up mapping, which for
+# anything linking libcurl is thirty-odd libraries: nghttp2, idn2,
+# rtmp, ssh, psl, ssl, crypto, gssapi_krb5, ldap, lber, zstd, brotli,
+# gnutls, nettle, gmp, krb5, sasl2, p11-kit, tasn1, keyutils, ffi …
+#
+# None of those is ARO's to control. They are libcurl's, and they
+# change with the distribution, not with this repository. Attributing
+# them to ARO made the reports unreadable and, worse, made libssl and
+# libcrypto look like the #612 regression (libgit2 built
+# `USE_HTTPS=OpenSSL`) when they were simply curl's own.
+#
+# So `direct_deps` reads DT_NEEDED — the libraries the binary itself
+# names — and the allowlists are written against that. The full
+# closure is still printed, because "what must be installed on the
+# target" is the transitive set and that is what a release note needs.
+#
 # Exit codes: 0 clean · 1 unexpected dependency · 2 usage error.
 
 set -euo pipefail
@@ -95,6 +127,22 @@ if [ "$PLATFORM" = "macos" ] && command -v vtool >/dev/null 2>&1; then
 fi
 
 FAILURES=0
+
+# The libraries the binary itself names, one per line.
+#
+# `readelf -d` is the authority; `objdump -p` is the fallback for an
+# image without binutils' readelf. If neither is present the caller
+# gets a clear failure rather than a silent pass, because an empty
+# answer here would make every allowlist trivially satisfied.
+direct_deps() {
+  if command -v readelf >/dev/null 2>&1; then
+    readelf -d "$1" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'
+  elif command -v objdump >/dev/null 2>&1; then
+    objdump -p "$1" 2>/dev/null | sed -n 's/^ *NEEDED *//p'
+  else
+    echo "__NO_ELF_READER__"
+  fi
+}
 
 # Libraries this epic removed. Any of them reappearing is a
 # regression whatever else the binary depends on.
@@ -164,18 +212,38 @@ check_rpaths() {
 
 if [ "$PROFILE" = "regression" ]; then
   case "$PLATFORM" in
-    macos) DEPS=$(otool -L "$BINARY" | tail -n +2 | awk '{print $1}') ;;
-    linux) DEPS=$(ldd "$BINARY" 2>/dev/null | awk '{print $1}') ;;
+    macos)
+      DEPS=$(otool -L "$BINARY" | tail -n +2 | awk '{print $1}')
+      NAMED="$DEPS"
+      ;;
+    linux)
+      DEPS=$(ldd "$BINARY" 2>/dev/null | awk '{print $1}')
+      NAMED=$(direct_deps "$BINARY")
+      ;;
     *)     echo "error: unknown platform $PLATFORM" >&2; exit 2 ;;
   esac
 
-  echo "  dependencies:"
+  if [ "$NAMED" = "__NO_ELF_READER__" ]; then
+    echo "  ✗ neither readelf nor objdump is available; cannot read DT_NEEDED" >&2
+    exit 2
+  fi
+
+  echo "  names directly:"
+  echo "$NAMED" | sed 's/^/    /'
+  echo "  loads in total:"
   echo "$DEPS" | sed 's/^/    /'
 
+  # Judged on what the binary names, not on what the loader ends up
+  # mapping. libcurl's own dependency tree includes libssl and
+  # libcrypto, so the transitive form reported the #612 regression —
+  # a vendored libgit2 built `USE_HTTPS=OpenSSL` — for a binary whose
+  # libgit2 is clean and whose OpenSSL arrives through curl.
   for name in $FORBIDDEN; do
-    if echo "$DEPS" | grep -q "$name"; then
+    if echo "$NAMED" | grep -q "$name"; then
       echo "  ✗ $name is back — it was removed by the static-bin work" >&2
       FAILURES=$((FAILURES + 1))
+    elif echo "$DEPS" | grep -q "$name"; then
+      echo "  · $name is loaded, but nothing here names it — it belongs to a permitted library's own tree"
     fi
   done
 
@@ -188,8 +256,92 @@ if [ "$PROFILE" = "regression" ]; then
   exit 0
 fi
 
-# Not part of `regression`: that profile is deliberately the narrow,
-# blocking one — the named libraries and nothing else.
+# The `aro` binary itself, not what it produces (GitLab #610).
+#
+# This used to be asked as `--profile static`, which says "nothing at
+# all may be dynamic" — of an ordinary SwiftPM release build that needs
+# LLVM to generate code, libgit2 for the Git actions and libzmq for the
+# Jupyter kernel. It reported 38 findings and could never report fewer;
+# 28 of them were libcurl's own dependency tree, which belongs to the
+# distribution rather than to this repository.
+#
+# What is worth defending is narrower and actually true: the toolchain
+# names *these* libraries and no others. A new one appearing is a new
+# thing the release tarball has to tell people to install, which is
+# exactly what #610 was filed about.
+if [ "$PROFILE" = "toolchain" ]; then
+  if [ "$PLATFORM" != "linux" ]; then
+    echo "error: the toolchain profile is Linux-only" >&2
+    exit 2
+  fi
+
+  NAMED=$(direct_deps "$BINARY")
+  if [ "$NAMED" = "__NO_ELF_READER__" ]; then
+    echo "  ✗ neither readelf nor objdump is available; cannot read DT_NEEDED" >&2
+    exit 2
+  fi
+
+  echo "  names directly:"
+  echo "$NAMED" | sed 's/^/    /'
+  echo "  loads in total (what a target machine must be able to resolve):"
+  ldd "$BINARY" 2>/dev/null | sed 's/^/    /' || echo "    (ldd reported nothing)"
+
+  while IFS= read -r soname; do
+    [ -z "$soname" ] && continue
+    case "$soname" in
+      # The C runtime and what ships beside it.
+      libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|libutil.so*|libresolv.so*)
+        ;;
+      libstdc++.so*|libgcc_s.so*)
+        ;;
+      # Declared dependencies of the toolchain, each with a reason the
+      # release notes give: code generation, the Git actions, the
+      # Jupyter kernel's ZMQ transport, Foundation's URLSession, zlib.
+      libLLVM*.so*|libgit2.so*|libzmq.so*|libcurl.so*|libz.so*)
+        ;;
+      *)
+        echo "  ✗ new direct dependency of the toolchain: $soname" >&2
+        echo "    If this is intended, add it here and to the install" >&2
+        echo "    instructions in the release notes (GitLab #610)." >&2
+        FAILURES=$((FAILURES + 1))
+        ;;
+    esac
+  done <<< "$NAMED"
+
+  # Search paths, judged by a different rule than `aro build` output.
+  #
+  # #602's objection is that a produced binary must not publish the
+  # *build machine's* layout — a path under someone's home or a
+  # `.build` tree, which says where it was compiled and does not exist
+  # on the target. `/usr/lib/llvm-20/lib` is neither: it is where the
+  # distribution puts LLVM, it is where `aro` is supposed to find it,
+  # and the install instructions name the package that creates it.
+  while IFS= read -r rp; do
+    [ -z "$rp" ] && continue
+    case "$rp" in
+      '$ORIGIN'*|/usr/lib/*|/usr/lib64/*|/usr/local/lib*|/lib/*|/opt/*)
+        ;;
+      *)
+        echo "  ✗ build-machine search path baked into the toolchain: $rp" >&2
+        FAILURES=$((FAILURES + 1))
+        ;;
+    esac
+  done <<< "$(readelf -d "$BINARY" 2>/dev/null \
+                | sed -n -e 's/.*(RPATH).*\[\(.*\)\]/\1/p' \
+                         -e 's/.*(RUNPATH).*\[\(.*\)\]/\1/p' \
+                | tr ':' '\n')"
+
+  if [ "$FAILURES" -gt 0 ]; then
+    echo
+    echo "FAIL: $FAILURES undeclared direct dependenc$([ "$FAILURES" -eq 1 ] && echo y || echo ies) or search path$([ "$FAILURES" -eq 1 ] && echo "" || echo s)." >&2
+    exit 1
+  fi
+  echo "OK: the toolchain names only its declared dependencies."
+  exit 0
+fi
+
+# Not part of `regression` or `toolchain`: those profiles are
+# deliberately the narrow ones — the named libraries and nothing else.
 check_rpaths
 
 case "$PLATFORM" in

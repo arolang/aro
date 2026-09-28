@@ -813,9 +813,15 @@ public final class CCompiler {
             if linkedFoundationArchives.contains("-l_CFURLSessionInterface") {
                 args.append("-lcurl")
             }
-            if linkedFoundationArchives.contains("-l_CFXMLInterface") {
-                args.append("-lxml2")
-            }
+            // No `-lxml2`, even though `lib_CFXMLInterface.a` is named
+            // above. The archive is offered so that a program reaching
+            // FoundationXML links rather than fails; nothing in this tree
+            // does — `grep -rn 'import FoundationXML' Sources/` is empty —
+            // so naming libxml2 unconditionally put a dependency in every
+            // produced binary that no produced binary calls. That is the
+            // same mistake `-lxml2` made when it outlived the Kanna → SwiftSoup
+            // migration (GitLab #456), and `static:deps:app` caught it the
+            // second time within one pipeline.
         }
         // No unconditional -lxml2: the Parse action moved from Kanna to pure-Swift
         // SwiftSoup, so nothing in the runtime links libxml2 any more
