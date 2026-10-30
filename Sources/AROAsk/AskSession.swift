@@ -843,6 +843,8 @@ public actor AskSession {
             // followed by four good paragraphs is an answer with a preamble,
             // and regenerating it costs the reader the wait and gains
             // nothing (GitLab #872).
+            // The corrective retries below. A retry the window cannot take
+            // leaves the block with `break retries` (GitLab #941).
             retries: do {
             if stripped.truncatedDuringThinking
                 && stripped.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

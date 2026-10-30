@@ -209,7 +209,9 @@ public final class ResidentServer: @unchecked Sendable {
     private let model: String
     private let idleTimeout: TimeInterval
     private let path: String
+    #if canImport(Darwin)
     private var pressure: DispatchSourceMemoryPressure?
+    #endif
     private var shouldExit = false
 
     public init(backend: any LMBackend, model: String, idleTimeout: TimeInterval,
@@ -243,6 +245,7 @@ public final class ResidentServer: @unchecked Sendable {
     }
 
     private func watchMemoryPressure(log: @escaping @Sendable (String) -> Void) {
+        #if canImport(Darwin)
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical])
         source.setEventHandler { [weak self] in
             guard let self else { return }
@@ -258,6 +261,9 @@ public final class ResidentServer: @unchecked Sendable {
         }
         source.resume()
         pressure = source
+        #endif
+        // Elsewhere there is no memory-pressure source to watch; the idle
+        // timeout is the only eviction.
     }
 
     private func handle(_ fd: Int32, log: (String) -> Void) {
