@@ -323,6 +323,29 @@ class TestDigests(unittest.TestCase):
             (Path(tmp) / 'b.txt').write_text('changed')
             self.assertEqual(sr.digest_path(Path(tmp) / '*.aro', memo), d1)
 
+    def test_config_values_skip_objects_that_render_with_an_address(self):
+        # FIXTRAIN_RULES holds compiled regexes; str() of one differs in every
+        # process, which made every pair writer look changed on every run.
+        import re
+        from types import SimpleNamespace
+        cfg = SimpleNamespace(RULES=[(re.compile('x'), lambda s: s)],
+                              NAMES=('a', 'b'), ROOT=Path('/tmp/r'))
+        values = sr.config_values(cfg, {'RULES', 'NAMES', 'ROOT'})
+        self.assertNotIn('RULES', values)
+        self.assertEqual(values['ROOT'], '/tmp/r')
+        self.assertIn('NAMES', values)
+
+    def test_real_config_values_are_stable_across_processes(self):
+        import subprocess
+        code = ('import json, stage_runner as sr, config; from pathlib import Path;'
+                'cl = sr.code_closure(Path("notebooks/10_book_qa_pairs.ipynb"), ["lib", "scripts"]);'
+                'print(json.dumps(sr.config_values(config, cl["config_names"]), sort_keys=True))')
+        env = dict(os.environ, PYTHONPATH=f'{TRAIN / "lib"}:{TRAIN / "scripts"}')
+        outs = [subprocess.run([sys.executable, '-c', code], cwd=TRAIN, env=env,
+                               capture_output=True, text=True).stdout.strip().splitlines()[-1]
+                for _ in range(2)]
+        self.assertEqual(outs[0], outs[1])
+
     def test_parse_stage_list(self):
         self.assertEqual(sr.parse_stage_list('11, 14b,22_distillation,'),
                          {'11', '14b', '22'})

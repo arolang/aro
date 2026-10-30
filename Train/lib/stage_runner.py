@@ -795,6 +795,10 @@ def _package_version(name):
         return 'absent'
 
 
+def _unserialisable(obj):
+    raise TypeError(type(obj).__name__)
+
+
 def config_values(config_module, names):
     """JSON-able values of the config names a stage uses.
 
@@ -820,7 +824,12 @@ def config_values(config_module, names):
             if isinstance(value, (set, frozenset)):
                 value = sorted(value, key=str)
             try:
-                text = json.dumps(value, sort_keys=True, default=str)
+                # No default=str: a compiled regex or a function renders with
+                # its memory address, which differs in every process. Values
+                # that are not plain data are covered by their source instead.
+                text = json.dumps(value, sort_keys=True,
+                                  default=lambda o: str(o) if isinstance(o, Path)
+                                  else _unserialisable(o))
             except (TypeError, ValueError):
                 continue
             out[name] = text if len(text) <= 4096 else _sha_text(text)
