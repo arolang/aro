@@ -174,6 +174,8 @@ def _files_in(path):
     p = Path(path)
     if not p.exists():
         return 0
+    if p.is_file():
+        return 1          # 01 also clears single resume files (comment_pairs.jsonl)
     return sum(1 for f in p.rglob('*') if f.is_file())
 
 
@@ -576,8 +578,9 @@ TEACHER_IS_INFERENCE_ONLY = (
 # refuse_teacher_training(). 07 is the warm-start adapter and 21 the iterative
 # LoRA rounds: their only readers are other teacher stages, NB11/NB22's
 # generator (which uses the base teacher when the flag holds) and packaging's
-# fallbacks, so under the flag they cost hours and feed nothing.
-TEACHER_TRAINING_STAGES = ('07', '18', '19', '21')
+# fallbacks, so under the flag they cost hours and feed nothing. 20 trains
+# nothing but evaluates 18's adapter, which under the flag does not exist.
+TEACHER_TRAINING_STAGES = ('07', '18', '19', '20', '21')
 
 
 def refuse_teacher_training(stage):
@@ -731,16 +734,19 @@ GITHUB_WIKI  = 'git@github.com:arolang/aro.wiki.git'
 # ── mlx-lm loader ────────────────────────────────────────────────────────────
 
 def ensure_mlx_lm():
-    """Import mlx_lm, installing it if missing. Returns (load, generate, make_sampler)."""
+    """Import mlx_lm, installing it if missing. Returns (load, generate, make_sampler).
+
+    The three are gen_cache's drop-in versions (GitLab #943): same signatures
+    as mlx_lm's, but `load` records which model and adapter it loaded,
+    `make_sampler` remembers its parameters, and `generate` answers a call it
+    has answered before from output/work/gen_cache instead of the GPU.
+    """
     try:
-        from mlx_lm import load, generate as mlx_generate
-        from mlx_lm.sample_utils import make_sampler
-        return load, mlx_generate, make_sampler
+        import mlx_lm  # noqa: F401
     except ModuleNotFoundError:
         subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'mlx-lm'], check=True)
-        from mlx_lm import load, generate as mlx_generate
-        from mlx_lm.sample_utils import make_sampler
-        return load, mlx_generate, make_sampler
+    import gen_cache
+    return gen_cache.load, gen_cache.generate, gen_cache.make_sampler
 
 
 # ── Generation heartbeat ─────────────────────────────────────────────────────
