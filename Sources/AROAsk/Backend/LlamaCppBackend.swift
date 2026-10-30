@@ -14,6 +14,7 @@ public actor LlamaCppBackend: LMBackend {
     private let modelPath: URL
     private let runnerBinary: String
     private let port: Int
+    private let draft: DraftModelConfig?
     private var process: Process?
     private var client: OpenAIClient?
 
@@ -21,10 +22,17 @@ public actor LlamaCppBackend: LMBackend {
         modelIdentifier: String,
         modelPath: URL,
         runnerBinary: String? = nil,
-        port: Int? = nil
+        port: Int? = nil,
+        draft: DraftModelConfig? = nil
     ) throws {
+        guard ModelFileKind.isGGUF(modelPath) else {
+            throw LMBackendError.invalidResponse(
+                "llama-server loads a .gguf file, not \(modelPath.lastPathComponent). "
+                + "Use the model's GGUF build (ARO_ASK_FORMAT=gguf) or the MLX backend.")
+        }
         self.modelIdentifier = modelIdentifier
         self.modelPath = modelPath
+        self.draft = draft
         if let r = runnerBinary {
             self.runnerBinary = r
         } else if let found = ProcessRunner.which("llama-server") {
@@ -39,13 +47,7 @@ public actor LlamaCppBackend: LMBackend {
         if process != nil { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: runnerBinary)
-        p.arguments = [
-            "--model", modelPath.path,
-            "--host", "127.0.0.1",
-            "--port", String(port),
-            "--ctx-size", "8192",
-            "--jinja",
-        ]
+        p.arguments = Self.arguments(model: modelPath, port: port, draft: draft)
         if ProcessInfo.processInfo.environment["ARO_ASK_VERBOSE"] == nil {
             p.standardOutput = FileHandle(forWritingAtPath: "/dev/null")
             p.standardError = FileHandle(forWritingAtPath: "/dev/null")
@@ -55,6 +57,35 @@ public actor LlamaCppBackend: LMBackend {
         let endpoint = URL(string: "http://127.0.0.1:\(port)")!
         self.client = OpenAIClient(endpoint: endpoint)
         try await waitForReady()
+    }
+
+    /// The llama-server command line (GitLab #940).
+    ///
+    /// `-ngl 99` offloads every layer to the GPU when there is one and is
+    /// harmless when there is not; `--cache-reuse 256` lets a request reuse
+    /// the cached prefix it shares with the previous one, which for `aro ask`
+    /// is the ~5k-token system prompt and tool schemas sent on every turn.
+    /// Flash attention is left to llama.cpp's own default (`auto` in current
+    /// builds): the flag changed from a switch to `on|off|auto`, and either
+    /// spelling breaks the other generation of llama-server.
+    /// A draft model (GitLab #939, opt-in) adds `--model-draft` and offloads
+    /// it too. The draft length is llama.cpp's own: the flag that sets it was
+    /// `--draft-max` and is now `--spec-draft-n-max`, and current builds
+    /// refuse the old spelling, so `ARO_ASK_NUM_DRAFT` applies to MLX only.
+    static func arguments(model: URL, port: Int, draft: DraftModelConfig?) -> [String] {
+        var args = [
+            "--model", model.path,
+            "--host", "127.0.0.1",
+            "--port", String(port),
+            "--ctx-size", "8192",
+            "--jinja",
+            "-ngl", "99",
+            "--cache-reuse", "256",
+        ]
+        if let draft {
+            args += ["--model-draft", draft.path.path, "-ngld", "99"]
+        }
+        return args
     }
 
     private func waitForReady() async throws {

@@ -118,6 +118,14 @@ private struct HFTokenizerLoader: TokenizerLoader, Sendable {
     }
 }
 
+/// A model handed from one container's isolation to another's generate call.
+/// MLXLMCommon has the same box, but package-internal; the weights are fully
+/// evaluated before this crosses, and only one request reads it at a time.
+final class UncheckedModelBox: @unchecked Sendable {
+    let value: any LanguageModel
+    init(_ value: any LanguageModel) { self.value = value }
+}
+
 /// Native MLX backend that loads and runs the model in-process using Apple's
 /// MLX framework. No Python, no subprocess, no HTTP server.
 ///
@@ -129,9 +137,16 @@ public actor NativeMLXBackend: LMBackend {
 
     private var container: ModelContainer?
 
-    public init(modelIdentifier: String, modelDirectory: URL) {
+    /// Speculative decoding (GitLab #939): opt-in, nil unless a draft model
+    /// was named. Same tokenizer as the main model, by construction.
+    private let draft: DraftModelConfig?
+    private var draftContainer: ModelContainer?
+
+    public init(modelIdentifier: String, modelDirectory: URL,
+                draft: DraftModelConfig? = nil) {
         self.modelIdentifier = modelIdentifier
         self.modelDirectory = modelDirectory
+        self.draft = draft
     }
 
     public func start() async throws {
@@ -162,10 +177,29 @@ public actor NativeMLXBackend: LMBackend {
         if verbose {
             FileHandle.standardError.write(Data("  Model loaded.\n".utf8))
         }
+
+        if let draft {
+            // A draft that will not load costs the speed-up, not the answer.
+            do {
+                draftContainer = try await LLMModelFactory.shared.loadContainer(
+                    from: draft.path,
+                    using: tokenizerLoader
+                )
+                if verbose {
+                    FileHandle.standardError.write(Data(
+                        "  Draft model loaded (\(draft.numDraftTokens) tokens/round): \(draft.path.path)\n".utf8))
+                }
+            } catch {
+                FileHandle.standardError.write(Data(
+                    "  draft model not loaded (\(error)) — decoding without it\n".utf8))
+                draftContainer = nil
+            }
+        }
     }
 
     public func stop() async {
         container = nil
+        draftContainer = nil
     }
 
     public func chat(request: LMChatRequest) async throws -> LMChatResponse.Choice.Message {
@@ -231,10 +265,33 @@ public actor NativeMLXBackend: LMBackend {
         // number or guess at it; here the tokens are already in hand, so the
         // budget gets a measurement rather than an estimate.
         let promptTokens = lmInput.text.tokens.size
-        let stream = try await container.generate(
-            input: lmInput,
-            parameters: genParams
-        )
+        let stream: AsyncStream<Generation>
+        if let draftContainer, let draft {
+            // Speculative decoding: the draft proposes, the main model
+            // verifies. MLXLMCommon's generate(…draftModel:) takes the
+            // draft's LanguageModel itself, which lives inside its own
+            // container; it is read out once per request, the way
+            // ChatSession does it.
+            let draftModel = await draftContainer.perform { context in
+                UncheckedModelBox(context.model)
+            }
+            let params = genParams
+            let numDraft = draft.numDraftTokens
+            stream = try await container.perform(nonSendable: lmInput) { context, input in
+                try MLXLMCommon.generate(
+                    input: input,
+                    parameters: params,
+                    context: context,
+                    draftModel: draftModel.value,
+                    numDraftTokens: numDraft
+                )
+            }
+        } else {
+            stream = try await container.generate(
+                input: lmInput,
+                parameters: genParams
+            )
+        }
         var accumulated = ""
         for try await generation in stream {
             switch generation {

@@ -464,6 +464,18 @@ HPARAMS = {
                                 # genuinely run past 4096, and truncating one
                                 # mid-turn teaches a conversation that stops.
     }),
+
+    # Speculative-decoding draft (GitLab #939, scripts/draft_model.py, optional
+    # and off by default): Qwen3-0.6B LoRA-tuned on the student's own mixture.
+    # The student's values, except the rate: a 0.6B base moves further per
+    # step than an 8B, so it takes the boosters' 1e-5, not the student's 2e-5.
+    'draft': dict(_SHARED, **{
+        'lora_layers':   16,
+        'learning_rate': 1e-5,
+        'batch_size':    4,     # 0.6B: four rows fit where the 8B fits one
+        'grad_accum':    4,     # effective 16, the student's
+        'iters':         1000,
+    }),
 }
 
 
@@ -490,6 +502,16 @@ def hparams_record(stage, **overrides):
     row['effective_batch'] = row.get('batch_size', 1) * row.get('grad_accum', 1)
     return row
 
+
+# The base of the speculative-decoding draft (HPARAMS['draft'], GitLab #939):
+# Qwen3-0.6B, because a draft must share the 8B student's tokenizer.
+DRAFT_BASE_MODEL_ID = 'mlx-community/Qwen3-0.6B-bf16'
+
+# How NB27 quantizes the release (GitLab #938). A name from
+# quantization.FORMATS; `ARO_RELEASE_QUANT` overrides it for one run. Stays
+# 6-bit gs32 until scripts/quant_study.py has measured the 8B student — the
+# study on a 0.6B toy is evidence about the harness, not about the student.
+RELEASE_QUANT = '6bit-gs32'
 
 FINETUNE_MODELS_DIR = MODELS_DIR / 'finetune'
 ITERATIVE_MODELS_DIR = MODELS_DIR / 'iterative'
