@@ -149,6 +149,22 @@ STAGES = {
     '16_eval_derived_merge': _io(
         inputs=('train:data/corpus/eval_derived', 'pairs:<', *_GATE),
         outputs=('pairs:NB15b',)),
+    # Script stages that write training data (GitLab #797); see Train/README.md.
+    '28_diagnostic_repairs': _io(
+        inputs=('train:data/corpus/seeds/28_repairs', 'pairs:<', *_GATE),
+        outputs=('pairs:NB28_repairs',)),
+    '30_fim_pairs': _io(
+        inputs=(_EXAMPLES, 'app:', 'pairs:<', *_GATE),
+        outputs=('pairs:NB30_fim',)),
+    # Ground-truth applications, tests and plugin scaffolds; the teacher
+    # writes the tests for examples that have none (its prompts need the KB's
+    # system prompt).
+    '36_full_application_pairs': _io(
+        inputs=(_EXAMPLES, _KB, 'pairs:<', *_GATE),
+        outputs=('pairs:NB36_apps', 'pairs:NB36_tests?', 'pairs:NB36_plugins')),
+    '38_ask_feedback_pairs': _io(
+        inputs=('train:data/corpus/seeds/ask_feedback', 'pairs:<', *_GATE),
+        outputs=('pairs:NB38_ask?', 'work:preference/ask_feedback_pairs.jsonl?')),
     # Preference pairs for the student (GitLab #799, #927). Rewritten whole
     # on every run; the schema is in scripts/35_preference_pairs.py and the
     # paths in lib/paths.py (PREFERENCE_DIR). Its sources are every earlier

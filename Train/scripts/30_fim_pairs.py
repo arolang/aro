@@ -69,10 +69,39 @@ NOTEBOOK_TAG = 'NB30_fim'
 RNG = random.Random(30_2026)
 
 
+import aro_oracle  # noqa: E402
+
+# ARO_BIN first, then the checkout's build, then PATH — never a stale
+# installed `aro` answering for this worktree's grammar.
+ARO = aro_oracle.aro_bin() or 'aro'
+
+
 def aro_check_dir(files: dict) -> bool:
     """Sandboxed `aro check` over {filename: content} (GitLab #804)."""
-    r = sandbox.run_program_dir(['aro', 'check'], extra_files=files, timeout=30)
+    r = sandbox.run_program_dir([ARO, 'check'], extra_files=files, timeout=30)
     return r.returncode == 0
+
+
+def application_of(path: Path) -> dict:
+    """The application `path` belongs to, as {relative path: text}.
+
+    A file is checked with its siblings: a handler file on its own has no
+    entry point and names events its siblings emit, so checking it alone
+    rejects most multi-file examples for being excerpts.
+    """
+    roots = [_REPO / 'Examples']
+    if ARO_APPLICATION_ROOT:
+        roots.append(Path(ARO_APPLICATION_ROOT))
+    app = path.parent
+    while app.parent not in roots and app.parent != app and \
+            not (app / 'expected.txt').exists() and not (app / 'main.aro').exists():
+        app = app.parent
+    files = {str(f.relative_to(app)): f.read_text(errors='replace')
+             for f in sorted(app.rglob('*.aro'))
+             if 'Plugins' not in f.relative_to(app).parts}
+    if (app / 'openapi.yaml').exists():
+        files['openapi.yaml'] = (app / 'openapi.yaml').read_text()
+    return files
 
 
 def collect_aro_files() -> list[Path]:
@@ -108,12 +137,17 @@ def build_pairs(per_file: int) -> tuple[list[dict], dict]:
     dedup = NearDuplicateIndex(threshold=0.9)
     pairs = []
 
+    verdicts = {}
     for path in collect_aro_files():
         text = path.read_text(errors='replace')
         if len(text) > 8000 or text.count('\n') < 8:
             continue
         stats['files'] += 1
-        if not aro_check_dir({'main.aro': text}):
+        app = application_of(path)
+        key = tuple(sorted(app.items()))
+        if key not in verdicts:
+            verdicts[key] = bool(app) and aro_check_dir(app)
+        if not verdicts[key]:
             stats['unchecked'] += 1
             continue
 
@@ -157,9 +191,13 @@ def main():
     args = ap.parse_args()
     opts = stage_runner.StageOptions.from_args(args)
 
-    probe = subprocess.run(['aro', '--version'], capture_output=True)
-    if probe.returncode != 0:
-        sys.exit('no working `aro` on PATH — refusing to emit unvalidated fim data')
+    try:
+        probe = subprocess.run([ARO, '--version'], capture_output=True)
+    except OSError:
+        probe = None
+    if probe is None or probe.returncode != 0:
+        sys.exit('no working `aro` — refusing to emit unvalidated fim data')
+    print(f'aro binary: {ARO}')
 
     pairs, stats = build_pairs(args.per_file)
     pairs = opts.apply(pairs)

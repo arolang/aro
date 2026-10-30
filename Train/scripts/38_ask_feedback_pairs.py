@@ -44,7 +44,11 @@ import config  # noqa: E402
 import revalidate_corpus as rc  # noqa: E402
 
 SEEDS_DIR = SCRIPT_DIR.parent / 'data' / 'corpus' / 'seeds' / 'ask_feedback'
-DEFAULT_OUT = SCRIPT_DIR.parent / 'output' / 'work' / 'dpo' / 'ask_feedback_pairs.jsonl'
+# Beside the other preference files the student's preference pass reads
+# (lib/paths.py PREFERENCE_DIR; schema in scripts/35_preference_pairs.py).
+# work/dpo/ is the teacher's (NB19), which reads the seeds itself.
+import paths  # noqa: E402
+DEFAULT_OUT = paths.PREFERENCE_DIR / 'ask_feedback_pairs.jsonl'
 DEFAULT_TAG = 'NB38_ask'
 
 REPAIR_INSTRUCTION = (
@@ -226,7 +230,7 @@ def main(argv=None):
                              'Train/data/corpus/seeds/ask_feedback)')
     parser.add_argument('--out', type=Path, default=DEFAULT_OUT,
                         help='DPO triples destination (default '
-                             'Train/output/work/dpo/ask_feedback_pairs.jsonl)')
+                             'Train/output/work/preference/ask_feedback_pairs.jsonl)')
     parser.add_argument('--no-save', action='store_true',
                         help='skip the corpus append of the repair rows')
     parser.add_argument('--limit', type=int, default=0)

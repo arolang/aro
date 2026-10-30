@@ -26,8 +26,35 @@ parsed one. Nothing is kept that the toolchain did not verify.
 The stage needs the GPU and so runs then; it is dry-runnable now, and its
 unit tests use a fake model with the real binary as the judge.
 
-    python3 Train/scripts/36_full_application_pairs.py --dry-run
-    python3 Train/scripts/36_full_application_pairs.py \
+**Ground-truth applications (GitLab #797).** The product goal is "natural
+language in, a valid ARO application out", and the corpus had almost none of
+it: 14 multi-file rows, zero `full_application`, no Given/When/Then at all.
+The repository already holds the answer key — every `Examples/<Name>/` was
+written from its `plan.md` and has an `expected.txt` it must reproduce — so
+the pipeline-stage run of this script (no arguments) mines it, no model
+needed for the first three sources:
+
+  examples   plan.md → the whole application (`## <file>` per file),
+             kept when `aro check` passes on the directory, `aro run` matches
+             expected.txt where the example terminates on its own, and its
+             colocated tests pass where it has them;
+  tests      application → its ARO-0015 test file, kept when `aro test` passes;
+  plugins    "scaffold a <lang> plugin" → `aro new plugin … --lang <lang>` and
+             the files it writes, kept when the scaffold builds and an
+             application that calls its action runs (where the toolchain for
+             that language is installed);
+  teacher-tests  the teacher writes Given/When/Then tests for a verified
+             example that has none; kept when `aro test` passes on the
+             original AND fails on a semantic mutant of it (a test that
+             cannot tell a broken program from a working one teaches
+             nothing). Needs the model; skipped when it cannot be loaded.
+
+  gen_todo   the GEN_TODO recovery loop above (needs --model or the teacher).
+
+    python3 Train/scripts/36_full_application_pairs.py              # stage: examples,tests,plugins,teacher-tests
+    python3 Train/scripts/36_full_application_pairs.py --source examples,tests --no-save
+    python3 Train/scripts/36_full_application_pairs.py --source gen_todo --dry-run
+    python3 Train/scripts/36_full_application_pairs.py --source gen_todo \
         --model models/distill/fused --n 120
 """
 from __future__ import annotations
@@ -223,10 +250,17 @@ def grade_application(main_aro, openapi_yaml, run_timeout=10):
     return True, 'accepted', grade
 
 
-def make_chat_fn(model_path, temperature=0.6, max_tokens=1600):
+def make_chat_fn(model_path, temperature=0.6, max_tokens=1600,
+                 with_system_prompt=True):
     """The model as a chat function, the way the notebooks build one.
     Returns None when mlx or the model itself cannot be loaded — the caller
-    decides whether that is fatal or a dry run."""
+    decides whether that is fatal or a dry run.
+
+    The ARO system prompt is built before the model is loaded: it needs the
+    knowledge base, and finding that missing after a 60 GB load wastes the
+    load. A caller whose task is not ARO (39 asks for Python) passes
+    with_system_prompt=False."""
+    system_prompt = config.build_system_prompt() if with_system_prompt else None
     try:
         load, generate, make_sampler = config.ensure_mlx_lm()
         model, tokenizer = load(str(config.local_model_path(model_path)))
@@ -241,7 +275,7 @@ def make_chat_fn(model_path, temperature=0.6, max_tokens=1600):
         return generate(model, tokenizer, prompt=prompt,
                         max_tokens=max_toks, sampler=sampler, verbose=False)
 
-    chat.system_prompt = config.build_system_prompt()
+    chat.system_prompt = system_prompt
     return chat
 
 
@@ -324,10 +358,423 @@ def prompt_pool(source: Path | None, limit: int, seed: int) -> list[str]:
     return prompts[:limit] if limit else prompts
 
 
+# ── Ground-truth applications, tests and plugin scaffolds (GitLab #797) ──────
+
+APPS_TAG = 'NB36_apps'
+TESTS_TAG = 'NB36_tests'
+PLUGINS_TAG = 'NB36_plugins'
+# A whole application is one assistant turn; past this it no longer fits the
+# student's sequence budget next to the system prompt, and is left out.
+MAX_APP_CHARS = 14000
+_FENCE_LANG = {'.aro': 'aro', '.yaml': 'yaml', '.yml': 'yaml', '.store': 'yaml',
+               '.json': 'json', '.csv': 'csv', '.html': 'html', '.md': 'markdown',
+               '.c': 'c', '.h': 'c', '.cpp': 'cpp', '.hpp': 'cpp', '.py': 'python',
+               '.rs': 'rust', '.swift': 'swift', '.toml': 'toml'}
+
+
+def render_files(files: dict) -> str:
+    """`## <path>` + a fenced block per file: the multi-file answer shape
+    config.looks_like_multi_file_application() recognises. The contract
+    first, then main.aro, then the rest."""
+    def order(name):
+        return (name != 'openapi.yaml', name != 'main.aro', name)
+    parts = []
+    for name in sorted(files, key=order):
+        lang = _FENCE_LANG.get(Path(name).suffix.lower(), '')
+        if name == 'Makefile':
+            lang = 'makefile'
+        parts.append(f'## {name}\n```{lang}\n{files[name].rstrip()}\n```')
+    return '\n\n'.join(parts)
+
+
+def _is_test_file(name, text):
+    return name.endswith('.aro') and aro_oracle.has_tests(text)
+
+
+def example_application_pairs(apps=None):
+    """plan.md → the whole verified application. (rows, stats)."""
+    import example_apps
+    stats = {'examples': 0, 'kept': 0, 'by_rung': {}, 'skipped': {}}
+    rows = []
+
+    def skip(why):
+        stats['skipped'][why] = stats['skipped'].get(why, 0) + 1
+
+    for app in (example_apps.discover() if apps is None else apps):
+        stats['examples'] += 1
+        if not app.plan.strip():
+            skip('no plan.md')
+            continue
+        if (app.dir / 'Plugins').exists() or (app.dir / 'plugins').exists():
+            skip('needs a plugin')
+            continue
+        if sum(len(t) for t in app.files.values()) > MAX_APP_CHARS:
+            skip('too long for one answer')
+            continue
+        ok, out = example_apps.check_files(app.files)
+        if ok is not True:
+            skip('aro check fails')
+            continue
+        grade = {'check': True, 'run': None, 'test': None,
+                 'aro_version': aro_oracle.aro_version()}
+        runs, _why = example_apps.runnable(app)
+        if runs:
+            matched, _out, why = example_apps.verify(app)
+            if not matched:
+                skip('run does not match expected.txt')
+                continue
+            grade['run'] = True
+        if any(_is_test_file(n, t) for n, t in app.files.items()):
+            test_ok, _out = example_apps.test_files(app.files)
+            if test_ok is False:
+                skip('aro test fails')
+                continue
+            grade['test'] = test_ok
+        rung = 'test' if grade['test'] else 'run' if grade['run'] else 'check'
+        stats['by_rung'][rung] = stats['by_rung'].get(rung, 0) + 1
+        stats['kept'] += 1
+        rows.append({
+            'instruction': app.plan.strip(),
+            'output': render_files(app.files),
+            'task_type': 'full_application',
+            'source': f'example_app:{app.name}',
+            'verification_rung': rung,
+            'execution_verified': rung in ('run', 'test'),
+            '_example_application': {'name': app.name, 'grade': grade,
+                                     'files': sorted(app.files)},
+        })
+    return rows, stats
+
+
+TEST_INSTRUCTION = (
+    'Write ARO-0015 colocated tests for this ARO application: a file `{name}` '
+    'of Given/When/Then feature sets whose business activity ends in `Test`, '
+    'checking the values the application computes. `aro test` must pass.\n\n'
+    '{app}')
+# What the teacher is told on top: a test that recomputes the answer in its
+# own statements passes whatever the application does.
+# The 30B teacher's first attempt (smoke, 2026-10-31) put `Test` in the
+# feature-set NAME and wrote `from the Application.X` — neither is a test
+# to `aro test` — so the shape is shown, not described.
+TEACHER_TEST_HINT = (
+    '\n\nEach test binds the inputs with `Given`, calls a feature set of the '
+    'application with `When`, and asserts with `Then`. The BUSINESS ACTIVITY '
+    '(after the colon) ends in `Test`, and the called feature set is named in '
+    'angle brackets:\n\n'
+    '```aro\n(remaining-stock-test: Shop Test) {\n'
+    '    Given the <stock> with 10.\n'
+    '    Given the <sold> with 3.\n'
+    '    When the <left> from the <remaining-stock>.\n'
+    '    Then the <left> with 7.\n}\n```\n\n'
+    'Answer with one ```aro block holding the whole file.')
+# A feature set a test can call: not the entry point, and it returns a value.
+_CALLABLE_RE = re.compile(
+    r'^\((?!Application-)([^():\n]+):[^()\n]*\)\s*\{(?:(?!^\().)*?'
+    r'Return an? <\w+: status> with <', re.M | re.S)
+
+
+def _without_tests(files):
+    return {n: t for n, t in files.items() if not _is_test_file(n, t)}
+
+
+def existing_test_pairs(apps=None):
+    """Application → its own, passing ARO-0015 test file. (rows, stats)."""
+    import example_apps
+    stats = {'with_tests': 0, 'kept': 0, 'skipped': {}}
+    rows = []
+    for app in (example_apps.discover() if apps is None else apps):
+        tests = {n: t for n, t in app.files.items() if _is_test_file(n, t)}
+        if not tests:
+            continue
+        stats['with_tests'] += 1
+        if (app.dir / 'Plugins').exists():
+            stats['skipped']['needs a plugin'] = stats['skipped'].get('needs a plugin', 0) + 1
+            continue
+        ok, _out = example_apps.test_files(app.files)
+        if ok is not True:
+            stats['skipped']['aro test fails'] = stats['skipped'].get('aro test fails', 0) + 1
+            continue
+        body = _without_tests(app.files)
+        if sum(len(t) for t in body.values()) > MAX_APP_CHARS:
+            continue
+        for name, text in tests.items():
+            rows.append({
+                'instruction': TEST_INSTRUCTION.format(name=name, app=render_files(body)),
+                'output': f'## {name}\n```aro\n{text.rstrip()}\n```',
+                'task_type': 'test_authoring',
+                'source': f'example_tests:{app.name}',
+                'verification_rung': 'test',
+                'execution_verified': True,
+            })
+            stats['kept'] += 1
+    return rows, stats
+
+
+def teacher_test_pairs(chat_fn, apps=None, limit=0):
+    """The teacher writes tests for verified examples that have none.
+
+    Kept when `aro test` passes on the application and FAILS once one of
+    lib/semantic_mutations' mistakes is made in it — the tests must be able
+    to tell a broken program from the working one.
+    """
+    import example_apps
+    import semantic_mutations as sm
+    stats = {'candidates': 0, 'asked': 0, 'no_block': 0, 'not_a_test_file': 0,
+             'fails_on_original': 0,
+             'blind_to_mutants': 0, 'kept': 0}
+    rows = []
+    for app in (example_apps.discover() if apps is None else apps):
+        if limit and stats['asked'] >= limit:
+            break
+        if any(_is_test_file(n, t) for n, t in app.files.items()):
+            continue
+        aro_files = app.aro_files
+        if len(aro_files) != 1 or len(app.files) != 1:
+            continue                    # one-file applications: the test sits beside it
+        runs, _ = example_apps.runnable(app)
+        if not runs or not example_apps.verify(app)[0]:
+            continue
+        name, code = next(iter(aro_files.items()))
+        if not _CALLABLE_RE.search(code):
+            continue                    # nothing a `When` can call
+        candidates = [m for _c, m, _d in sm.mutants(code)]
+        if not candidates:
+            continue
+        stats['candidates'] += 1
+        instruction = TEST_INSTRUCTION.format(name='tests.aro',
+                                              app=render_files(app.files))
+        stats['asked'] += 1
+        reply = chat_fn([{'role': 'user', 'content': instruction + TEACHER_TEST_HINT}])
+        blocks = aro_oracle.aro_blocks(reply or '')
+        test_code = next((b.strip() for b in blocks if aro_oracle.has_tests(b)), None)
+        if not test_code:
+            stats['no_block' if not blocks else 'not_a_test_file'] += 1
+            continue
+        ok, _out = example_apps.test_files({**app.files, 'tests.aro': test_code})
+        if ok is not True:
+            stats['fails_on_original'] += 1
+            continue
+        killed = 0
+        for mutant in candidates[:6]:
+            m_ok, _m_out = example_apps.test_files({name: mutant, 'tests.aro': test_code})
+            if m_ok is False:
+                killed += 1
+        if not killed:
+            stats['blind_to_mutants'] += 1
+            continue
+        stats['kept'] += 1
+        rows.append({
+            'instruction': instruction,
+            'output': f'## tests.aro\n```aro\n{test_code}\n```',
+            'task_type': 'test_authoring',
+            'source': f'teacher_tests:{app.name}',
+            'verification_rung': 'test',
+            'execution_verified': True,
+            '_teacher_tests': {'mutants_killed': killed,
+                               'mutants_tried': min(6, len(candidates))},
+        })
+    return rows, stats
+
+
+PLUGIN_LANGS = ('c', 'cpp', 'python', 'aro', 'rust', 'swift')
+# `aro run` builds a Swift plugin itself, in ~5 minutes on a cold cache; Rust
+# (cargo, warm registry) and C take seconds, Python and ARO need no build.
+_SLOW_LANGS = {'swift'}
+_LANG_NAME = {'c': 'C', 'cpp': 'C++', 'python': 'Python', 'aro': 'ARO',
+              'rust': 'Rust', 'swift': 'Swift'}
+PLUGIN_SPECS = (
+    ('text-tools', ('--actions',), 'with an example action'),
+    ('unit-convert', ('--actions', '--qualifiers'), 'with an action and a qualifier'),
+)
+# Files the scaffold vendors verbatim (the SDK headers): named in the answer,
+# not reproduced — they are the SDK's, not the plugin author's.
+_VENDORED = re.compile(r'(^|/)include/aro_plugin_sdk\.h(pp)?$')
+# The scaffold still writes the deprecated `handler:` key inside `provides:`,
+# which the runtime warns about (GitLab #825); the answer teaches the
+# manifest the runtime wants, so the legacy line is left out — and the
+# manifest is verified WITHOUT it.
+_LEGACY_HANDLER = re.compile(r'^\s*handler:\s*\S+\s*\n', re.M)
+
+
+def _handle(name):
+    return ''.join(part.capitalize() for part in name.split('-'))
+
+
+def _build_plugin(plugin_dir: Path, lang: str, timeout=600):
+    """Build what `aro run` does not build itself. (ok, note)."""
+    # `aro run` builds C (cc), Rust (cargo) and Swift (swift build) plugins on
+    # first load; a C++ scaffold ships a Makefile it does not run.
+    cmd = None
+    if lang == 'cpp' and (plugin_dir / 'Makefile').exists():
+        cmd = ['make']
+    if cmd is None:
+        return True, 'built by aro run'
+    import shutil as _sh
+    if not _sh.which(cmd[0]):
+        return None, f'{cmd[0]} not installed'
+    try:
+        r = subprocess.run(cmd, cwd=plugin_dir, capture_output=True, text=True,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, f'{cmd[0]} timed out'
+    return r.returncode == 0, ((r.stderr or r.stdout).strip()[-300:] or 'built')
+
+
+def scaffold_plugin(name, lang, flags, *, build=True, binary=None):
+    """Scaffold, clean, build and load one plugin. (files, grade) or (None, why)."""
+    import tempfile
+    binary = binary or aro_oracle.aro_bin()
+    with tempfile.TemporaryDirectory(prefix='aro-plugin-') as tmp:
+        app = Path(tmp)
+        r = subprocess.run([binary, 'new', 'plugin', name, '--lang', lang,
+                            *flags, '-d', str(app)], capture_output=True,
+                           text=True, cwd=app, timeout=60)
+        if r.returncode != 0:
+            return None, f'aro new plugin failed: {(r.stderr or r.stdout)[:200]}'
+        root = app / 'Plugins' / name
+        manifest = root / 'plugin.yaml'
+        if manifest.exists():
+            manifest.write_text(_LEGACY_HANDLER.sub('', manifest.read_text()))
+        files = {}
+        vendored = []
+        for f in sorted(root.rglob('*')):
+            if not f.is_file():
+                continue
+            rel = str(f.relative_to(app))
+            if _VENDORED.search(rel):
+                vendored.append(rel)
+                continue
+            files[rel] = f.read_text()
+        grade = {'scaffold': True, 'build': None, 'load': None,
+                 'vendored': vendored, 'aro_version': aro_oracle.aro_version()}
+        if not build:
+            return files, grade
+        ok, note = _build_plugin(root, lang)
+        grade['build'], grade['build_note'] = ok, note
+        if ok is not True:
+            return files, grade
+        handle = _handle(name)
+        (app / 'main.aro').write_text(
+            '(Application-Start: Use Plugin) {\n'
+            f'    {handle}.Example the <result> from "x".\n'
+            '    Log <result> to the <console>.\n'
+            '    Return an <OK: status> for the <startup>.\n}\n')
+        try:
+            run = subprocess.run([binary, 'run', str(app)], capture_output=True,
+                                 text=True, cwd=app, timeout=300)
+        except subprocess.TimeoutExpired:
+            grade['load'] = False
+            return files, grade
+        err = run.stderr or ''
+        grade['load'] = (run.returncode == 0 and 'Failed to load' not in err
+                         and 'deprecated' not in err)
+        grade['load_output'] = (run.stdout or '').strip()[:300]
+        return files, grade
+
+
+def plugin_scaffold_pairs(langs=PLUGIN_LANGS, build_slow=False):
+    """`aro new plugin` scaffolds as authoring pairs. (rows, stats)."""
+    import shutil as _sh
+    stats = {'tried': 0, 'kept': 0, 'by_rung': {}, 'dropped': {}}
+    rows = []
+    for lang in langs:
+        for name, flags, what in PLUGIN_SPECS:
+            if lang == 'aro' and '--qualifiers' in flags:
+                continue                     # an ARO plugin provides feature sets, not qualifiers
+            stats['tried'] += 1
+            build = lang not in _SLOW_LANGS or build_slow
+            files, grade = scaffold_plugin(name, lang, flags, build=build)
+            if files is None:
+                stats['dropped'][grade] = stats['dropped'].get(grade, 0) + 1
+                continue
+            if grade.get('build') is False or grade.get('load') is False:
+                why = 'does not build' if grade.get('build') is False else 'does not load'
+                stats['dropped'][why] = stats['dropped'].get(why, 0) + 1
+                continue
+            rung = 'load' if grade.get('load') else 'scaffold'
+            stats['by_rung'][rung] = stats['by_rung'].get(rung, 0) + 1
+            handle = _handle(name)
+            cmd = f'aro new plugin {name} --lang {lang} {" ".join(flags)}'.strip()
+            vendored = ''.join(f'\n- `{v}` — the SDK header, copied in unchanged'
+                               for v in grade['vendored'])
+            output = (
+                f'Scaffold it with:\n\n```bash\n{cmd}\n```\n\n'
+                f'That writes `Plugins/{name}/` with the handle `{handle}`: '
+                f'actions are called as `{handle}.Verb the <result> from <source>.`'
+                + (f', qualifiers as `<value: {handle}.qualifier>`'
+                   if '--qualifiers' in flags else '')
+                + f'.{vendored}\n\n' + render_files(files))
+            rows.append({
+                'instruction': (f'Create a new {_LANG_NAME[lang]} plugin for ARO '
+                                f'named `{name}` {what}. Show the command and the '
+                                f'files it gives me.'),
+                'output': output,
+                'task_type': 'plugin_authoring',
+                'source': f'plugin_scaffold:{lang}:{name}',
+                'verification_rung': rung,
+                'execution_verified': rung == 'load',
+                '_plugin_scaffold': grade,
+            })
+            stats['kept'] += 1
+    return rows, stats
+
+
+def _save(tag, rows, no_save):
+    if no_save or not rows:
+        return 0
+    config.clean_notebook_pairs(tag)
+    return config.save_notebook_pairs(tag, rows)
+
+
+STAGE_SOURCES = ('examples', 'tests', 'plugins', 'teacher-tests')
+
+
+def run_ground_truth(sources, *, no_save=False, model=None, limit=0,
+                     build_slow=False):
+    """The #797 sources. Returns {source: (written, stats)}."""
+    results = {}
+    if 'examples' in sources:
+        rows, stats = example_application_pairs()
+        print(f'examples → full applications: {stats}')
+        results['examples'] = (_save(APPS_TAG, rows, no_save), stats)
+    test_rows = []
+    if 'tests' in sources:
+        rows, stats = existing_test_pairs()
+        print(f'examples → their ARO-0015 tests: {stats}')
+        test_rows += rows
+        results['tests'] = (len(rows), stats)
+    if 'teacher-tests' in sources:
+        chat_fn = make_chat_fn(model or config.MODEL_ID, temperature=0.3)
+        if chat_fn is None:
+            print('teacher-tests: no model could be loaded — skipped')
+            results['teacher-tests'] = (0, {'skipped': 'no model'})
+        else:
+            rows, stats = teacher_test_pairs(chat_fn, limit=limit)
+            print(f'teacher-written tests: {stats}')
+            test_rows += rows
+            results['teacher-tests'] = (len(rows), stats)
+    if 'tests' in sources or 'teacher-tests' in sources:
+        written = _save(TESTS_TAG, test_rows, no_save)
+        print(f'test-authoring pairs: {len(test_rows)} offered, {written} written')
+    if 'plugins' in sources:
+        rows, stats = plugin_scaffold_pairs(build_slow=build_slow)
+        print(f'plugin scaffolds: {stats}')
+        results['plugins'] = (_save(PLUGINS_TAG, rows, no_save), stats)
+    return results
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__.split('\n')[0],
         formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--source', default=','.join(STAGE_SOURCES),
+                        help='comma-separated: examples, tests, plugins, '
+                             'teacher-tests, gen_todo (default: every source '
+                             'but gen_todo)')
+    parser.add_argument('--build-slow-plugins', action='store_true',
+                        help='also build and load the Swift scaffolds (~5 '
+                             'minutes each); without it they are kept at the '
+                             'scaffold rung')
     parser.add_argument('--prompts', type=Path, default=None,
                         help='prompt file (one per line); default GEN_TODO.md')
     parser.add_argument('--n', type=int, default=0,
@@ -344,6 +791,29 @@ def main(argv=None):
     parser.add_argument('--dry-run', action='store_true',
                         help='print the pool and the framing, and stop')
     args = parser.parse_args(argv)
+
+    sources = {s.strip() for s in args.source.split(',') if s.strip()}
+    unknown = sources - set(STAGE_SOURCES) - {'gen_todo'}
+    if unknown:
+        parser.error(f'unknown --source {sorted(unknown)}')
+    # --prompts or --model without --source is the generation loop's command
+    # line from before the ground-truth sources existed; keep its meaning.
+    if (args.prompts or args.model) and args.source == parser.get_default('source'):
+        sources = {'gen_todo'}
+    ground = sources - {'gen_todo'}
+    if ground:
+        if args.dry_run:
+            print(f'would mine: {sorted(ground)}')
+        elif not aro_oracle.aro_bin():
+            print('no `aro` binary — nothing here is kept without it.',
+                  file=sys.stderr)
+            return 2
+        else:
+            run_ground_truth(ground, no_save=args.no_save or bool(args.out),
+                             model=args.model, limit=args.n,
+                             build_slow=args.build_slow_plugins)
+    if 'gen_todo' not in sources:
+        return 0
 
     prompts = prompt_pool(args.prompts, args.n, args.seed)
     print(f'prompt pool: {len(prompts)} prompts')
