@@ -418,6 +418,34 @@ def conversation_corpus_verdict(n_convos, iters=None, batch_size=None,
     return detail
 
 
+# The fewest rows a booster may train on once its holdout is taken out. Below
+# this a LoRA learns the rows, not a behaviour, and the before/after gate is
+# measuring noise.
+MIN_BOOSTER_TRAIN_ROWS = 20
+
+
+def booster_split_sizes(n_pairs, holdout, min_train=MIN_BOOSTER_TRAIN_ROWS):
+    """(holdout size, problem) for a booster corpus of `n_pairs` rows.
+
+    The holdout is the requested size, shrunk to a fifth of the corpus when
+    the corpus is small, so a modest corpus still trains. `problem` is a
+    human-readable reason the stage must not run — an empty corpus, or one too
+    small to leave `min_train` rows after the holdout — and None otherwise.
+
+    The thinking booster took a fixed 120-row holdout from whatever it loaded.
+    When it loaded nothing (it was reading a directory nothing writes), the
+    holdout was empty and the gate divided by it (GitLab audit B3).
+    """
+    n = max(0, int(n_pairs or 0))
+    if n == 0:
+        return 0, 'no training pairs were found'
+    size = min(int(holdout), max(1, n // 5))
+    if n - size < int(min_train):
+        return size, (f'{n} pairs leave {n - size} to train on after a '
+                      f'{size}-row holdout; at least {min_train} are needed')
+    return size, None
+
+
 def source_to_task_type(source):
     """Map a knowledge_pairs `source` tag to a coarse task type.
     Mirrors NB16's mapping so NB05's per-task validation uses the same
