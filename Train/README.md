@@ -601,8 +601,9 @@ python3 Train/lib/experiment_db.py --export --release <release>
 Step 4 needs an Apple Silicon machine with enough unified memory for the 30B
 MoE teacher and takes GPU-days; steps 1–3 and 5 run anywhere and are what make
 step 4 repeatable rather than merely repeated. Re-running `01_init` now refuses
-to wipe a populated `output/work/` or `output/models/` unless you set `ARO_TRAIN_FRESH=1`, so
-resuming with `Train/training.sh --from NN` is the safe default.
+to wipe a populated `output/work/` or `output/models/` unless you set `ARO_TRAIN_FRESH=1`;
+under the meta pipeline's stage cache it wipes nothing and every later stage
+decides from its completion record whether to rerun (see "Reruns" below).
 
 Comparing two runs is then a diff of two directories under `Train/logs/runs/`.
 
@@ -630,6 +631,40 @@ growth for `ARO_TRAIN_STALL_TIMEOUT` seconds (default 1800) and the stage is
 killed and reported as `stalled`. A six-hour training run printing loss lines
 is never touched. Hard wall-clock caps remain available per stage in
 `MAX_RUNTIME_OVERRIDES`, and are empty by default.
+
+### Reruns: only what changed
+
+A stage that succeeds leaves a completion record in
+`output/work/.stage_state/<stage>.json`. On the next run the meta notebook
+compares it with the stage as it is now and reports `⏭️ cached` — without
+running it — when all of these are unchanged and the stage's outputs are
+still there:
+
+- its code (code cells only), every `lib/`/`scripts/` module it imports, and
+  the part of `config.py` it actually uses — an `HPARAMS` edit does not rerun
+  a generation stage that never reads it;
+- the values of those config names (a resolved model id, and the snapshot
+  revision of a Hub model in the local cache) and the `ARO_*` environment the
+  code reads;
+- its declared inputs, by content (`lib/stage_graph.py`): repository
+  directories, upstream artefacts, the rows earlier stages wrote to
+  `knowledge_pairs.jsonl`, and `aro` itself where the stage checks code.
+
+Invalidation travels through data, not through run order: a stage reruns when
+something it reads changed. An upstream stage that reran and reproduced its
+output (the generation cache, `output/work/gen_cache`, makes that the usual
+case) leaves everything after it cached.
+
+| Flag | Meaning |
+|------|---------|
+| `--force 11,15` | run these stages even when cached |
+| `--no-cache` | run every stage and generate every LLM call afresh |
+| `--fresh` | forget every record; `01_init` wipes every stage directory |
+| `--exact NN` | run stage NN, cached or not, and nothing else |
+
+`13_external_repo_training` clones from GitHub, which no local digest can see;
+`--force 13` fetches upstream again. `26_post_release_validation` always runs —
+it validates what is on the Hub, which can change from elsewhere.
 
 ### Dry runs and smoke tests
 

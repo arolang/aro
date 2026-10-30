@@ -19,8 +19,18 @@
 #   Train/training.sh --no-stop        # keep going past failing notebooks
 #                                        (default: STOP_ON_FAILURE=True)
 #   Train/training.sh --fresh          # let 01_init wipe output/work even
-#                                        when later stages left output there
-#                                        (same as ARO_TRAIN_FRESH=1)
+#                                        when later stages left output there,
+#                                        and forget every stage completion
+#                                        record (same as ARO_TRAIN_FRESH=1)
+#   Train/training.sh --force 11,15    # run these stages even when their
+#                                        completion record says nothing changed
+#   Train/training.sh --no-cache       # run every stage and generate every
+#                                        LLM call afresh (records and the
+#                                        generation cache are still written)
+#
+# A rerun skips (⏭️ cached) every stage whose code, config, environment and
+# declared inputs (lib/stage_graph.py) are unchanged since it last succeeded
+# and whose outputs are still there; see output/work/.stage_state/.
 #   Train/training.sh --no-execute     # generate the meta script but don't
 #                                        run it (smoke test the wiring without
 #                                        burning GPU time)
@@ -86,6 +96,16 @@ while [[ $# -gt 0 ]]; do
       export ARO_TRAIN_FRESH=1
       shift
       ;;
+    --force)
+      # Same "11" / "11_synthetic…" forms as --skip, comma-separated.
+      export ARO_TRAIN_FORCE="$2"
+      shift 2
+      ;;
+    --no-cache)
+      export ARO_TRAIN_NO_CACHE=1
+      export ARO_TRAIN_GEN_CACHE=off
+      shift
+      ;;
     --no-execute)
       EXECUTE=0
       shift
@@ -96,7 +116,7 @@ while [[ $# -gt 0 ]]; do
       break
       ;;
     -h|--help)
-      sed -n '2,38p' "$0"
+      sed -n '2,50p' "$0"
       exit 0
       ;;
     *)
@@ -263,6 +283,8 @@ echo "    logs:      ${OUT_DIR}/<NN>_*.log  (per child notebook)"
 echo "    from:      ${ARO_TRAIN_FROM:-(start)}"
 echo "    exact:     ${ARO_TRAIN_EXACT:-(all)}"
 echo "    skip:      ${ARO_TRAIN_SKIP:-(none)}"
+echo "    force:     ${ARO_TRAIN_FORCE:-(none)}"
+echo "    cache:     $([[ "${ARO_TRAIN_NO_CACHE:-0}" == "1" ]] && echo off || echo on)"
 echo "    stop-on-failure: ${ARO_TRAIN_STOP_ON_FAILURE:-True (default)}"
 echo "    kernel:    ${KERNEL_NAME}"
 echo
