@@ -271,6 +271,8 @@ def grade(task, code, timeout=DEFAULT_TIMEOUT):
     fixtures = task.get('fixtures') or {}
     result = {'id': gid, 'grade_by': grade_by, 'job': task.get('job', 'write'),
               'passed': False, 'status': None, 'reason': '', 'output': ''}
+    if task.get('stratum'):
+        result['stratum'] = task['stratum']
 
     if not (code or '').strip():
         result['status'] = 'no_code'
@@ -411,6 +413,17 @@ def summarise(rows, samples=1):
         sub = [r for r in judged if r.get('job', 'write') == job]
         summary['by_job'][job] = eval_stats.proportion(
             sum(1 for r in sub if r['passed']), len(sub), label=job)
+    # Per stratum, for the tasks that carry one: a targeted class of mistake
+    # (a stale documentation claim, a check-passing semantic error, a
+    # translation) whose own pass rate is the measure of the data aimed at it
+    # (GitLab #927, #928, #929).
+    strata = sorted({r['stratum'] for r in judged if r.get('stratum')})
+    if strata:
+        summary['by_stratum'] = {}
+        for stratum in strata:
+            sub = [r for r in judged if r.get('stratum') == stratum]
+            summary['by_stratum'][stratum] = eval_stats.proportion(
+                sum(1 for r in sub if r['passed']), len(sub), label=stratum)
     if samples > 1:
         per_prompt = {}
         for r in judged:

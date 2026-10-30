@@ -69,6 +69,11 @@ _CATALOGS = ('train:lib/aro_action_catalog.json',
 _GATE = ('aro',) + _CATALOGS
 _KB = 'work:02_knowledge/knowledge.json'
 _EXAMPLES = 'repo:Examples'
+# What lib/stale_prose.py judges a documentation passage by (GitLab #928):
+# the known-stale passages, the doc examples known to fail, and the catalogs
+# for when there is no binary to ask.
+_STALE = ('train:data/corpus/stale_passages.json',
+          'repo:Scripts/doc-examples-baseline.txt')
 
 
 def _io(inputs=(), outputs=(), resume=(), **kw):
@@ -91,13 +96,14 @@ STAGES = {
         outputs=('work:02_knowledge/manifest.json',)),
     '04_knowledge_extraction': _io(
         inputs=('work:02_knowledge/manifest.json',
-                'repo:Sources/ARORuntime/Actions', _EXAMPLES, 'aro'),
+                'repo:Sources/ARORuntime/Actions', _EXAMPLES, 'aro',
+                *_STALE, *_CATALOGS),
         outputs=(_KB,)),
     '05_material_seeding': _io(
         inputs=('train:data/corpus/material', 'pairs:<', *_GATE),
         outputs=('pairs:03_material', 'pairs:03_material_runner')),
     '06_llm_knowledge_extraction': _io(
-        inputs=(_KB, 'app:', 'repo:Book', 'pairs:<', *_GATE),
+        inputs=(_KB, 'app:', 'repo:Book', 'pairs:<', *_GATE, *_STALE),
         outputs=('pairs:NB04',)),
     '07_warmstart_finetune': _io(
         inputs=(_KB, 'pairs:<', *_GATE),
@@ -111,7 +117,8 @@ STAGES = {
         outputs=('work:05_exec_pairs/exec_pairs.jsonl', 'pairs:NB07'),
         resume=('work:05_exec_pairs/exec_pairs.jsonl',)),
     '10_book_qa_pairs': _io(
-        inputs=('repo:Book', 'repo:Proposals', _KB, 'pairs:<', *_GATE),
+        inputs=('repo:Book', 'repo:Proposals', _KB, 'pairs:<', *_GATE,
+                *_STALE),
         outputs=('pairs:NB08',)),
     '11_synthetic_data_generation': _io(
         inputs=(_KB, 'pairs:<', _EXAMPLES, 'app:', *_GATE),

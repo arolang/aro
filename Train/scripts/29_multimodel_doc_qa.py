@@ -293,9 +293,22 @@ def main():
 
     docs = collect_documents(args.corpus)
     sections = []
+    # Stale passages never reach the generators (GitLab #928): dropped when
+    # data/corpus/stale_passages.json names them or their ```aro code fails
+    # today's checker, history sentences removed from the rest.
+    import stale_prose
+    stale_dropped = history_removed = 0
     for kind, ref, path in docs:
         for title, body in split_sections(path.read_text(errors='replace')):
-            sections.append((kind, ref, title, body))
+            verdict = stale_prose.filter_passage(body, path, title,
+                                                 min_chars=300)
+            history_removed += len(verdict.dropped_sentences)
+            if not verdict.kept:
+                stale_dropped += 1
+                continue
+            sections.append((kind, ref, title, verdict.text))
+    print(f'stale prose: {stale_dropped} sections left out, '
+          f'{history_removed} history sentences removed (GitLab #928)')
     if args.limit:
         # Spread the limit across corpora rather than truncating head-first.
         per_kind = {}

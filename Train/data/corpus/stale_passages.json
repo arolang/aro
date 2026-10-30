@@ -1,0 +1,118 @@
+{
+  "_doc": "Documentation passages that state something the language does not do (GitLab #928). Every documentation miner (04, 06 Book phases, 10, scripts/29) skips a passage listed here, through lib/stale_prose.py. `file` is repository-relative (`wiki/<Page>.md` for the GitHub wiki, `*` for any file); `section` is a case-insensitive substring of the passage's heading; `pattern` (optional) is a regex the passage must contain. An entry with neither section nor pattern covers the whole file. `must_not_include` phrases are what an answer that learned the stale claim would say; the doc_qa rubric uses them. Remove an entry when its source is fixed: the list should only shrink. Passages whose ```aro code fails `aro check`, names an unknown verb or qualifier, or sits in Scripts/doc-examples-baseline.txt are dropped automatically and need no entry here.",
+  "passages": [
+    {
+      "file": "Book/TheLanguageGuide/Chapter04-StatementAnatomy.md",
+      "section": "4.2 Actions",
+      "claim": "an action is a verb enclosed in angle brackets",
+      "must_not_include": ["verb enclosed in angle brackets", "actions are written in angle brackets"]
+    },
+    {
+      "file": "Book/TheLanguageGuide/Chapter04-StatementAnatomy.md",
+      "section": "4.3 Results",
+      "claim": "a type written in the qualifier slot (`<user-id: String>`) documents the result's type",
+      "must_not_include": ["type qualifiers, written after a colon"]
+    },
+    {
+      "file": "Book/TheLanguageGuide/Chapter09-Computations.md",
+      "pattern": "<[\\w-]+:\\s*(?:String|Integer|Int|Float|Boolean|Bool|List|Map)>",
+      "claim": "a type in the qualifier slot; a result type is written with `as`"
+    },
+    {
+      "file": "Book/TheLanguageGuide/Chapter34-DataPipelines.md",
+      "pattern": "<[\\w-]+:\\s*(?:String|Integer|Int|Float|Boolean|Bool|List|Map)>",
+      "claim": "a type in the qualifier slot; a result type is written with `as`"
+    },
+    {
+      "file": "Book/TheLanguageGuide/Chapter12-HappyPath.md",
+      "section": "12.2 How Errors Work",
+      "claim": "a Retrieve that matches nothing fails and becomes a 404",
+      "must_not_include": ["a failed retrieval becomes a 404"]
+    },
+    {
+      "file": "Book/TheEssentialPrimer",
+      "section": "3.6 The Happy Path",
+      "claim": "a repository returning no record is an action failure",
+      "must_not_include": ["the database returns no record"]
+    },
+    {
+      "file": "Book/TheLanguageGuide/AppendixC-Statements.md",
+      "section": "Guarded Statement",
+      "claim": "invented verb `Grant`; `is null` as the test after a Retrieve"
+    },
+    {
+      "file": "Book/TheLanguageGuide/AppendixC-Statements.md",
+      "section": "Match Statement",
+      "claim": "invented verbs `Grant`, `Deduct`"
+    },
+    {
+      "file": "Book/TheLanguageGuide/AppendixC-Statements.md",
+      "section": "Pattern Matching with Guards",
+      "claim": "invented verbs `Grant`, `Deduct`"
+    },
+    {
+      "file": "Book/TheLanguageGuide/AppendixC-Statements.md",
+      "section": "Status Codes",
+      "claim": "an unknown status name falls through to 200 OK",
+      "must_not_include": ["falls through to `200 OK`", "falls through to 200"]
+    },
+    {
+      "file": "Book/TheLanguageGuide/AppendixC-Statements.md",
+      "pattern": "\\b(?:Grant|Deduct|Redirect|Transfer)\\s+the\\s+<",
+      "claim": "invented verbs `Grant`, `Deduct`, `Redirect`, `Transfer`"
+    },
+    {
+      "file": "Book/AROByExample",
+      "pattern": "starts-with|ends-with",
+      "claim": "`starts-with` as an operator; the operator is `starts with`",
+      "must_not_include": ["starts-with"]
+    },
+    {
+      "file": "Book/AROByExample",
+      "pattern": "Emit[^.]{0,40}blocks until",
+      "claim": "Emit blocks until the event chain completes; Emit does not wait, Deliver does",
+      "must_not_include": ["Emit blocks until"]
+    },
+    {
+      "file": "Book/AROByHallucination/Chapter07-ToolCalling.md",
+      "pattern": "[Ee]ighteen tools",
+      "claim": "eighteen tools and no semantic search"
+    },
+    {
+      "file": "Book/AROByHallucination/Chapter09-Examples.md",
+      "pattern": "@_cdecl",
+      "claim": "Swift plugins written with raw @_cdecl exports; the SDK's @AROExport generates them"
+    },
+    {
+      "file": "wiki/Guide-Control-Flow.md",
+      "pattern": "\\b(?:Grant|Deduct|Transfer)\\b",
+      "claim": "invented verbs `Grant`, `Deduct`, `Transfer`"
+    },
+    {
+      "file": "wiki/Reference-Statements.md",
+      "pattern": "\\bRedirect\\b",
+      "claim": "invented verb `Redirect`"
+    },
+    {
+      "file": "wiki/Reference-Grammar.md",
+      "pattern": "(?i)falls? (?:through|back) to (?:`)?200",
+      "claim": "an unknown status name falls through to 200 OK"
+    },
+    {
+      "file": "Proposals/ARO-0002-control-flow.md",
+      "section": "4.4 Collection Actions",
+      "claim": "bracketed verbs and invented verbs `<Sum>`, `<Take>`, `<Distinct>`"
+    },
+    {
+      "file": "Proposals/ARO-0006-error-philosophy.md",
+      "section": "HTTP Status Code Mapping",
+      "claim": "Retrieve maps to 404 on a miss; a Retrieve that matches nothing binds an empty list (GitLab #835)",
+      "must_not_include": ["Retrieve that matches nothing throws", "empty Retrieve returns 404"]
+    },
+    {
+      "file": "Proposals/ARO-0003-type-system.md",
+      "pattern": "(?i)retrieve[^.\\n]{0,80}(?:throws|fails|404)",
+      "claim": "Retrieve throws on a miss (contradicts GitLab #835)"
+    }
+  ]
+}

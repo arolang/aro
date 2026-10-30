@@ -276,7 +276,7 @@ in the GitLab tracker under the `training` label.
 | One mixture, one adapter | ❌ | three LoRAs fused in sequence (material → thinking → conversation), each on a narrow slice |
 | Capacity | ⚠️ | LoRA rank 8, 16 layers, everywhere |
 | Semantic negatives | ⚠️ | preference pairs are check-graded mutations; check-passing semantic mistakes are not systematically generated |
-| Stale prose sources | ⚠️ | code blocks are gated; prose claims from known-stale chapters are mined as truth |
+| Stale prose sources | ⚠️ | every doc miner (04, 06, 10, 29) filters by passage through `lib/stale_prose.py`: denylisted passages (`data/corpus/stale_passages.json`), passages whose code is baselined or fails `aro check`, and history sentences are left out; the denylist is hand-kept and only as complete as the last audit |
 | On-policy data | ⚠️ | repair log export exists, but the chat repair logger records the first *repair attempt* as `broken_output` and never logs first-try fixes |
 | Translation ground truth | ❌ | no execution-checked Python/Go → ARO pairs; translation pass rate 0–50 % across rounds |
 | Eval through served path | ❌ | NB26/NB27 render prompts in Python without `tools=`; the gate never measures what users run |
