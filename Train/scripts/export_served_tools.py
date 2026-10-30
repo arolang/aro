@@ -58,12 +58,18 @@ def named_by_request(source=None):
 
 
 def resolve_aro(explicit=None):
-    for cand in (explicit, os.environ.get('ARO_BIN'),
-                 REPO / '.build' / 'debug' / 'aro', REPO / '.build' / 'release' / 'aro',
-                 shutil.which('aro')):
-        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
+    def usable(c):
+        return c and Path(c).is_file() and os.access(c, os.X_OK)
+    for cand in (explicit, os.environ.get('ARO_BIN')):
+        if usable(cand):
             return str(cand)
-    return None
+    # The newer of this checkout's builds: a debug binary left by an earlier
+    # `swift test` must not answer for sources a later release build compiled.
+    built = [c for c in (REPO / '.build' / 'debug' / 'aro', REPO / '.build' / 'release' / 'aro')
+             if usable(c)]
+    if built:
+        return str(max(built, key=lambda c: c.stat().st_mtime))
+    return shutil.which('aro')
 
 
 def dump_request(aro, prompt):

@@ -102,12 +102,13 @@ def _built_aro():
     """The aro this checkout built, if any. Never an installed one: that would
     test a release, not these sources."""
     env = os.environ.get('ARO_BIN')
-    candidates = [Path(env)] if env else []
-    candidates += [REPO / '.build' / 'debug' / 'aro', REPO / '.build' / 'release' / 'aro']
-    for c in candidates:
-        if c.exists() and os.access(c, os.X_OK):
-            return c
-    return None
+    if env and Path(env).exists():
+        return Path(env)
+    # The newest of the two builds: a debug binary left by an earlier
+    # `swift test` would otherwise answer for sources it was not built from.
+    built = [c for c in (REPO / '.build' / 'debug' / 'aro', REPO / '.build' / 'release' / 'aro')
+             if c.exists() and os.access(c, os.X_OK)]
+    return max(built, key=lambda c: c.stat().st_mtime) if built else None
 
 
 @unittest.skipIf(_built_aro() is None, 'no aro built in this checkout')

@@ -378,7 +378,7 @@ class ServedPathEvaluator:
                                  capture_output=True, text=True,
                                  timeout=self.timeout, stdin=subprocess.DEVNULL)
                 stdout, stderr, code = r.stdout or '', r.stderr or '', r.returncode
-                err = None if code == 0 else f'exit {code}: {stderr.strip()[-400:]}'
+                err = None if code == 0 else f'exit {code}: {stderr.strip()[-1500:]}'
             except subprocess.TimeoutExpired:
                 stdout, stderr, err = '', '', f'no answer within {self.timeout}s'
             except OSError as e:

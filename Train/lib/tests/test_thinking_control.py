@@ -124,7 +124,9 @@ class TestWiring(unittest.TestCase):
         meta = self._src('00_META_PIPELINE.ipynb')
         self.assertIn("('14c', '34_thinking_pairs'", meta)
         self.assertLess(meta.index("'34_thinking_pairs'"), meta.index("'17_dataset_assembly'"))
-        self.assertIn("startswith('repair_loop:')", self._src('17_dataset_assembly.ipynb'))
+        # NB17 keeps every message-list row with an answer, repair traces
+        # included (test_served_format_rows exercises it).
+        self.assertIn("m.get('role') == 'assistant'", self._src('17_dataset_assembly.ipynb'))
 
 
 if __name__ == '__main__':

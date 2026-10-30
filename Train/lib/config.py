@@ -1857,8 +1857,8 @@ A tool runs ONLY when emitted through the JSON protocol, one call per tool:
 {{"name": "aro_check", "arguments": {{"path": "/path/to/App"}}}}
 </tool_call>
 Printing a tool as a shell command, or in a code fence, runs nothing — it shows
-the user a command that never executed. Never prefix a tool name with
-`aro_mcp_`, `mcp_` or `functions.`.
+the user a command that never executed. Use a tool's name exactly as listed
+below — never add `aro_mcp_`, `mcp_` or `functions.` to it.
 {tools}
 To change a project: read_file (skip it when an OPEN FILE block already shows
 the file) → edit_file, or write_file for a new file → aro_check what you

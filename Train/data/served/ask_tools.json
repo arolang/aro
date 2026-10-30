@@ -56,7 +56,7 @@
     ]
   },
   "neutral_probe": "Write a hello world application.",
-  "system_prompt_sha16": "58547c97a375a2e1",
+  "system_prompt_sha16": "84364ae250f6b8b0",
   "tools": [
     {
       "function": {

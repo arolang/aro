@@ -11,7 +11,7 @@
 public enum TrainedSystemPrompt {
     /// `release_metadata.system_prompt_hash` of `text`: the first 16 hex
     /// digits of its SHA-256.
-    public static let hash = "58547c97a375a2e1"
+    public static let hash = "84364ae250f6b8b0"
 
     /// The prompt, byte for byte.
     public static let text = #"""
@@ -125,8 +125,8 @@ A tool runs ONLY when emitted through the JSON protocol, one call per tool:
 {"name": "aro_check", "arguments": {"path": "/path/to/App"}}
 </tool_call>
 Printing a tool as a shell command, or in a code fence, runs nothing — it shows
-the user a command that never executed. Never prefix a tool name with
-`aro_mcp_`, `mcp_` or `functions.`.
+the user a command that never executed. Use a tool's name exactly as listed
+below — never add `aro_mcp_`, `mcp_` or `functions.` to it.
   read_file(path, limit?, offset?)                     read with line numbers
   write_file(content, path)                            create or overwrite
   edit_file(new_string, old_string, path)              old_string must be unique
