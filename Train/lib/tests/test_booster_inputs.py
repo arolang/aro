@@ -44,6 +44,18 @@ class TestBoosterInputs(unittest.TestCase):
                       src[5])
 
 
+class TestMaterialBoosterBase(unittest.TestCase):
+    """Audit B15: the material booster boosts the student, never the 30B."""
+
+    def test_only_the_student_is_a_candidate_base(self):
+        setup = cells('23_material_finetune.ipynb')[1]
+        block = setup[setup.index('_candidates = ['):]
+        block = block[:block.index(']') + 1]
+        self.assertIn("'distill' / 'student' / 'fused'", block)
+        self.assertNotIn("'dpo'", block)
+        self.assertNotIn("'finetune'", block)
+
+
 class TestBoosterSplitSizes(unittest.TestCase):
 
     def test_empty_corpus_is_a_problem(self):
