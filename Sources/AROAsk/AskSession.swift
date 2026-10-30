@@ -232,6 +232,25 @@ public actor AskSession {
         for bridge in mcpBridges { await bridge.stop() }
     }
 
+    /// Run against a backend that is already started, instead of resolving
+    /// one from the model manager. Used by tests, which drive the session
+    /// with a scripted backend, and by callers that own the backend's
+    /// lifetime themselves.
+    func installBackend(_ backend: any LMBackend, contextLength: Int = 8192) async {
+        self.backend = backend
+        self.contextLength = contextLength
+        await budget.setWindow(contextLength)
+    }
+
+    /// How a finished answer's ARO is validated. `aro check` in a subprocess
+    /// unless replaced — tests replace it with the in-process compiler so a
+    /// repair can be exercised without an `aro` binary on the PATH.
+    private var codeChecker: (@Sendable (String) -> (Bool, String))?
+
+    func setCodeChecker(_ checker: (@Sendable (String) -> (Bool, String))?) {
+        codeChecker = checker
+    }
+
     // MARK: - Embedder hooks (focus file + progress events)
 
     /// Point the session at the file the user currently has open. Its
@@ -1134,6 +1153,7 @@ public actor AskSession {
 
     /// Run `aro check` on code. Returns (passed, errorMessage).
     private func runAroCheck(_ code: String) -> (Bool, String) {
+        if let codeChecker { return codeChecker(code) }
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         do {
@@ -1202,8 +1222,17 @@ public actor AskSession {
         }
 
         let combined = blocks.joined(separator: "\n\n")
-        let (passed, _) = runAroCheck(combined)
+        let (passed, originalError) = runAroCheck(combined)
         if passed { return text }
+
+        // The answer that failed, captured before anything is appended
+        // (GitLab #930). The repair turns below are appended after the
+        // original assistant message, so reading the "broken" side off the
+        // slice that starts here took the first *repair attempt* for the
+        // answer that failed, and a repair that worked first time — one
+        // assistant message, broken == fixed — was never logged at all.
+        let original = text
+        var repairedAfter: Int?
 
         let preRepairCount = context.messages.count
         let totalAttempts = Self.repairTempOffsets.count
@@ -1222,6 +1251,7 @@ public actor AskSession {
 
             if ok {
                 emitStatus("aro check passed (after \(attempt - 1) repair\(attempt == 2 ? "" : "s"))")
+                if attempt > 1 { repairedAfter = attempt - 1 }
                 break
             }
 
@@ -1308,12 +1338,17 @@ public actor AskSession {
             try contextStore.save(context)
         }
 
-        // Save repair conversation to .context.repairs.jsonl for training data.
-        // Each entry: the original broken output, the error, and the final fix.
-        let repairMessages = Array(context.messages[preRepairCount...])
-        if repairMessages.count > 1 {
-            saveRepairLog(repairMessages)
+        // Every repair that ended in code `aro check` accepts is a
+        // preference pair: the answer that failed, the diagnostic, the
+        // answer that passed (GitLab #930). A repair that gave up is not —
+        // its "fixed" side still fails, and the export would drop it.
+        if let attempts = repairedAfter,
+           let entry = Self.repairLogEntry(original: original, error: originalError,
+                                           fixed: currentText, attempts: attempts) {
+            saveRepairLog(entry)
         }
+
+        let repairMessages = Array(context.messages[preRepairCount...])
 
         // Collapse repair loop: remove intermediate repair turns from context,
         // keep only the final (corrected) assistant message.
@@ -1326,31 +1361,33 @@ public actor AskSession {
         return currentText
     }
 
-    /// Append a repair conversation to `.context.repairs.jsonl` for training.
-    /// Each line is a JSON object with the broken code, error, and fix — usable
-    /// as debugging training pairs and DPO negatives.
-    private func saveRepairLog(_ messages: [AskMessage]) {
-        let logURL = config.workingDirectory.appendingPathComponent(".context.repairs.jsonl")
-        let assistantMsgs = messages.filter { $0.role == "assistant" }
-        let userMsgs = messages.filter { $0.role == "user" }
-        guard let broken = assistantMsgs.first?.content,
-              let fixed = assistantMsgs.last?.content,
-              broken != fixed else { return }
+    /// The log line for one successful repair, or nil when there is no pair
+    /// to record — the two sides are the same answer, or one is empty.
+    ///
+    /// `original` is the answer the user was given first and `aro check`
+    /// rejected; `fixed` is the one that passed. `error` is the diagnostic
+    /// that rejected the original, which is what the export classifies by.
+    static func repairLogEntry(original: String, error: String,
+                               fixed: String, attempts: Int) -> RepairLogEntry? {
+        let broken = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        let repaired = fixed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !broken.isEmpty, !repaired.isEmpty, broken != repaired else { return nil }
+        return RepairLogEntry(
+            brokenOutput: original,
+            errorPrompt: error,
+            fixedOutput: fixed,
+            attempts: attempts,
+            timestamp: ISO8601DateFormatter().string(from: Date()))
+    }
 
-        // Extract the aro check error from the first repair prompt
-        let firstError = userMsgs.first?.content ?? ""
-
-        let entry: [String: Any] = [
-            "broken_output": broken,
-            "error_prompt": firstError,
-            "fixed_output": fixed,
-            "attempts": assistantMsgs.count,
-            "timestamp": ISO8601DateFormatter().string(from: Date()),
-        ]
-
+    /// Append one repair to `.context.repairs.jsonl`, the file
+    /// `aro ask --export-training` reads (GitLab #800).
+    private func saveRepairLog(_ entry: RepairLogEntry) {
+        let logURL = config.workingDirectory.appendingPathComponent(RepairLogExport.logFileName)
         do {
-            let data = try JSONSerialization.data(withJSONObject: entry)
-            let line = String(decoding: data, as: UTF8.self) + "\n"
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
+            let line = String(decoding: try encoder.encode(entry), as: UTF8.self) + "\n"
             if FileManager.default.fileExists(atPath: logURL.path) {
                 let handle = try FileHandle(forWritingTo: logURL)
                 handle.seekToEndOfFile()
@@ -1360,7 +1397,10 @@ public actor AskSession {
                 try Data(line.utf8).write(to: logURL)
             }
         } catch {
-            // Non-fatal — don't interrupt the user's session for a log write failure
+            // A repair log is training data the user may export later; failing
+            // to write it must not interrupt the session that produced it.
+            FileHandle.standardError.write(Data(
+                "[aro ask] Warning: could not append to \(logURL.path): \(error)\n".utf8))
         }
     }
 
@@ -1804,11 +1844,12 @@ public actor AskSession {
                 }
 
                 // Save the repair pair for training
-                saveRepairLog([
-                    AskMessage(role: "assistant", content: originalSource),
-                    AskMessage(role: "user", content: "aro check \(initial.summary): \(lastError)"),
-                    AskMessage(role: "assistant", content: output),
-                ])
+                if let entry = Self.repairLogEntry(
+                    original: originalSource,
+                    error: "aro check \(initial.summary): \(String(error.prefix(4000)))",
+                    fixed: output, attempts: attempt) {
+                    saveRepairLog(entry)
+                }
 
                 let fixed = fixedFiles.keys.sorted().joined(separator: ", ")
                 let remaining = verify.isClean

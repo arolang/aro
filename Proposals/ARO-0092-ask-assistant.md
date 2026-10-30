@@ -108,6 +108,31 @@ contain whatever was in the files the model read.
 Project files are indexed for retrieval (`Sources/AROAsk/Retrieval`), so the
 model can search the project by meaning rather than only by `grep`.
 
+### 5.1 Self-repair and the repair log
+
+When a final answer contains a complete ARO program (a fenced ```aro block with
+a feature-set header) and `aro check` rejects it, the assistant feeds the
+diagnostic back and asks for a corrected program, up to three times at rising
+temperature, within a 90-second budget. The conversation keeps only the final
+answer.
+
+Every repair that ends in code `aro check` accepts appends one line to
+`.context.repairs.jsonl` in the working directory:
+
+| Field | Content |
+|---|---|
+| `broken_output` | The answer the user was first given — the one `aro check` rejected |
+| `error_prompt` | The diagnostic that rejected it |
+| `fixed_output` | The answer that passed |
+| `attempts` | How many repair generations it took (1 when the first worked) |
+| `timestamp` | ISO-8601 |
+
+A repair that gives up writes nothing: it has no fixed side. `/fix` writes the
+same record, with the files as the user had them on the broken side. Nothing in
+the file leaves the directory unless `aro ask --export-training <dir>` is run,
+which re-validates each pair, anonymises it and labels it with its diagnostic
+class.
+
 ## 6. Relationship to the training pipeline
 
 The model is fine-tuned on this repository's own corpus — the proposals, the
