@@ -141,7 +141,25 @@ free-form shell:
 what it wrote before claiming it works, and the checker's diagnostics go back
 into the conversation.
 
-Additional tools may come from MCP servers, unless `--no-mcp` is given.
+Additional tools may come from MCP servers, unless `--no-mcp` is given. The
+built-in `aro mcp` bridge contributes only what the registry lacks
+(`aro_mcp_aro_graph_diff`, `aro_mcp_aro_plugins`, `aro_mcp_aro_examples`,
+`aro_mcp_aro_qualifiers`); its check, run, test, compile, parse, actions and
+syntax tools duplicate built-ins and are not attached.
+
+Each request is given the tools it can use. Most are always attached; the few
+whose use a request has to name — `create_plugin` (a plugin), `write_openapi`
+(a contract, an API, a route), `generate_docs` (a README or docs), and the
+bridged graph-diff, plugin, example and qualifier listings — are attached once
+any user turn of the conversation names their subject, and stay attached for
+the rest of it. `--read-only` additionally withholds every tool that writes or
+executes, and says so.
+
+Every tool schema is part of the first turn, so this is a cost the user pays
+before saying anything. The release gate records `first_turn_tokens` — the
+first request of `aro ask --dump-request "write a feature set that greets a
+user"`, rendered by the model's tokenizer — refuses a release whose prefix
+grew, and reports it against a budget of 3 000 tokens.
 
 ## 4. Approval
 

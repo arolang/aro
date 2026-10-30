@@ -55,6 +55,7 @@ construction — `tests/test_release_gate.py` asserts it when both are importabl
 import argparse
 import json
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -151,6 +152,49 @@ METRICS = [
 ]
 
 METRICS_BY_NAME = {m.name: m for m in METRICS}
+
+# ── Budgets (GitLab #937) ─────────────────────────────────────────────────────
+# A rate says whether answers are right; a budget says what they cost. The
+# first served turn — system prompt plus every tool schema, before the user has
+# said anything — was ~6–7k tokens: most of the cold prefill and ~85 % of the
+# 8 192-token window. `first_turn_tokens` is measured on the served path
+# (`aro ask --dump-request` rendered by the model's tokenizer, see
+# `served_prefix.first_turn_tokens`) and recorded on the sweep.
+#
+# Growth over the previous release is refused. The absolute budget is the
+# target the issue sets; it refuses a release only when ARO_ENFORCE_TOKEN_BUDGET=1,
+# because today's prompt cannot meet it until the catalogue experiment
+# (config.PROMPT_INCLUDES_CATALOGUES) has been run — until then it is reported.
+FIRST_TURN_TOKEN_BUDGET = int(os.environ.get('ARO_FIRST_TURN_BUDGET', '3000'))
+FIRST_TURN_GROWTH_TOLERANCE = 0.05
+
+
+def evaluate_first_turn(report, candidate, baseline=None, baseline_version=None):
+    """Record `first_turn_tokens` on the report and add any breach."""
+    cand = (candidate or {}).get('first_turn_tokens')
+    base = (baseline or {}).get('first_turn_tokens') if baseline else None
+    entry = {'candidate': cand, 'baseline': base, 'budget': FIRST_TURN_TOKEN_BUDGET}
+    if cand is None:
+        entry['verdict'] = 'not measured'
+        if base is not None:
+            report.breaches.append(
+                f'first_turn_tokens is missing from the candidate but v{baseline_version or "?"} '
+                f'recorded {base} — a budget may not be dropped to pass the gate')
+            entry['verdict'] = 'missing'
+        report.budgets['first_turn_tokens'] = entry
+        return
+    verdict = 'within budget' if cand <= FIRST_TURN_TOKEN_BUDGET else 'over budget'
+    if base is not None and cand > base * (1 + FIRST_TURN_GROWTH_TOLERANCE):
+        verdict = 'GREW'
+        report.breaches.append(
+            f'first_turn_tokens grew from {base} to {cand} against v{baseline_version or "?"}: '
+            'every request pays for the prefix')
+    elif cand > FIRST_TURN_TOKEN_BUDGET and os.environ.get('ARO_ENFORCE_TOKEN_BUDGET') == '1':
+        verdict = 'OVER BUDGET'
+        report.breaches.append(
+            f'first_turn_tokens {cand} is over the budget of {FIRST_TURN_TOKEN_BUDGET}')
+    entry['verdict'] = verdict
+    report.budgets['first_turn_tokens'] = entry
 
 # A metric may be worse than the previous release only when the paired test
 # cannot distinguish the two. This is the significance level of that test, not a
@@ -371,6 +415,7 @@ class GateReport:
     def __init__(self):
         self.breaches = []
         self.metrics = {}
+        self.budgets = {}
         self.baseline_version = None
         self.comparison = 'none'
 
@@ -383,6 +428,7 @@ class GateReport:
             'passed': self.passed,
             'breaches': list(self.breaches),
             'metrics': self.metrics,
+            'budgets': self.budgets,
             'baseline_version': self.baseline_version,
             'comparison': self.comparison,
         }
@@ -523,6 +569,7 @@ def evaluate(candidate, baseline=None, baseline_version=None,
         entry['verdict'] = verdict
         report.metrics[metric.name] = entry
 
+    evaluate_first_turn(report, candidate, baseline, baseline_version)
     return report
 
 

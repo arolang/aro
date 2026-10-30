@@ -41,7 +41,8 @@ struct ServedPromptTests {
         #expect(request.messages.first?.role == "system")
         #expect(request.messages.first?.content == TrainedSystemPrompt.text)
         #expect(request.messages.count == 2, "nothing is inserted between the prompt and the user")
-        #expect((request.tools ?? []).count >= 19, "the tools travel in the template's tools block")
+        #expect((request.tools ?? []).map(\.function.name).contains("aro_check"),
+                "the tools travel in the template's tools block")
     }
 
     @Test("A conversation saved under an older prompt is served the current one")

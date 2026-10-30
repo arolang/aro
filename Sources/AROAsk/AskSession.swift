@@ -228,7 +228,12 @@ public actor AskSession {
             let bridge = MCPClientBridge(command: server.command, args: server.args)
             do {
                 try await bridge.start()
-                let tools = try await bridge.listTools()
+                // An `aro mcp` tool that does what a built-in already does is
+                // a second schema for one capability, under a prefix the
+                // trained prompt tells the model never to use (GitLab #937).
+                let builtIns = Set(await registry.list().map(\.name))
+                let tools = MCPClientBridge.withoutDuplicates(
+                    try await bridge.listTools(), of: builtIns)
                 await registry.register(tools)
                 mcpBridges.append(bridge)
             } catch {
@@ -480,10 +485,21 @@ public actor AskSession {
 
     /// The tools a request for `prompt` is given, and the names withheld.
     /// One function so `ask` and `firstRequest` cannot disagree.
+    ///
+    /// Two filters: the session's policy (`--read-only`, which the model is
+    /// told about), then relevance to what this conversation has asked for
+    /// (GitLab #937), which it is not — a tool nobody asked for is simply not
+    /// in this request's schema.
     private func toolScope(for prompt: String) async -> (attached: [AskToolDescriptor], withheld: [String]) {
-        ToolScope.apply(
+        let policy = ToolScope.apply(
             to: await registry.list(),
             situation: ToolScope.Situation(readOnly: config.readOnly))
+        // Every user turn so far (a missing or unreadable `.context` is a
+        // conversation that starts here), plus this one.
+        let earlier = ((try? contextStore.load())?.messages ?? [])
+            .filter { $0.role == "user" }.compactMap(\.content)
+        let attached = ToolScope.relevant(policy.attached, to: earlier + [prompt])
+        return (attached, policy.withheld)
     }
 
     /// The first request `ask(prompt)` would send, built the same way and
