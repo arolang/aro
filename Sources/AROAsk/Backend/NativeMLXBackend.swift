@@ -207,6 +207,11 @@ public actor NativeMLXBackend: LMBackend {
     }
 
     public func chat(request: LMChatRequest) async throws -> LMChatResponse.Choice.Message {
+        try await chat(request: request, onText: nil)
+    }
+
+    public func chat(request: LMChatRequest,
+                     onText: (@Sendable (String) -> Void)?) async throws -> LMChatResponse.Choice.Message {
         guard let container else { throw LMBackendError.notStarted }
         let started = Date()
 
@@ -306,6 +311,9 @@ public actor NativeMLXBackend: LMBackend {
             // model, the stop token included, so all of them are in the cache.
             var returned: [Int] = []
             var firstToken: Date?
+            // Decoded incrementally only when somebody is listening
+            // (GitLab #935); the reply itself is decoded whole below.
+            var detokenizer = onText.map { _ in NaiveStreamingDetokenizer(tokenizer: context.tokenizer) }
             for token in iterator {
                 // The first token is where the prompt has been read: the
                 // iterator evaluates lazily, so this is the prefill's end.
@@ -314,6 +322,10 @@ public actor NativeMLXBackend: LMBackend {
                 if Task.isCancelled { break }
                 if token == context.tokenizer.unknownTokenId || stopTokens.contains(token) { break }
                 generated.append(token)
+                if let onText, detokenizer != nil {
+                    detokenizer!.append(token: token)
+                    if let delta = detokenizer!.next(), !delta.isEmpty { onText(delta) }
+                }
             }
             Stream().synchronize()
             if let cache {

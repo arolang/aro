@@ -77,6 +77,11 @@ public struct InteractiveApprover: ToolApprover {
 
 /// Prints formatted output for the `aro ask` interface.
 public enum TerminalUI {
+    /// Streamed answer text, written as it arrives (GitLab #935).
+    public static func printStreamed(_ text: String) {
+        FileHandle.standardOutput.write(Data(text.utf8))
+    }
+
 
     public static func printBanner() {
         let stderr = FileHandle.standardError

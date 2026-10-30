@@ -52,6 +52,7 @@ aro ask /docs ./MyApp
 | `--file <path>` | Treat this file as "the open file"; its content is injected into every request |
 | `--read-only` | Withhold the tools that write or execute; the model explains the change instead |
 | `--stats` | After the answer, print what the run cost and what the harness corrected (stderr) — §2.3 |
+| `--no-stream` | Print the answer when it is finished instead of as it is generated — §2.5 |
 | `--telemetry-log <file>` | Append one JSON line per generation to `<file>` (also `$ARO_ASK_TELEMETRY_LOG`) — §2.3 |
 | `--dump-request` | Print the first request the prompt would send — messages and tool schemas, as JSON — and exit without loading a model |
 | `--export-training <dir>` | Export `.context.repairs.jsonl` as training seeds (§5.1) |
@@ -104,7 +105,7 @@ numbers and a suggestion to `/clean`. A request is never sent without a
 ceiling. The native MLX backend enforces the window itself on the exact token
 count; `llama-server` is started with it as `--ctx-size`.
 
-### 2.1.1 The prompt cache
+### 2.2 The prompt cache
 
 The native MLX backend keeps the KV cache of its last generation together with
 the tokens it holds. A new prompt is fed to the model only from the first token
@@ -126,7 +127,7 @@ Every generation is measured where it runs and recorded as a round:
 | `backend`, `model`, `model_revision` | Who generated it; the revision is the commit the model was downloaded at |
 | `prompt_tokens`, `cached_tokens` | Prompt length, and how much of it came from a prompt cache |
 | `prefill_s`, `ttft_s` | Reading the prompt; request start to first generated token |
-| `ttfvt_s` | Request start to the first token a reader can see (§2.4) |
+| `ttfvt_s` | Request start to the first token a reader can see (§2.5) |
 | `generated_tokens`, `decode_tok_s` | Output length and decode speed |
 | `total_s` | Request start to reply |
 
@@ -136,7 +137,7 @@ them in for that backend; a remote endpoint gives what its `usage` says.
 The release gate records the median and p90 wall time per benchmark job next
 to the pass rates, and refuses a release whose p90 grew by more than 25 %.
 
-### 2.2 The system prompt
+### 2.4 The system prompt
 
 There is one system prompt: the one the model is trained on,
 `build_system_prompt()` in `Train/lib/config.py`, generated from the action and
@@ -156,6 +157,18 @@ when the two disagree. The resolved prompt is sent byte for byte as the first
 message of every request, including `/fix` and a conversation resumed from an
 older `.context`; nothing is appended to it. The list of attached tools is the
 template's own tools block. A `--read-only` notice is a separate system message.
+
+### 2.5 Streaming
+
+When standard output is a terminal, the answer is printed as it is generated:
+the visible text of each answer and corrective retry, with `<think>` and
+`<tool_call>` spans held back (they are parsed and stripped from the finished
+text as before). The finished answer is not printed a second time unless a
+retry, a repair or the whitespace normalisation changed it. A pipe, `--json`
+and `--no-stream` get the finished answer only. Embedders receive the same text
+as `AskEvent.textDelta`. The native MLX backend streams; the OpenAI-compatible
+backends return whole replies. Telemetry records the time to the first visible
+token as `ttfvt_s`.
 
 ## 3. Tools
 

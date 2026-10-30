@@ -285,9 +285,23 @@ public protocol LMBackend: Sendable {
     /// What the most recent `chat` cost (GitLab #942). nil from a backend
     /// that measures nothing; the session then records wall time and usage.
     func telemetryOfLastChat() async -> LMRoundTelemetry?
+
+    /// `chat`, reporting the generated text as it arrives (GitLab #935).
+    ///
+    /// `onText` receives the raw deltas, thinking and tool-call markup
+    /// included; the caller decides what to show. The returned message is
+    /// exactly what `chat(request:)` returns. A backend that cannot stream
+    /// returns the whole reply and never calls `onText`.
+    func chat(request: LMChatRequest,
+              onText: (@Sendable (String) -> Void)?) async throws -> LMChatResponse.Choice.Message
 }
 
 public extension LMBackend {
+    func chat(request: LMChatRequest,
+              onText: (@Sendable (String) -> Void)?) async throws -> LMChatResponse.Choice.Message {
+        try await chat(request: request)
+    }
+
     func usageOfLastChat() async -> LMUsage? { nil }
     func setContextWindow(_ tokens: Int) async {}
     func telemetryOfLastChat() async -> LMRoundTelemetry? { nil }

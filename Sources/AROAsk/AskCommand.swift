@@ -69,6 +69,9 @@ public struct AskCommand: AsyncParsableCommand {
     @Flag(name: .long, help: "After the answer, print what the run cost — rounds, prompt and cached tokens, prefill, time to first token, decode tok/s — and what the harness had to correct.")
     public var stats: Bool = false
 
+    @Flag(name: .long, help: "Do not stream the answer as it is generated; print it when it is finished.")
+    public var noStream: Bool = false
+
     @Option(name: .long, help: "Append one JSON line per generation (tokens, prefill, TTFT, decode tok/s, backend, model revision) to this file. $ARO_ASK_TELEMETRY_LOG does the same.")
     public var telemetryLog: String?
 
@@ -136,7 +139,9 @@ public struct AskCommand: AsyncParsableCommand {
         defer { Task { await session.shutdown() } }
         let promptText = prompt.joined(separator: " ")
         let answer = try await session.ask(noThink ? "/no_think \(promptText)" : promptText)
-        print(answer)
+        // Already on screen when it streamed (GitLab #935); printed whole when
+        // it did not, or when a retry or repair changed it afterwards.
+        if !(await session.answerWasStreamed(answer)) { print(answer) }
         if stats {
             // To stderr: the answer is the output, and a pipeline reading it
             // should not have to strip a bill off the end (GitLab #878).
@@ -575,7 +580,7 @@ public struct AskCommand: AsyncParsableCommand {
             // Regular prompt
             do {
                 let answer = try await session.ask(trimmed)
-                print("\n\(answer)")
+                if !(await session.answerWasStreamed(answer)) { print("\n\(answer)") }
             } catch {
                 TerminalUI.printError("\(error)")
             }
@@ -597,7 +602,10 @@ public struct AskCommand: AsyncParsableCommand {
             },
             telemetryLog: telemetryLog.map {
                 URL(fileURLWithPath: $0, relativeTo: cwd).standardizedFileURL
-            }
+            },
+            // Streamed to a terminal; a pipe gets the final answer only, as
+            // before, so a script reading stdout sees one answer.
+            streamOutput: isatty(STDOUT_FILENO) != 0 && !noStream
         )
     }
 

@@ -34,6 +34,11 @@ public struct AskSessionConfig: Sendable {
     /// `list_dir` round-trip. Off by default — enabled by editor embedders
     /// (SOLARO); the plain CLI keeps its existing prompt shape.
     public var injectProjectContext: Bool
+    /// Print the answer as it is generated (GitLab #935): the visible text
+    /// of each answer and retry, without `<think>` or `<tool_call>` spans.
+    /// The CLI turns it on for a terminal; embedders get the same text as
+    /// `AskEvent.textDelta`.
+    public var streamOutput: Bool = false
     /// Append one JSON line per generation to this file (GitLab #942).
     /// `$ARO_ASK_TELEMETRY_LOG` does the same when this is nil.
     public var telemetryLog: URL?
@@ -51,7 +56,8 @@ public struct AskSessionConfig: Sendable {
         focusFile: URL? = nil,
         quiet: Bool = false,
         injectProjectContext: Bool = false,
-        telemetryLog: URL? = nil
+        telemetryLog: URL? = nil,
+        streamOutput: Bool = false
     ) {
         self.workingDirectory = workingDirectory
         self.model = model
@@ -66,6 +72,7 @@ public struct AskSessionConfig: Sendable {
         self.quiet = quiet
         self.injectProjectContext = injectProjectContext
         self.telemetryLog = telemetryLog
+        self.streamOutput = streamOutput
     }
 }
 
@@ -79,6 +86,10 @@ public enum AskEvent: Sendable {
     /// (write_file, edit_file, write_openapi, generate_docs) touched,
     /// nil for read-only tools or failures.
     case toolCallFinished(name: String, output: String, failed: Bool, modifiedPath: String?)
+    /// Visible answer text as it is generated, when the session streams
+    /// (GitLab #935). The final answer `ask()` returns may differ: a retry or
+    /// a repair can replace what was streamed.
+    case textDelta(String)
 }
 
 /// Optional host hooks that let an embedder (SOLARO) route file writes for
@@ -304,6 +315,16 @@ public actor AskSession {
     // MARK: - Measured generations (GitLab #942)
 
     private var rounds: [LMRoundTelemetry] = []
+    /// What the latest streamed generation showed (GitLab #935).
+    private var lastStreamed = ""
+
+    /// Whether `answer` is what the reader already watched stream in, so the
+    /// CLI need not print it again. A retry or a repair that changed it —
+    /// even by the whitespace normalisation — means it is printed whole.
+    public func answerWasStreamed(_ answer: String) -> Bool {
+        let shown = lastStreamed.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !shown.isEmpty && shown == answer.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     private var currentRound = 0
     private lazy var telemetryLog = TelemetryLog.fromEnvironment(override: config.telemetryLog)
 
@@ -315,7 +336,27 @@ public actor AskSession {
     private func measuredChat(_ backend: any LMBackend, _ request: LMChatRequest,
                               kind: String) async throws -> LMChatResponse.Choice.Message {
         let started = Date()
-        let reply = try await backend.chat(request: request)
+        // Answers and retries stream; repairs, summaries and /fix do not —
+        // their output is shown as a preview, or not at all (GitLab #935).
+        let streams = config.streamOutput && (kind == "answer" || kind.hasPrefix("retry"))
+        var printer: StreamPrinter?
+        if streams {
+            let quiet = config.quiet
+            let sink = eventSink
+            printer = StreamPrinter(started: started) { visible in
+                if !quiet { TerminalUI.printStreamed(visible) }
+                sink?(.textDelta(visible))
+            }
+        }
+        var onText: (@Sendable (String) -> Void)?
+        if let printer { onText = { @Sendable delta in printer.feed(delta) } }
+        let reply = try await backend.chat(request: request, onText: onText)
+        if let printer {
+            lastStreamed = printer.finish()
+            if !lastStreamed.isEmpty, !config.quiet { TerminalUI.printStreamed("\n") }
+        } else if kind == "answer" {
+            lastStreamed = ""
+        }
         let wall = Date().timeIntervalSince(started)
         var row: LMRoundTelemetry
         if let measured = await backend.telemetryOfLastChat() {
@@ -329,6 +370,7 @@ public actor AskSession {
         }
         row.kind = kind
         row.round = kind.hasPrefix("fix") || kind == "summary" ? nil : currentRound
+        if let seen = printer?.secondsToFirstVisible { row.timeToFirstVisibleTokenSeconds = seen }
         row.totalSeconds = wall
         rounds.append(row)
         telemetryLog?.append(row)
