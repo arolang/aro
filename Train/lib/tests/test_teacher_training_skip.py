@@ -20,6 +20,7 @@ STAGES = {18: SCRIPT_DIR.parent / 'notebooks' / '18_finetune.ipynb',
           19: SCRIPT_DIR.parent / 'notebooks' / '19_preference_sft.ipynb'}
 # Stages that refuse through config.refuse_teacher_training() (GitLab #933).
 GUARDED = {7: SCRIPT_DIR.parent / 'notebooks' / '07_warmstart_finetune.ipynb',
+           20: SCRIPT_DIR.parent / 'notebooks' / '20_evaluation.ipynb',
            21: SCRIPT_DIR.parent / 'notebooks' / '21_iterative_loop.ipynb'}
 
 
@@ -68,7 +69,7 @@ class TestTeacherTrainingSkips(unittest.TestCase):
     def test_every_teacher_training_stage_is_default_skipped(self):
         import config
         self.assertEqual(set(config.TEACHER_TRAINING_STAGES),
-                         {'07', '18', '19', '21'})
+                         {'07', '18', '19', '20', '21'})
 
     def test_guarded_stages_refuse_after_the_config_reload(self):
         for num, path in GUARDED.items():
