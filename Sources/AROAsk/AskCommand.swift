@@ -29,7 +29,7 @@ public struct AskCommand: AsyncParsableCommand {
               aro ask                                            # interactive REPL
 
             CONTRIBUTING REPAIRS (opt-in):
-              aro ask --export-training path/to/Train/seeds/ask_feedback
+              aro ask --export-training path/to/Train/data/corpus/seeds/ask_feedback
 
             When `aro ask` has to fix its own answer, the broken version, the
             diagnostic and the fix are appended to .context.repairs.jsonl here.

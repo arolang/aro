@@ -16,7 +16,7 @@ A large model trained on ARO would be impressive. It would also be useless, beca
 
 ## 2.2 What the Pipeline Does
 
-The training pipeline lives in the ARO repository itself, under `Train/`. It is a sequence of Jupyter notebooks in `Train/script/` — numbered `00` through `27` — that collect data, shape it into pairs, fine-tune a teacher model, distil it into a student, and package the result. A meta notebook, `00_META_PIPELINE.ipynb`, runs the rest in order in isolated kernels. You do not need to run any of it to use `aro ask`. You only need to run it if you want to train your own variant.
+The training pipeline lives in the ARO repository itself, under `Train/`. It is a sequence of Jupyter notebooks in `Train/scripts/` — numbered `00` through `27` — that collect data, shape it into pairs, fine-tune a teacher model, distil it into a student, and package the result. A meta notebook, `00_META_PIPELINE.ipynb`, runs the rest in order in isolated kernels. You do not need to run any of it to use `aro ask`. You only need to run it if you want to train your own variant.
 
 In prose, the pipeline does the following:
 

@@ -1107,7 +1107,7 @@ public actor AskSession {
     /// spaced comparisons (`count < 3`) are left untouched. Applied here
     /// rather than in a single backend so every backend — MLX, llama-server,
     /// remote, OpenAI — gets the same correction. Mirrors
-    /// `Train/script/config.py::_normalize_aro_whitespace`.
+    /// `Train/lib/config.py::_normalize_aro_whitespace`.
     private static let missingSpaceBeforeAngle: NSRegularExpression = {
         // Force-try is fine — the pattern is a compile-time literal.
         try! NSRegularExpression(pattern: #"(\w)<([A-Za-z])"#)

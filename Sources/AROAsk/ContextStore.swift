@@ -66,11 +66,11 @@ public struct AskContext: Codable, Sendable {
     ///   3. HuggingFace cache for the configured model
     ///      (`~/.cache/huggingface/hub/models--<org>--<name>/snapshots/.../`)
     ///   4. `<exe>/../share/aro/aro_system_prompt.txt`  (installed builds)
-    ///   5. `<exe>/../../Train/release/aro_system_prompt.txt` (dev checkout)
+    ///   5. `<exe>/../../Train/output/release/aro_system_prompt.txt` (dev checkout)
     ///   6. `defaultSystemPrompt` baked-in fallback
     ///
     /// The model was trained against the long version in
-    /// `Train/release/aro_system_prompt.txt` (50+ worked examples + full
+    /// `Train/output/release/aro_system_prompt.txt` (50+ worked examples + full
     /// action reference). NB24 packaging now copies that file INTO the
     /// model directory so it ships with the HF upload and is available in
     /// the HF cache after `huggingface-cli download`. Resolution searches
@@ -105,7 +105,7 @@ public struct AskContext: Codable, Sendable {
         let exeDir = exe.deletingLastPathComponent()
         let candidates = [
             exeDir.appendingPathComponent("../share/aro/aro_system_prompt.txt").standardized,
-            exeDir.appendingPathComponent("../../Train/release/aro_system_prompt.txt").standardized,
+            exeDir.appendingPathComponent("../../Train/output/release/aro_system_prompt.txt").standardized,
         ]
         for url in candidates {
             if fm.fileExists(atPath: url.path),

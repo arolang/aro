@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the full ARO training pipeline from the command line.
 #
-# Executes Train/script/00_META_PIPELINE.ipynb headlessly via jupyter
+# Executes Train/notebooks/00_META_PIPELINE.ipynb headlessly via jupyter
 # nbconvert. The META_PIPELINE itself runs every numbered notebook
 # (01 → 24) in sequence, each in its own kernel, with live status output.
 #
@@ -28,18 +28,20 @@
 # buffered inside nbconvert until the whole run ends.
 #
 # Outputs:
-#   Train/script/run/outputs/00_META_PIPELINE.gen.py           generated script
-#   Train/script/run/outputs/<NN>_*.ipynb                       per-step executed
+#   Train/logs/stages/00_META_PIPELINE.gen.py           generated script
+#   Train/logs/stages/<NN>_*.ipynb                       per-step executed
 #                                                                notebooks
-#   Train/script/run/outputs/<NN>_*.log                         per-step full logs
+#   Train/logs/stages/<NN>_*.log                         per-step full logs
 #   Per-notebook progress streams live to your terminal.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-NB_DIR="${SCRIPT_DIR}/script"
+NB_DIR="${SCRIPT_DIR}/notebooks"          # pipeline stages 00–27
+LIB_DIR="${SCRIPT_DIR}/lib"               # config + shared modules
+TOOLS_DIR="${SCRIPT_DIR}/scripts"         # standalone stages + helper CLIs
 META_NB="${NB_DIR}/00_META_PIPELINE.ipynb"
-OUT_DIR="${NB_DIR}/run/outputs"
+OUT_DIR="${SCRIPT_DIR}/logs/stages"
 
 if [[ ! -f "${META_NB}" ]]; then
   echo "error: META_PIPELINE not found at ${META_NB}" >&2
@@ -123,6 +125,10 @@ fi
 
 PYTHON="${VENV_DIR}/bin/python"
 
+# Every child process — the meta script, each stage kernel, the tools they
+# shell out to — imports the library by bare name (`import config`).
+export PYTHONPATH="${LIB_DIR}:${TOOLS_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+
 # Always upgrade pip first — old pips silently drop newer wheel formats
 # and confuse the error reporting later in the install.
 "${PYTHON}" -m pip install --quiet --upgrade pip >/dev/null 2>&1 || true
@@ -140,13 +146,13 @@ fi
 # Cannot calculate VJP with respect to indices" — after validation has already
 # run clean, which makes it look like a data problem. Re-apply the missing
 # stop_gradient to the freshly installed package. Idempotent, and a no-op once
-# upstream fixes it; see Train/tools/patch_mlx_lm.py.
-"${PYTHON}" "${SCRIPT_DIR}/tools/patch_mlx_lm.py"
+# upstream fixes it; see Train/scripts/patch_mlx_lm.py.
+"${PYTHON}" "${TOOLS_DIR}/patch_mlx_lm.py"
 
 # ── mlx preflight (GitLab #793) ───────────────────────────────────────────
 # LoRA on the 30B MoE teacher used to die inside its first validation pass
 # because the metallib mlx shipped had no float32 `steel_gather_mm_rhs_nax`
-# kernel (Train/ISSUE-MLX.md). The workaround was a source build of mlx with a
+# kernel (Train/docs/ISSUE-MLX.md). The workaround was a source build of mlx with a
 # one-line patch — which the `pip install --upgrade` just above was free to
 # replace, silently, with a wheel that would crash again hours later.
 #
@@ -160,13 +166,13 @@ fi
 if [[ "${ARO_TRAIN_SKIP_MLX_PREFLIGHT:-0}" != "1" ]]; then
   echo "==> mlx preflight"
   set +e
-  "${PYTHON}" "${NB_DIR}/mlx_preflight.py"
+  "${PYTHON}" "${TOOLS_DIR}/mlx_preflight.py"
   PREFLIGHT_STATUS=$?
   set -e
   if [[ ${PREFLIGHT_STATUS} -eq 1 ]]; then
     echo
     echo "Refusing to start: this mlx build cannot train the MoE teacher." >&2
-    echo "See ${SCRIPT_DIR}/ISSUE-MLX.md. Override with ARO_TRAIN_SKIP_MLX_PREFLIGHT=1." >&2
+    echo "See ${SCRIPT_DIR}/docs/ISSUE-MLX.md. Override with ARO_TRAIN_SKIP_MLX_PREFLIGHT=1." >&2
     exit 3
   fi
 fi
@@ -177,7 +183,7 @@ fi
 # slow 60 GB fetch is killed as a hang.
 if [[ "${ARO_TRAIN_SKIP_MODEL_PREFETCH:-0}" != "1" ]]; then
   echo "==> model prefetch"
-  if ! (cd "${NB_DIR}" && "${PYTHON}" model_prefetch.py); then
+  if ! (cd "${NB_DIR}" && "${PYTHON}" "${TOOLS_DIR}/model_prefetch.py"); then
     echo "Refusing to start: the model could not be downloaded." >&2
     echo "Re-run to resume, or set ARO_TRAIN_SKIP_MODEL_PREFETCH=1." >&2
     exit 4
@@ -210,7 +216,7 @@ export KERNEL_NAME="${KERNEL_NAME:-aro-train}"
 # was invisible until the entire run finished — which looked like the pipeline
 # "just stopping". Converting the meta notebook to a script and running it with
 # `python -u` streams each line live. The CHILD notebooks are still executed
-# from inside the orchestrator, through script/nb_exec.py — which streams each
+# from inside the orchestrator, through lib/nb_exec.py — which streams each
 # cell's output the same way for the same reason, since the stall watchdog that
 # decides whether a stage is wedged has nothing but that log to read. Their full
 # output lands in ${OUT_DIR}/<NN>_*.log and their executed copies in ${OUT_DIR}.
@@ -233,7 +239,7 @@ if [[ "${EXECUTE}" -eq 0 ]]; then
   exit 0
 fi
 
-# Run from the notebook directory (Train/script), NOT training.sh's own dir.
+# Run from the notebook directory (Train/notebooks), NOT training.sh's own dir.
 # The meta notebook derives SCRIPT_DIR/OUTPUT_DIR and the child-notebook paths
 # from `Path('.')`, i.e. the process cwd. `nbconvert --execute` used to set the
 # kernel cwd to the notebook's directory for us; running as a script we must cd
@@ -245,10 +251,10 @@ META_STATUS=$?
 
 # Post-training PDF report: a management summary, the charts that best describe
 # training quality (each explained by the local Qwen model), and a conclusion,
-# saved to Train/Reports/. Best-effort — never fails the run.
+# saved to Train/logs/reports/. Best-effort — never fails the run.
 echo
-echo "==> Generating post-training report (Train/Reports/)"
-"${PYTHON}" "${NB_DIR}/generate_training_report.py" \
+echo "==> Generating post-training report (Train/logs/reports/)"
+"${PYTHON}" "${TOOLS_DIR}/generate_training_report.py" \
   || echo "  (report generation skipped/failed — see output above)"
 
 exit ${META_STATUS}

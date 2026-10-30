@@ -3,7 +3,7 @@
 // AROAsk — the shipped prompt still matches the code (GitLab #880)
 // ============================================================
 //
-// `Train/release/aro_system_prompt.txt` is 323 lines, names specific tools,
+// `Train/output/release/aro_system_prompt.txt` is 323 lines, names specific tools,
 // shows worked ARO, and is copied into the model directory at packaging time
 // so it ships to HuggingFace. Nothing tested it. A tool rename, a qualifier
 // that stops existing, or an example the parser no longer accepts reached
@@ -31,7 +31,7 @@ struct PromptDriftTests {
         var dir = URL(fileURLWithPath: #filePath)
         for _ in 0..<6 {
             dir = dir.deletingLastPathComponent()
-            let candidate = dir.appendingPathComponent("Train/release/aro_system_prompt.txt")
+            let candidate = dir.appendingPathComponent("Train/output/release/aro_system_prompt.txt")
             if FileManager.default.fileExists(atPath: candidate.path) {
                 return try? String(contentsOf: candidate, encoding: .utf8)
             }

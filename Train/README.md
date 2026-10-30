@@ -4,69 +4,83 @@ This directory contains the end-to-end pipeline that turns the ARO language
 specification, examples, and wiki into a fine-tuned code-generation model
 shipped as `aro-coder` and consumed by the `aro ask` CLI.
 
-The pipeline is implemented as a sequence of Jupyter notebooks under
-`script/`, each producing one slice of training data or one model artifact.
-A meta notebook (`00_META_PIPELINE.ipynb`) runs them in order in isolated
-kernels.
+The pipeline is a sequence of Jupyter notebooks under `notebooks/`, each
+producing one slice of training data or one model artifact, plus a few stages
+written as plain scripts under `scripts/`. A meta notebook
+(`notebooks/00_META_PIPELINE.ipynb`) runs them in order in isolated kernels,
+and `training.sh` is the one way to start it.
 
 ## Directory layout
 
 ```
 Train/
-├── script/                  # Notebooks (one per stage) + shared config.py
-│   ├── 00_META_PIPELINE.ipynb   # Runs 01 → 27, each in its own kernel
-│   ├── 01_init.ipynb … 27_package.ipynb   # The stages (table below)
-│   ├── 28_diagnostic_repairs.py … 35_preference_pairs.py
-│   │                        # Standalone generators, run any time
-│   ├── config.py            # Shared paths, model IDs, helpers
-│   ├── leakage.py           # Held-out management + the benchmark leakage gate
-│   ├── held_out_benchmark.py # Scores the frozen benchmark (GitLab #785)
-│   ├── tests/               # Unit tests for the pure-python config helpers
-│   └── run/outputs/         # Executed notebook copies + per-notebook logs
-├── eval/
-│   ├── benchmark/           # THE FROZEN HELD-OUT BENCHMARK — never mined.
-│   │                        # 301 prompts across six strata, versioned by
-│   │                        # sha256, with 0 near-duplicates at character
-│   │                        # 3-gram Jaccard 0.85 against all 23,931
-│   │                        # mineable corpus instructions (GitLab #785).
-│   │                        # The `.never-mine` marker and the `.benchmark.`
-│   │                        # filename are both load-bearing: leakage.py's
-│   │                        # corpus_files() excludes either one, and a test
-│   │                        # fails if a prompt here reaches a corpus file.
-│   ├── functional/          # tasks.json for functional_eval (GitLab #813)
-│   └── human/               # RUBRIC.md for human scoring
-├── data/                    # All generated training artifacts
-│   ├── 02_knowledge/        # knowledge.json + knowledge_pairs.jsonl
-│   ├── 03_raw_generated/    # LLM-generated drafts
-│   ├── 04_validated/        # aro check-validated samples
-│   ├── 05_dataset/          # Assembled SFT dataset + stats.json + dataset_report.md
-│   ├── 06_distill/          # Teacher → student distillation pairs
-│   ├── 07_eval/             # Evaluation prompts / results
-│   ├── 11_function_calling/ # Tool-calling traces
-│   ├── adapters/            # LoRA adapters (warm_start, …)
-│   ├── backups/             # Timestamped knowledge_pairs.jsonl backups (last 10)
-│   ├── dpo/                 # Preference data
-│   ├── rounds/              # Iterative-loop round artifacts
-│   ├── runs/                # Per-session run config snapshots (provenance)
-│   └── wiki/, examples_repo/, external_repos/  # Mined corpora
-├── models/
-│   ├── finetune/round_0/    # SFT teacher
-│   ├── iterative/           # Iterative improvement rounds
-│   ├── distill/student/     # Distilled 8B student
-│   └── loop_metrics.json    # Per-round eval metrics
-└── release/                 # Final packaged artifacts
-    ├── aro-coder-6bit/      # Tokenizer + weights uploaded to HuggingFace
-    ├── aro_system_prompt.txt
-    ├── model_manifest.json
-    └── serve.sh
+├── training.sh              # THE start script: venv, preflights, then 00 → 27
+├── README.md
+├── requirements.txt         # pinned stack (+ requirements.lock.darwin-py312.txt)
+├── lib/                     # importable library — `import config` etc.
+│   ├── paths.py             # every location under Train/, defined once
+│   ├── config.py            # model IDs, HPARAMS, TYPE_CAPS, the pair funnel
+│   ├── aro_oracle.py, sandbox.py, leakage.py, eval_*.py, *_gate.py, …
+│   ├── aro_*_catalog.json   # extracted from the runtime (`--check` in CI)
+│   └── tests/               # the unit suite (`python3 -m pytest Train/lib/tests`)
+├── notebooks/               # pipeline stages 00_META_PIPELINE, 01_init … 27_package
+├── scripts/                 # standalone stages 28–38 and helper CLIs
+│                            # (mlx_preflight, check_hparams, run_archive, …)
+├── data/                    # committed inputs
+│   ├── corpus/              # mined for training
+│   │   ├── material/        # hand-curated, aro-check-validated (curated.jsonl)
+│   │   ├── seeds/           # versioned seeds for 28_repairs + ask_feedback
+│   │   ├── eval_derived/    # pairs derived from eval runs (+ their generators)
+│   │   └── FIXTRAIN.md      # catalogue of bad patterns → fix pairs + lint gate
+│   └── eval/                # measurement material
+│       ├── benchmark/       # THE FROZEN HELD-OUT BENCHMARK — never mined.
+│       │                    # 301 prompts across six strata, versioned by
+│       │                    # sha256, with 0 near-duplicates at character
+│       │                    # 3-gram Jaccard 0.85 against every mineable
+│       │                    # corpus instruction (GitLab #785). The
+│       │                    # `.never-mine` marker and the `.benchmark.`
+│       │                    # filename are both load-bearing: leakage.py's
+│       │                    # corpus_files() excludes either one, and a test
+│       │                    # fails if a prompt here reaches a corpus file.
+│       ├── functional/      # tasks.json for functional_eval (GitLab #813)
+│       ├── human/           # RUBRIC.md for human scoring
+│       └── eval_prompts.json  # release-gate prompts (mineable; not frozen)
+├── docs/                    # background notes (upstream mlx issues)
+├── logs/
+│   ├── stages/              # <stage>.log + executed <stage>.ipynb (ignored)
+│   ├── charts/<date>/       # per-stage charts and CSVs (ignored)
+│   ├── reports/             # post-training PDF report (ignored)
+│   ├── runs/<release>/      # COMMITTED record of each release's run
+│   └── experiments.db       # experiment store (ignored; exported to runs/)
+└── output/                  # everything a run regenerates (ignored)
+    ├── work/                # stage artefacts
+    │   ├── 02_knowledge/    # knowledge.json + knowledge_pairs.jsonl
+    │   ├── 03_raw_generated/ 04_validated/ 05_dataset/ 06_distill/ 07_eval/ …
+    │   ├── adapters/ backups/ dpo/ rounds/ runs/
+    │   └── fix_pairs/ git_pairs/   # fix_training_data.py, 33_git_diff_pairs.py
+    ├── models/              # finetune/, iterative/, distill/student/, boosters
+    └── release/             # aro-coder-6bit/, aro_system_prompt.txt, manifest
 ```
 
-The `data/`, `models/`, and `release/` trees are fully regenerated by the
-pipeline — `.gitignore` excludes them.
+Where a file goes is decided by one rule each:
+
+- **lib/** holds every module another file imports. A lib module may also
+  have a `__main__` (`release_gate.py --demo`, `revalidate_corpus.py`), but if
+  something imports it, it lives here.
+- **scripts/** holds entry points nothing imports: the standalone stages and
+  the maintenance tools. They put `lib/` on `sys.path` themselves, so each
+  runs from any working directory.
+- **notebooks/** run with `notebooks/` as their working directory; their setup
+  cell adds `../lib` to the path.
+- **data/** is committed and **output/** is not. Nothing a run writes lands in
+  data/, and nothing in output/ is an input someone curated.
+
+`lib/paths.py` is the table every one of those resolves from — move a
+directory there, not in forty files.
 
 ## Pipeline stages
 
-All stages tag the rows they emit to `data/02_knowledge/knowledge_pairs.jsonl`
+All stages tag the rows they emit to `output/work/02_knowledge/knowledge_pairs.jsonl`
 with their notebook number (`NB05`, `NB07`, …). When `CLEAN_ON_RESTART=True`
 in `config.py` (the default), re-running a notebook removes its previous rows
 before writing new ones, so reruns replace rather than duplicate.
@@ -130,25 +144,25 @@ how "covers every aspect that is written down" becomes checkable.
 
 | # | Script | Purpose |
 |---|--------|---------|
-| 28 | `28_diagnostic_repairs.py` | Toolchain-validated repair pairs from `Train/seeds/28_repairs/*.json` — how to fix each `aro check` diagnostic class (and when NOT to). Seeds are versioned; the script is a loader/validator. |
-| 29 | `29_multimodel_doc_qa.py` | QA pairs from Book/, Proposals/ and the wiki, generated by TWO local models of different families (Mistral-24B + Qwen3.6-27B), with per-section coverage accounting in `data/29_doc_qa/coverage.json`. Every ```aro block must pass `aro check`. |
+| 28 | `28_diagnostic_repairs.py` | Toolchain-validated repair pairs from `Train/data/corpus/seeds/28_repairs/*.json` — how to fix each `aro check` diagnostic class (and when NOT to). Seeds are versioned; the script is a loader/validator. |
+| 29 | `29_multimodel_doc_qa.py` | QA pairs from Book/, Proposals/ and the wiki, generated by TWO local models of different families (Mistral-24B + Qwen3.6-27B), with per-section coverage accounting in `output/work/29_doc_qa/coverage.json`. Every ```aro block must pass `aro check`. |
 | 30 | `30_fim_pairs.py` | Fill-in-the-middle pairs masked out of real validated .aro files — the `fim` task type existed in `TYPE_CAPS` since v1 but was never fed. Deterministic, no LLM; ground truth is the original code. |
-| 31 | `31_failure_dpo.py` | Compiler-feedback preference pairs mined from `data/generation_failures.jsonl` (rejected = what actually failed `aro check`, chosen = validated corpus answer to a near-identical prompt). Merged by `19_preference_sft`. Yield grows with the corpus. |
+| 31 | `31_failure_dpo.py` | Compiler-feedback preference pairs mined from `output/work/generation_failures.jsonl` (rejected = what actually failed `aro check`, chosen = validated corpus answer to a near-identical prompt). Merged by `19_preference_sft`. Yield grows with the corpus. |
 | 35 | `35_preference_pairs.py` | Preference pairs whose two sides are the same program, one with a single thing wrong and the oracle's complaint recorded beside it. Length-matched by construction (the mean lengths agree to the character), and `reason`/`origin` travel with every row — `dpo_pairs_raw.jsonl` carried neither, and in 68.6% of its rows the chosen answer was simply the longer one (GitLab #799). `--audit FILE` reports any preference file's length bias. |
 | 34 | `34_thinking_pairs.py` | Thinking traces distilled from a real repair loop: take a program the runtime accepts, break it in one known way, ask the oracle, and write the `<think>` block from *that* diagnostic. Replaces the booster's template — 1 154 of its 1 156 traces enumerated each verb's role and preposition, and got Log's role wrong — and carries the system prompt `aro ask` sends on every row, so think and no-think never mix (GitLab #789). |
 | 33 | `33_git_diff_pairs.py` | Error→fix pairs mined from real ARO history. Whole files at both SHAs (a hunk cannot be checked), both run through `aro check`, and a pair is kept only when the *new* side checks green. Labelled `correction` when the old side failed and `code_transformation` otherwise, instead of everything being `debugging`; the answer is the commit message plus the diff, not the subject alone. Source tag `git:<path>@<sha>`, so the share cap and the quality table see one source rather than three thousand. Replaces the unversioned generator behind `git_examples_pairs.jsonl` (GitLab #781). |
-| 32 | `32_notebook_pairs.py` | **Runs in the pipeline as stage 14b.** The `Learning/` `.repl` notebook course — every code cell **executed** through `aro repl --json`, its real output becoming the expected answer. Four skills: predict a cell's output, write the next cell of a session, answer questions about the course, and emit `.repl` JSON (ARO-0091). Measured coverage: **201–203 of the course's 228 code cells mined, ~686 pairs** (GitLab #907). Writes `data/32_notebooks/coverage.json`. |
+| 32 | `32_notebook_pairs.py` | **Runs in the pipeline as stage 14b.** The `Learning/` `.repl` notebook course — every code cell **executed** through `aro repl --json`, its real output becoming the expected answer. Four skills: predict a cell's output, write the next cell of a session, answer questions about the course, and emit `.repl` JSON (ARO-0091). Measured coverage: **201–203 of the course's 228 code cells mined, ~686 pairs** (GitLab #907). Writes `output/work/32_notebooks/coverage.json`. |
 
 #### The fix stage (`fix_training_data.py`)
 
-Not numbered, and easy to miss for that reason. `Train/FIXTRAIN.md` catalogues
+Not numbered, and easy to miss for that reason. `Train/data/corpus/FIXTRAIN.md` catalogues
 concrete bad patterns found in `knowledge_pairs.jsonl` — wrong code, why it is
 wrong, the corrected form — and `fix_training_data.py` turns that catalogue
 into three JSONL files of training pairs: wrong code → why, wrong code →
 corrected code, and explanation → corrected code.
 
 ```bash
-python3 Train/script/fix_training_data.py
+python3 Train/lib/fix_training_data.py
 ```
 
 The same catalogue is also enforced forwards: `config.FIXTRAIN_RULES` is the
@@ -177,7 +191,7 @@ make this stage different from the other miners:
 
 ```bash
 swift build --product aro
-ARO_BIN=.build/debug/aro python3 Train/script/32_notebook_pairs.py --dry-run --aro-check
+ARO_BIN=.build/debug/aro python3 Train/scripts/32_notebook_pairs.py --dry-run --aro-check
 ```
 
 ##### How much of the course reaches the dataset (GitLab #907)
@@ -225,9 +239,9 @@ course on main, tags, release branches and schedules with
 ```bash
 # the per-MR check, by hand
 ARO_BIN=.build/debug/aro python3 -m pytest \
-    Train/script/tests/test_notebook_pairs.py -q -m needs_binary -rs
+    Train/lib/tests/test_notebook_pairs.py -q -m needs_binary -rs
 # the full-course figure, with the floor CI applies
-ARO_BIN=.build/debug/aro python3 Train/script/32_notebook_pairs.py \
+ARO_BIN=.build/debug/aro python3 Train/scripts/32_notebook_pairs.py \
     --dry-run --min-coverage 0.85
 ```
 
@@ -243,14 +257,14 @@ binary, and stamps the verdict and the version onto each pair.
 
 ```bash
 # look at a corpus
-python3 Train/script/revalidate_corpus.py Train/data/02_knowledge/knowledge_pairs.jsonl
+python3 Train/lib/revalidate_corpus.py Train/output/work/02_knowledge/knowledge_pairs.jsonl
 
 # gate a pipeline on it, and keep the numbers
-python3 Train/script/revalidate_corpus.py CORPUS --fail-under 95 --report r.json
+python3 Train/lib/revalidate_corpus.py CORPUS --fail-under 95 --report r.json
 
 # write the verdicts back, or write a cleaned copy
-python3 Train/script/revalidate_corpus.py CORPUS --annotate annotated.jsonl
-python3 Train/script/revalidate_corpus.py CORPUS --drop-failures clean.jsonl
+python3 Train/lib/revalidate_corpus.py CORPUS --annotate annotated.jsonl
+python3 Train/lib/revalidate_corpus.py CORPUS --drop-failures clean.jsonl
 ```
 
 ## Choosing a base model (GitLab #794)
@@ -261,7 +275,7 @@ python3 Train/script/revalidate_corpus.py CORPUS --drop-failures clean.jsonl
 2. **write a program** from a description;
 3. **fix a broken one**.
 
-`Train/eval/functional/tasks.json` now covers all three. Each task carries a
+`Train/data/eval/functional/tasks.json` now covers all three. Each task carries a
 `job` (`question` / `write` / `fix`), and `functional_eval.summarise` reports a
 pass rate per job as well as overall — a base that writes well and cannot debug
 is a different result from one that debugs well and cannot write, and a single
@@ -278,13 +292,13 @@ Run the comparison:
 
 ```bash
 # every candidate in config.BASE_MODEL_CANDIDATES
-python3 Train/script/base_model_ab.py
+python3 Train/scripts/base_model_ab.py
 
 # two of them, machine-readable
-python3 Train/script/base_model_ab.py --models qwen3-14b qwen2.5-coder-14b --out ab.json
+python3 Train/scripts/base_model_ab.py --models qwen3-14b qwen2.5-coder-14b --out ab.json
 
 # the references themselves — 26/26 must pass, or the benchmark is broken
-ARO_BIN=.build/debug/aro python3 Train/script/functional_eval.py --reference
+ARO_BIN=.build/debug/aro python3 Train/lib/functional_eval.py --reference
 ```
 
 Each candidate generates in a subprocess so the model is unloaded before the
@@ -299,7 +313,7 @@ zero — "would not load" and "answered everything wrong" are different facts.
   domain and writing a correct program is reasoning.
 - Every failure recorded in these notebooks is a **training-time** MoE problem:
   NaN at round 2, the router `stop_gradient` patch in
-  `Train/tools/patch_mlx_lm.py`, students that collapsed to `!`.
+  `Train/scripts/patch_mlx_lm.py`, students that collapsed to `!`.
 - Qwen2.5-Coder-14B already scores higher on coding than the 30B-A3B we train
   on today, at half the memory.
 - Qwen3.5/3.6 ship no dense models at 14B/32B, so the newest *dense* Qwen at a
@@ -346,10 +360,10 @@ whose only complaint is a free variable passes too — `Publish the <result> as
 nothing else is in the file. `--strict-fragments` turns that off.
 
 The binary is found through `ARO_BIN`, then `.build/release`, then `PATH`
-(`Train/script/aro_oracle.py`), and the same resolution feeds the catalog
-extractors. CI runs the validator over `Train/Material/curated.jsonl` against
+(`Train/lib/aro_oracle.py`), and the same resolution feeds the catalog
+extractors. CI runs the validator over `Train/data/corpus/material/curated.jsonl` against
 the binary of that very pipeline (`train:corpus`), and the unit tests under
-`script/tests/` in `train:tests`.
+`lib/tests/` in `train:tests`.
 
 ### Validation & assembly
 
@@ -365,7 +379,7 @@ shows the shape that produces: one-liners pass 58 % while feature sets pass
 75 %, the wrong way round for a language whose one-liners are its simplest
 form.
 
-`script/curriculum.py` orders the training file by rung — a single statement,
+`lib/curriculum.py` orders the training file by rung — a single statement,
 then one feature set, then several files, then repairs — shuffling within each
 rung so batches stay varied. The train/valid/test split is still drawn at
 random, so the splits stay representative; only the file the trainer reads is
@@ -385,7 +399,7 @@ pairs, so error-then-fix was the single largest task type reaching training —
 more of it than of writing a program correctly in the first place.
 
 ```bash
-python3 Train/script/curriculum.py Train/data/05_dataset/mlx/train.jsonl
+python3 Train/lib/curriculum.py Train/output/work/05_dataset/mlx/train.jsonl
 ```
 
 ### Training & evaluation
@@ -409,7 +423,7 @@ is real, so that program scored 0.000 while `aro check` says
 since GitLab #486, so an invented qualifier is exactly as much a fabrication as
 an invented verb.
 
-`script/fact_check.py` grounds the check in the catalogs the repo generates
+`lib/fact_check.py` grounds the check in the catalogs the repo generates
 from the runtime — verbs, action prepositions and qualifiers — and adds the two
 things the report had no way to say:
 
@@ -421,7 +435,7 @@ things the report had no way to say:
   base. Run it over a finished report:
 
 ```bash
-python3 Train/script/fact_check.py --report Train/data/07_eval/report.json
+python3 Train/lib/fact_check.py --report Train/output/work/07_eval/report.json
 ```
 
 #### What "good" means (GitLab #813)
@@ -434,7 +448,7 @@ parses, runs, and computes the wrong thing scored exactly like one that is
 right.
 
 It now means **the program ran and produced what was asked for**.
-`Train/eval/functional/tasks.json` holds the benchmark; each task is graded
+`Train/data/eval/functional/tasks.json` holds the benchmark; each task is graded
 one of two ways:
 
 - `execution_output` — the program is written to a directory with its
@@ -455,7 +469,7 @@ can never be assembled out of it again.
 
 ```bash
 # verify the benchmark itself — no model needed
-python3 Train/script/functional_eval.py --reference
+python3 Train/lib/functional_eval.py --reference
 ```
 
 That last command is the guard against the benchmark rotting: every task ships
@@ -466,15 +480,15 @@ measuring itself rather than the model.
 
 A hundred answers per release, read by a person against four yes/no axes —
 correct, idiomatic, complete, safe. The rubric is
-`Train/eval/human/RUBRIC.md`; `script/human_eval.py` draws a fixed stratified
+`Train/data/eval/human/RUBRIC.md`; `scripts/human_eval.py` draws a fixed stratified
 slice and scores a filled-in sheet, reporting each axis with an interval and
 refusing to call a small difference between two releases a change.
 
 ```bash
-python3 Train/script/human_eval.py sample --prompts Train/eval_prompts.json \
-    --out Train/eval/human/<version>.csv
-python3 Train/script/human_eval.py score Train/eval/human/<version>.csv \
-    --against Train/eval/human/<previous>.csv
+python3 Train/scripts/human_eval.py sample --prompts Train/data/eval/eval_prompts.json \
+    --out Train/data/eval/human/<version>.csv
+python3 Train/scripts/human_eval.py score Train/data/eval/human/<version>.csv \
+    --against Train/data/eval/human/<previous>.csv
 ```
 
 #### Reading a pass rate (GitLab #786)
@@ -486,7 +500,7 @@ across eight rounds — a 41.7-point range on a set of 60 prompts, where one
 prompt is worth 1.7 points and the 95 % interval is about ±11. Five of those
 eight rounds are indistinguishable from the "best" one.
 
-`script/eval_stats.py` is the arithmetic for that. It reports Wilson intervals
+`lib/eval_stats.py` is the arithmetic for that. It reports Wilson intervals
 rather than bare rates, compares two measurements with a verdict that can say
 *indistinguishable*, and answers "how many prompts would I need" — the loop's
 headline 0.700 → 0.517 needs 111 per arm to call at 95 %/80 %, nearly twice
@@ -497,7 +511,7 @@ to return a verdict instead of returning a wrong one.
 Point it at a finished run to see what that run could actually support:
 
 ```bash
-python3 Train/script/eval_stats.py Train/data/rounds/round_results.json --n 60
+python3 Train/lib/eval_stats.py Train/output/work/rounds/round_results.json --n 60
 ```
 
 (`--n` is only needed for records written before the loop started recording
@@ -509,11 +523,11 @@ The loop does **not** hand its newest round to the next stage. A round is
 promoted only when it is distinguishably better than the model the loop started
 from — non-overlapping intervals plus a two-point absolute floor — and when no
 round clears that bar the starting model stands and `round_results.json`
-records the refusal. `script/loop_policy.py` holds that decision, and can
+records the refusal. `lib/loop_policy.py` holds that decision, and can
 re-decide a finished run:
 
 ```bash
-python3 Train/script/loop_policy.py Train/data/rounds/round_results.json --n 60
+python3 Train/lib/loop_policy.py Train/output/work/rounds/round_results.json --n 60
 ```
 
 `NUM_ROUNDS` defaults to 2 rather than 8. Eight rounds cost about twelve hours
@@ -538,7 +552,7 @@ The three boosters fuse in sequence, so a stage that loses ground becomes the
 base for the next one and the damage is only visible at the 104-prompt sweep at
 the very end, three fuses later, attributable to none of them. Every stage now
 measures a held-out before/after and passes it to
-`script/fusion_gate.require_fuse_gate` **before** `mlx_lm fuse` runs. A metric
+`lib/fusion_gate.require_fuse_gate` **before** `mlx_lm fuse` runs. A metric
 blocks the fuse when it loses more than two points *and* the two measurements
 are distinguishable at 95 % — so a 20-point swing on the conversation stage's
 five held-out chats passes with a warning rather than a refusal, because five
@@ -568,7 +582,7 @@ Train/.venv/bin/pip install -r Train/requirements.lock.darwin-py312.txt   # opti
 
 # 2. The preflight. Fails fast when mlx cannot train a MoE model, instead of
 #    dying hours later inside the warm start. (See ISSUE-MLX.md.)
-Train/.venv/bin/python Train/script/mlx_preflight.py
+Train/.venv/bin/python Train/scripts/mlx_preflight.py
 
 # 3. The corpus. Both roots must resolve, or the run silently trains on less.
 ARO_APPLICATION_PATH=/path/to/ARO-Application \
@@ -579,31 +593,31 @@ ARO_APPLICATION_PATH=/path/to/ARO-Application \
 #    the stages of one run together.
 ARO_TRAIN_SESSION=$(date +%Y%m%dT%H%M%S)-repro Train/training.sh
 
-# 5. The record. Both write into the tracked Train/runs/<release>/.
-python3 Train/script/run_archive.py   --release <release>
-python3 Train/script/experiment_db.py --export --release <release>
+# 5. The record. Both write into the tracked Train/logs/runs/<release>/.
+python3 Train/scripts/run_archive.py   --release <release>
+python3 Train/lib/experiment_db.py --export --release <release>
 ```
 
 Step 4 needs an Apple Silicon machine with enough unified memory for the 30B
 MoE teacher and takes GPU-days; steps 1–3 and 5 run anywhere and are what make
 step 4 repeatable rather than merely repeated. Re-running `01_init` now refuses
-to wipe a populated `data/` or `models/` unless you set `ARO_TRAIN_FRESH=1`, so
+to wipe a populated `output/work/` or `output/models/` unless you set `ARO_TRAIN_FRESH=1`, so
 resuming with `Train/training.sh --from NN` is the safe default.
 
-Comparing two runs is then a diff of two directories under `Train/runs/`.
+Comparing two runs is then a diff of two directories under `Train/logs/runs/`.
 
 ## Running the pipeline
 
 ### Full run
 
-Open `script/00_META_PIPELINE.ipynb` and run all cells. The meta notebook:
+Open `notebooks/00_META_PIPELINE.ipynb` and run all cells. The meta notebook:
 
 - executes notebooks 01 → 27 in order (no notebook is skipped by default;
   stages 18 and 19 — teacher training — are skipped while the teacher is
   inference-only, which is the default: `ARO_TRAIN_TRAIN_TEACHER=1` trains
   the teacher), each in its own kernel (so state never leaks between stages);
-- writes executed copies to `script/run/outputs/<name>.ipynb`;
-- writes per-stage logs to `script/run/outputs/<name>.log`;
+- writes executed copies to `logs/stages/<name>.ipynb`;
+- writes per-stage logs to `logs/stages/<name>.log`;
 - renders a live status table with elapsed time and the last error line on
   failure.
 
@@ -628,8 +642,8 @@ notebooks read them from `ARO_TRAIN_DRY_RUN` / `ARO_TRAIN_LIMIT`.
 | `--limit N` | stop after N items (0 = no limit) |
 
 ```bash
-python3 Train/script/30_fim_pairs.py --dry-run --limit 5
-ARO_BIN=.build/debug/aro python3 Train/script/32_notebook_pairs.py --dry-run --limit 1
+python3 Train/scripts/30_fim_pairs.py --dry-run --limit 5
+ARO_BIN=.build/debug/aro python3 Train/scripts/32_notebook_pairs.py --dry-run --limit 1
 ```
 
 That combination is what proves the data path without a GPU, and is what CI
@@ -639,9 +653,9 @@ documents rather than pairs.)
 ### Single stage
 
 Run any `NN_*.ipynb` directly. Each notebook is self-contained and reads
-`script/config.py` for paths and model IDs.
+`lib/config.py` for paths and model IDs.
 
-## Configuration (`script/config.py`)
+## Configuration (`lib/config.py`)
 
 The notebooks share a single configuration module. The fields most likely
 to change between runs:
@@ -653,9 +667,9 @@ to change between runs:
 | `TEACHER_MODEL_ID` | Previously-published teacher on HF, used for iterative improvement. |
 | `PREFERRED_MODEL_ID` | Published student consumed by `aro ask`. |
 | `TRAIN_ON_BASE` | `True` → always start from `BASE_MODEL_ID` (fresh run). `False` → resume from the published teacher on HF if it exists. Flip to `False` after the first complete run for iterative improvement. |
-| `CLEAN_ON_RESTART` | When `True`, each notebook removes its previously-emitted rows from `knowledge_pairs.jsonl` on startup. A timestamped backup is written to `data/backups/` first; `rollback_notebook_pairs('NBxx')` restores a tag's rows. |
+| `CLEAN_ON_RESTART` | When `True`, each notebook removes its previously-emitted rows from `knowledge_pairs.jsonl` on startup. A timestamped backup is written to `output/work/backups/` first; `rollback_notebook_pairs('NBxx')` restores a tag's rows. |
 | `TYPE_CAPS` / `TYPE_CAPS_VERSION` | Task-type caps applied by `16_dataset_assembly` (versioned with a changelog; the active caps are recorded in `stats.json`). |
-| `HPARAMS` / `HPARAMS_VERSION` | Every training stage's hyper-parameters, one row per stage, each value carrying the reason it is what it is. Read with `hparams('sft')`; no notebook declares a training constant of its own, and `check_hparams.py` fails CI if one starts to. `python3 Train/script/check_hparams.py --list` prints the table. |
+| `HPARAMS` / `HPARAMS_VERSION` | Every training stage's hyper-parameters, one row per stage, each value carrying the reason it is what it is. Read with `hparams('sft')`; no notebook declares a training constant of its own, and `check_hparams.py` fails CI if one starts to. `python3 Train/scripts/check_hparams.py --list` prints the table. |
 | `CORPUS_SOURCES` | The registry of every root the pipeline mines: label, path, kind, the glob counted in the preflight report, and the notebook tags that consume it. `corpus_preflight()` is generated from it and `corpus_summary()` prints it. Add a corpus here, not inside a notebook — `Learning/` went unmined and unchecked for as long as the roots were a literal list inside the preflight. |
 
 `resolve_model_id()` runs at import time and prints which model was chosen,
@@ -671,16 +685,16 @@ so every notebook logs the resolved base.
 | `ARO_TRAIN_SKIP` | Comma-separated notebook numbers the meta pipeline skips. Nothing is skipped by default except stages 18/19 while the teacher is inference-only. |
 | `ARO_TRAIN_TRAIN_TEACHER` | `1` trains the teacher after all (NB18/NB19): the inference-only default releases those two default skips and the stage guards pass. |
 | `ARO_TRAIN_FRESH` | `1` allows `01_init` to wipe stage directories that still hold output. Without it the wipe refuses and names what it would destroy. |
-| `ARO_TRAIN_RELEASE` | Release label used for `Train/runs/<release>/`. Defaults to `PIPELINE_VERSION`. |
+| `ARO_TRAIN_RELEASE` | Release label used for `Train/logs/runs/<release>/`. Defaults to `PIPELINE_VERSION`. |
 | `ARO_TRAIN_STUDENT_MODEL_ID` | Student base for NB22 distillation (default `mlx-community/Qwen3-8B-bf16`). The documented OOM fallback and A/B trial runs resolve from the environment instead of editing config.py. |
 | `ARO_TRAIN_SKIP_MLX_PREFLIGHT` | `1` starts a run even when `mlx_preflight.py` says this mlx build cannot train a MoE model. |
-| `ARO_TRAIN_SCOPE` | `language` drops rows that teach how ARO is implemented (Construction-Studies/Short-Studies provenance, plus internals narration matched by `scope_policy`) from NB17's assembled dataset; default `all` moves nothing. `Train/eval/benchmark/scope.internals.json` probes the model is on the right side of the line. |
+| `ARO_TRAIN_SCOPE` | `language` drops rows that teach how ARO is implemented (Construction-Studies/Short-Studies provenance, plus internals narration matched by `scope_policy`) from NB17's assembled dataset; default `all` moves nothing. `Train/data/eval/benchmark/scope.internals.json` probes the model is on the right side of the line. |
 
 ### Running generated programs
 
 The pipeline executes model output. Anything it generated — a program under
 `aro run`, a snippet under `aro check`, a course cell under `aro repl --json` —
-goes through `script/sandbox.py`, never a bare `subprocess.run`.
+goes through `lib/sandbox.py`, never a bare `subprocess.run`.
 
 A generated program gets its own throwaway directory as the working directory,
 its own empty `$HOME` and `$TMPDIR` inside it, and an allowlisted environment.
@@ -697,13 +711,13 @@ request are kept from being run at all by `eval_metrics.is_safely_runnable`.
 Before this, the subprocess inherited the pipeline's working directory, and the
 runtime resolves a relative path against the process working directory — so
 `Write … to the <file: "test.txt">.` in a generated program wrote
-`Train/script/test.txt`. It did: `app.log`, `test.txt`, `encoded.txt`,
+`Train/scripts/test.txt`. It did: `app.log`, `test.txt`, `encoded.txt`,
 `decoded.txt` and a fabricated `events.jsonl` were sitting untracked there
 (GitLab #804).
 
 ### Experiment tracking
 
-Every stage records to `Train/experiments.db` under one session id — the
+Every stage records to `Train/logs/experiments.db` under one session id — the
 training passes explicitly, and every data stage automatically, because
 `save_notebook_pairs()` is the single funnel they all write through and it logs
 the row count, the drop reasons, the ARO version and the session as a side
@@ -714,12 +728,12 @@ The database itself is gitignored: it is binary, it does not diff, and a review
 cannot read it. What is committed is the CSV exported from it:
 
 ```bash
-python3 Train/script/experiment_db.py --export --release 2026.09
-python3 Train/script/experiment_db.py --list --stage NB17
+python3 Train/lib/experiment_db.py --export --release 2026.09
+python3 Train/lib/experiment_db.py --list --stage NB17
 ```
 
 One row per stage-run, fixed column order, JSON columns key-sorted, so two runs
-compare with `diff`. `Train/runs/2026.09/experiments.csv` is the first such
+compare with `diff`. `Train/logs/runs/2026.09/experiments.csv` is the first such
 record — the 22 rows the September run had left in the untracked database.
 
 ### Provenance
@@ -727,7 +741,7 @@ record — the 22 rows the September run had left in the untracked database.
 Every pair saved through `save_notebook_pair(s)` is stamped with a
 `provenance` object (`session_id`, `run_timestamp`, `model_version`,
 `notebook`, `generation_strategy`, optional `lineage`), and the session's
-config snapshot is written to `data/runs/<session_id>.json`. Corpus
+config snapshot is written to `output/work/runs/<session_id>.json`. Corpus
 artifacts (`manifest.json`, `knowledge.json`, `stats.json`) carry a
 `_metadata` block with the generation timestamp and the git commits of
 ARO-Lang and ARO-Application; `knowledge_pairs.jsonl` carries the same
@@ -737,13 +751,13 @@ block as a flagged first line (`{"_metadata": …}`).
 
 After a clean run:
 
-- `models/finetune/round_0/` — SFT teacher.
-- `models/iterative/round_N/` — iterative self-improvement rounds.
-- `models/distill/student/` — distilled 8B student.
-- `release/aro-coder-6bit/` — quantized student + tokenizer + chat template,
+- `output/models/finetune/round_0/` — SFT teacher.
+- `output/models/iterative/round_N/` — iterative self-improvement rounds.
+- `output/models/distill/student/` — distilled 8B student.
+- `output/release/aro-coder-6bit/` — quantized student + tokenizer + chat template,
   ready to upload to `ARO-Lang/aro-coder-6bit` on HuggingFace.
-- `release/model_manifest.json` — version metadata consumed by the CLI.
-- `release/aro_system_prompt.txt` — the system prompt shipped with the model
+- `output/release/model_manifest.json` — version metadata consumed by the CLI.
+- `output/release/aro_system_prompt.txt` — the system prompt shipped with the model
   (generated by `config.build_system_prompt()` from the action and qualifier
   catalogues; see "The system prompt" below).
 
@@ -757,19 +771,19 @@ The intended cadence after the first complete run:
 1. Set `TRAIN_ON_BASE = False` in `config.py`.
 2. Just re-run — do **not** delete the old `ARO-Lang/aro-coder-6bit` repo.
    NB27 versions each release automatically: it derives a semantic version
-   from `release/model_manifest.json`, tags the Hub commit `v<version>`,
+   from `output/release/model_manifest.json`, tags the Hub commit `v<version>`,
    regenerates the model card from the manifest + promotion-gate metrics,
    verifies the push, and records the release in
-   `release/version_history.json`. Old versions stay downloadable via
+   `output/release/version_history.json`. Old versions stay downloadable via
    `revision="v<version>"` for rollback.
 3. Re-run the meta pipeline. Each round starts from the previously-published
    teacher, evaluates against the same held-out prompts in NB20, and writes a
-   new entry to `models/loop_metrics.json` so regressions are visible.
+   new entry to `output/models/loop_metrics.json` so regressions are visible.
 
 <!-- begin: release gate (GitLab #796) -->
 ## The promotion gate
 
-`script/release_gate.py` decides whether a candidate model may be distributed.
+`lib/release_gate.py` decides whether a candidate model may be distributed.
 NB27 measures; this module decides, which is why it is a plain Python file with
 unit tests rather than a cell.
 
@@ -790,14 +804,14 @@ the release it would replace, on the same prompts.**
 | Benchmark drift / shrinkage | A comparison between two different exams, or one narrowed until regressions stop being visible |
 | Absolute floors | Total collapse — kept, but no longer the decision |
 
-Per-prompt results are written into `release/version_history.json`, so each
+Per-prompt results are written into `output/release/version_history.json`, so each
 release is compared to the previous one prompt by prompt.
 
 ```bash
-python3 Train/script/release_gate.py --demo          # replays v1.1.0 vs a degraded candidate
-python3 Train/script/release_gate.py --candidate release/aro-coder-6bit/promotion_gate.json \
+python3 Train/lib/release_gate.py --demo          # replays v1.1.0 vs a degraded candidate
+python3 Train/lib/release_gate.py --candidate release/aro-coder-6bit/promotion_gate.json \
                                      --history   release/version_history.json
-python3 -m pytest Train/script/tests/test_release_gate.py -q
+python3 -m pytest Train/lib/tests/test_release_gate.py -q
 ```
 
 `--demo` exits non-zero unless it demonstrates its point: the old thresholds
@@ -807,7 +821,7 @@ accept a 45 % model and the new gate refuses it.
 <!-- begin: release provenance (GitLab #807) -->
 ## What a released model records about ARO
 
-`script/release_metadata.py` builds `release/model_manifest.json`. The manifest
+`lib/release_metadata.py` builds `output/release/model_manifest.json`. The manifest
 used to describe the model and say nothing about the language: no ARO version,
 no commit, no catalogue — and `min_cli_version: "1.0.0"`, for a CLI whose newest
 tag is 0.12.1 and which has never had a 1.x release.
@@ -834,7 +848,7 @@ landed together in 0.10.0, and 0.11.3 is where the default model became the
 6-bit build. Recompute it any time:
 
 ```bash
-python3 Train/script/release_metadata.py
+python3 Train/lib/release_metadata.py
 ```
 
 `catalog_drift(manifest, running_hash)` returns the sentence `aro ask` should
@@ -846,7 +860,7 @@ into the CLI is a change outside `Train/`.
 ## The system prompt
 
 `config.build_system_prompt()` produces the model's standing instructions. The
-same string is written to `release/aro_system_prompt.txt`, bundled inside the
+same string is written to `output/release/aro_system_prompt.txt`, bundled inside the
 model directory, used in every training row that has a system turn, and served
 by `aro ask`.
 
@@ -891,7 +905,7 @@ trained on two contracts and served under one of them; NB24 now carries it, in
 its training rows and in the before/after evaluation that has to match them.
 
 ```bash
-python3 -m pytest Train/script/tests/test_system_prompt.py -q
+python3 -m pytest Train/lib/tests/test_system_prompt.py -q
 ```
 
 pins what matters: no stale forms, no repeated paragraph or line, every

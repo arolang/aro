@@ -16,7 +16,7 @@ The pipeline runs on Apple Silicon (M1 or later) with at least 16 GB of unified 
 - The `aro` binary on your PATH (for `aro check` and `aro run` validation)
 - A HuggingFace account and `huggingface-cli login` (for model upload)
 
-The pipeline lives in the ARO repository itself, at `Train/script/`. All notebooks share a common configuration through `config.py`.
+The pipeline lives in the ARO repository itself, at `Train/scripts/`. All notebooks share a common configuration through `config.py`.
 
 ## A.2 The Notebooks
 
@@ -79,7 +79,7 @@ Counts below (actions, examples, proposals) are what the corpus held when this a
 
 ### Training pair generation (05–14)
 
-**05 (material seeding)** reads `Train/Material/curated.jsonl`, the hand-curated and `aro check`-validated pairs, into the knowledge stream. Hand-written data goes in first so everything generated later has something correct to imitate.
+**05 (material seeding)** reads `Train/data/corpus/material/curated.jsonl`, the hand-curated and `aro check`-validated pairs, into the knowledge stream. Hand-written data goes in first so everything generated later has something correct to imitate.
 
 **06 (LLM knowledge extraction)** is the first notebook that calls the model. For each real example, book chapter, and proposal, it generates instruction/response pairs, validates every generated code block with `aro check`, and feeds failures back for up to two repair attempts. Bare snippets from proposals are auto-wrapped in feature sets before checking.
 
@@ -121,7 +121,7 @@ Counts below (actions, examples, proposals) are what the corpus held when this a
 
 **22 (distillation)** transfers the 30B MoE teacher's ARO expertise into an 8B dense student.
 
-**23 (material fine-tune)** trains a focused LoRA adapter on the curated `Train/Material/` set as a final booster.
+**23 (material fine-tune)** trains a focused LoRA adapter on the curated `Train/data/corpus/material/` set as a final booster.
 
 **24 (thinking fine-tune)** teaches the model to reason before it answers — understand the request, restate it, then write.
 
@@ -175,4 +175,4 @@ The teacher model (`ARO-Lang/aro-teacher-30b-bf16`) is the full 30B model after 
 `CLEAN_ON_RESTART`
 :   `True` by default. Every notebook tags the rows it writes to `knowledge_pairs.jsonl` with its own number, and re-running a notebook removes its previous rows first, so reruns replace rather than duplicate.
 
-All configuration lives in `Train/script/config.py`, with unit tests for the pure-Python helpers in `Train/script/tests/`.
+All configuration lives in `Train/lib/config.py`, with unit tests for the pure-Python helpers in `Train/lib/tests/`.
