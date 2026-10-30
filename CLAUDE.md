@@ -90,6 +90,9 @@ aro ask --json "write a greeter"   # One turn as one JSON object: reply,
                          # first answer, messages, tool calls, self-repair
                          # attempts apart, rendered trajectory, per-round
                          # telemetry (ARO-0092 §7, GitLab #946)
+aro ask --json --batch < requests.jsonl   # one {"prompt","cwd","fresh","id"}
+                         # per line in, one record per line out, model
+                         # loaded once
 aro ask --stats "…"      # + rounds, prompt/cached tokens, prefill, TTFT,
                          # decode tok/s on stderr; --telemetry-log FILE
                          # appends the per-round rows as JSONL (GitLab #942)

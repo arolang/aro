@@ -41,8 +41,18 @@ public struct AskCommand: AsyncParsableCommand {
 
             BACKEND SELECTION (automatic):
               1. $ARO_ASK_ENDPOINT  (OpenAI-compatible URL)
-              2. llama-server       (GGUF via llama.cpp)
-              3. mlx_lm.server     (Apple Silicon via mlx-lm)
+              2. native MLX         (Apple Silicon, in-process, safetensors)
+              3. llama-server       (GGUF via llama.cpp; Linux, or ARO_ASK_FORMAT=gguf;
+                                     downloaded on first use if not on PATH)
+              4. mlx_lm.server      (macOS, Python mlx-lm)
+            The weights follow the backend: MLX safetensors from the model's
+            repo, or its GGUF build (ARO-Lang/aro-coder-gguf) for llama-server.
+
+            SPECULATIVE DECODING (opt-in):
+              aro ask --draft-model ~/models/aro-draft-4bit "…"
+            A small model with the same tokenizer proposes tokens and the
+            main model verifies them; the answer is unchanged, only faster.
+            An MLX directory for the native backend, a .gguf for llama-server.
 
             The conversation is persisted to .context (YAML) in the current
             working directory. Use /clean to start fresh.
@@ -81,6 +91,9 @@ public struct AskCommand: AsyncParsableCommand {
     @Flag(name: .long, help: "Load the model in this process even when an `aro ask --serve` for it is running.")
     public var noResident: Bool = false
 
+    @Flag(name: .long, help: "With --json: read one request per line from stdin — {\"prompt\": …, \"cwd\": …, \"fresh\": true, \"id\": …} — and print one record per line, loading the model once.")
+    public var batch: Bool = false
+
     @Flag(name: .long, help: "Do not stream the answer as it is generated; print it when it is finished.")
     public var noStream: Bool = false
 
@@ -99,6 +112,9 @@ public struct AskCommand: AsyncParsableCommand {
     @Option(name: .long, help: "File to focus on: its current content is injected into every request so the model treats it as \"the open file\". In the REPL, change it with /file <path>.")
     public var file: String?
 
+    @Option(name: .long, help: "Opt-in speculative decoding: a small draft model sharing the main model's tokenizer (an MLX directory, or a .gguf for llama-server). Same answers, faster decoding. Sets ARO_ASK_DRAFT_MODEL.")
+    public var draftModel: String?
+
     @Option(name: .long, help: "Export this session's repair log as training seeds into DIR, then exit. Re-validates every repair against this build, strips paths and usernames, and labels each one with the diagnostic it fixed.")
     public var exportTraining: String?
 
@@ -113,6 +129,9 @@ public struct AskCommand: AsyncParsableCommand {
         // whether to surface model-load and runner output. The flag is
         // just sugar for setting it.
         if verbose { setenv("ARO_ASK_VERBOSE", "1", 1) }
+        // The backends read the draft from the environment, like the
+        // verbose switch, so every provider sees one setting (GitLab #939).
+        if let draftModel { setenv("ARO_ASK_DRAFT_MODEL", draftModel, 1) }
 
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
 
@@ -142,14 +161,21 @@ public struct AskCommand: AsyncParsableCommand {
             return
         }
 
-        // Interactive REPL
-        if prompt.isEmpty {
-            try await runREPL(cwd: cwd)
+        // A machine interface is never the REPL, even with no prompt
+        // argument: `--json --batch` reads its prompts from stdin.
+        if json {
+            guard batch || !prompt.isEmpty else {
+                FileHandle.standardError.write(Data(
+                    "aro ask --json needs a prompt, or --batch to read requests from stdin\n".utf8))
+                throw ExitCode.failure
+            }
+            try await runJSON(cwd: cwd)
             return
         }
 
-        if json {
-            try await runJSON(cwd: cwd)
+        // Interactive REPL
+        if prompt.isEmpty {
+            try await runREPL(cwd: cwd)
             return
         }
 
@@ -196,14 +222,71 @@ public struct AskCommand: AsyncParsableCommand {
             throw ExitCode.failure
         }
         try await session.prepare(modelManager: manager)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+
+        if batch {
+            try await runBatch(first: session, config: config, encoder: encoder)
+            return
+        }
+
         let text = prompt.joined(separator: " ")
         var record = await session.askRecorded(noThink ? "/no_think \(text)" : text)
         record.events = events.lines
         await session.shutdown()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         print(String(decoding: try encoder.encode(record), as: UTF8.self))
         if record.error != nil { throw ExitCode.failure }
+    }
+
+    /// One request per stdin line, one record per stdout line, one loaded
+    /// model for all of them (GitLab #946). Each request gets a session of
+    /// its own in its own `cwd` — tools, `.context` and approvals as a
+    /// one-shot would have them — and `fresh: true` starts its conversation
+    /// over (it deletes that directory's `.context`). A line that is not a
+    /// request is answered with a record carrying only `error`.
+    private func runBatch(first: AskSession, config base: AskSessionConfig,
+                          encoder: JSONEncoder) async throws {
+        struct Line: Decodable {
+            var prompt: String
+            var cwd: String?
+            var fresh: Bool?
+            var id: JSONValue?
+        }
+        guard let loaded = await first.currentBackend() else { throw LMBackendError.notStarted }
+        defer { Task { await first.shutdown() } }
+        while let raw = readLine(strippingNewline: true) {
+            guard !raw.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+            guard let line = try? JSONDecoder().decode(Line.self, from: Data(raw.utf8)) else {
+                print(#"{"error":"not a request: expected {\"prompt\": …}","schema":1}"#)
+                fflush(stdout)
+                continue
+            }
+            var config = base
+            if let cwd = line.cwd {
+                config.workingDirectory = URL(fileURLWithPath: cwd, isDirectory: true).standardizedFileURL
+            }
+            let session = AskSession(config: config)
+            let events = EventCollector()
+            await session.setEventSink { event in
+                if case .status(let text) = event { events.append(text) }
+            }
+            if line.fresh == true { _ = try? await session.clear() }
+            try await session.prepareRegistryOnly()
+            await session.installBackend(loaded.backend, contextLength: loaded.contextLength)
+            var record = await session.askRecorded(noThink ? "/no_think \(line.prompt)" : line.prompt)
+            record.events = events.lines
+            switch line.id {
+            case .string(let s): record.id = s
+            case .number(let n): record.id = n.rounded() == n ? String(Int(n)) : String(n)
+            case .some(let other): record.id = CanonicalJSON.render(other)
+            case .none: break
+            }
+            // Only the tools and MCP bridges are this session's; the model is
+            // the batch's.
+            await session.shutdownTools()
+            print(String(decoding: try encoder.encode(record), as: UTF8.self))
+            fflush(stdout)
+        }
     }
 
     // MARK: - Resident model (GitLab #936)
@@ -214,9 +297,9 @@ public struct AskCommand: AsyncParsableCommand {
         let manager = try ModelManager()
         try await ensureModel(manager: manager)
         let entry = try await manager.entry(for: model)
-        let dir = await manager.modelDirectory(for: model)
+        // The file for this platform's format (GitLab #940).
         let backend = try await BackendFactory.detect(
-            modelIdentifier: model, modelPath: dir.appendingPathComponent(entry.primaryFile))
+            modelIdentifier: model, modelPath: await manager.primaryFileURL(for: model))
         await backend.setContextWindow(entry.contextLength ?? 8192)
         try await backend.start()
         let server = ResidentServer(backend: backend, model: model, idleTimeout: idleTimeout)
@@ -354,10 +437,11 @@ public struct AskCommand: AsyncParsableCommand {
         case "/model":
             let manager = try ModelManager()
             let entry = try await manager.entry(for: model)
-            let dir = await manager.modelDirectory(for: model)
+            let file = await manager.primaryFileURL(for: model)
             let installed = await manager.isInstalled(model)
             print("\(Style.bold)model:\(Style.reset)     \(model)")
-            print("\(Style.bold)path:\(Style.reset)      \(dir.path)")
+            print("\(Style.bold)format:\(Style.reset)    \(manager.format.rawValue)")
+            print("\(Style.bold)path:\(Style.reset)      \(file.path)")
             print("\(Style.bold)backend:\(Style.reset)   \(entry.backend)")
             print("\(Style.bold)context:\(Style.reset)   \(entry.contextLength ?? 0)")
             print("\(Style.bold)installed:\(Style.reset) \(installed ? Style.green + "yes" : Style.red + "no")\(Style.reset)")

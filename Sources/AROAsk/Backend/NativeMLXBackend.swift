@@ -141,6 +141,14 @@ private struct HFTokenizerLoader: TokenizerLoader, Sendable {
     }
 }
 
+/// A model handed from one container's isolation to another's generate call.
+/// MLXLMCommon has the same box, but package-internal; the weights are fully
+/// evaluated before this crosses, and only one request reads it at a time.
+final class UncheckedModelBox: @unchecked Sendable {
+    let value: any LanguageModel
+    init(_ value: any LanguageModel) { self.value = value }
+}
+
 /// Native MLX backend that loads and runs the model in-process using Apple's
 /// MLX framework. No Python, no subprocess, no HTTP server.
 ///
@@ -177,9 +185,16 @@ public actor NativeMLXBackend: LMBackend {
         if tokens > 0 { contextWindow = tokens }
     }
 
-    public init(modelIdentifier: String, modelDirectory: URL) {
+    /// Speculative decoding (GitLab #939): opt-in, nil unless a draft model
+    /// was named. Same tokenizer as the main model, by construction.
+    private let draft: DraftModelConfig?
+    private var draftContainer: ModelContainer?
+
+    public init(modelIdentifier: String, modelDirectory: URL,
+                draft: DraftModelConfig? = nil) {
         self.modelIdentifier = modelIdentifier
         self.modelDirectory = modelDirectory
+        self.draft = draft
     }
 
     public func start() async throws {
@@ -210,11 +225,30 @@ public actor NativeMLXBackend: LMBackend {
         if verbose {
             FileHandle.standardError.write(Data("  Model loaded.\n".utf8))
         }
+
+        if let draft {
+            // A draft that will not load costs the speed-up, not the answer.
+            do {
+                draftContainer = try await LLMModelFactory.shared.loadContainer(
+                    from: draft.path,
+                    using: tokenizerLoader
+                )
+                if verbose {
+                    FileHandle.standardError.write(Data(
+                        "  Draft model loaded (\(draft.numDraftTokens) tokens/round): \(draft.path.path)\n".utf8))
+                }
+            } catch {
+                FileHandle.standardError.write(Data(
+                    "  draft model not loaded (\(error)) — decoding without it\n".utf8))
+                draftContainer = nil
+            }
+        }
     }
 
     public func stop() async {
         dropPromptCache()
         container = nil
+        draftContainer = nil
     }
 
     public func dropCaches() async { dropPromptCache() }
@@ -253,7 +287,16 @@ public actor NativeMLXBackend: LMBackend {
         // One generation at a time owns the cache; a concurrent one (an
         // embedder sharing the backend) runs uncached rather than corrupting
         // it.
-        let cache: PromptCacheBox? = promptCacheEnabled && !cacheBusy ? promptCache : nil
+        // A draft model (GitLab #939) keeps a KV cache of its own that this
+        // cache does not track, so speculative decoding runs uncached.
+        var draftModel: UncheckedModelBox?
+        if let draftContainer {
+            draftModel = await draftContainer.perform { context in UncheckedModelBox(context.model) }
+        }
+        let numDraftTokens = draft?.numDraftTokens ?? 0
+        let speculative = draftModel
+        let cache: PromptCacheBox? =
+            promptCacheEnabled && !cacheBusy && speculative == nil ? promptCache : nil
         if cache != nil { cacheBusy = true }
         defer { if cache != nil { cacheBusy = false } }
 
@@ -306,8 +349,16 @@ public actor NativeMLXBackend: LMBackend {
             cache?.layers = []
 
             let input = LMInput(tokens: MLXArray(promptTokens[reused...].map { Int32($0) }))
-            let iterator = try TokenIterator(
-                input: input, model: context.model, cache: layers, parameters: parameters)
+            var iterator: any TokenIteratorProtocol
+            if let speculative {
+                // The draft proposes, the main model verifies (GitLab #939).
+                iterator = try SpeculativeTokenIterator(
+                    input: input, mainModel: context.model, draftModel: speculative.value,
+                    mainCache: layers, parameters: parameters, numDraftTokens: numDraftTokens)
+            } else {
+                iterator = try TokenIterator(
+                    input: input, model: context.model, cache: layers, parameters: parameters)
+            }
 
             // Token by token rather than through `generate`'s text stream.
             // That stream runs MLXLMCommon's own tool-call processor, which
@@ -327,7 +378,7 @@ public actor NativeMLXBackend: LMBackend {
             // Decoded incrementally only when somebody is listening
             // (GitLab #935); the reply itself is decoded whole below.
             var detokenizer = onText.map { _ in NaiveStreamingDetokenizer(tokenizer: context.tokenizer) }
-            for token in iterator {
+            while let token = iterator.next() {
                 // The first token is where the prompt has been read: the
                 // iterator evaluates lazily, so this is the prefill's end.
                 if firstToken == nil { firstToken = Date() }

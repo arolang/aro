@@ -28,6 +28,10 @@ public protocol LMBackendProvider: Sendable {
 /// Priority:
 ///   macOS:  Remote > NativeMLX (in-process) > llama-server > Python mlx_lm
 ///   Linux:  Remote > llama-server (auto-downloaded if needed)
+///
+/// The model file decides between the local runners: a `.gguf` goes to
+/// llama-server and nothing else, a safetensors directory to MLX and
+/// nothing else (`ModelFormat`, GitLab #940).
 public enum BackendFactory {
     /// Provider list in priority order. The factory iterates
     /// and returns the first one whose `tryCreate` produces a
@@ -86,17 +90,30 @@ struct RemoteEndpointProvider: LMBackendProvider {
 struct NativeMLXProvider: LMBackendProvider {
     let name = "native-mlx"
     func tryCreate(modelIdentifier: String, modelPath: URL) async throws -> (any LMBackend)? {
-        NativeMLXBackend(
+        // A GGUF is llama.cpp's format; MLX loads a safetensors directory.
+        if ModelFileKind.isGGUF(modelPath) { return nil }
+        return NativeMLXBackend(
             modelIdentifier: modelIdentifier,
-            modelDirectory: modelPath.deletingLastPathComponent()
+            modelDirectory: modelPath.deletingLastPathComponent(),
+            draft: DraftModelConfig.fromEnvironment(format: .mlx)
         )
     }
 }
 #endif
 
+/// Which runner can open a model file. llama-server takes a `.gguf` and
+/// nothing else; it used to be handed `<dir>/config.json`, the MLX entry
+/// point, and could not start (GitLab #940).
+enum ModelFileKind {
+    static func isGGUF(_ url: URL) -> Bool {
+        url.pathExtension.lowercased() == "gguf"
+    }
+}
+
 struct LlamaServerOnPathProvider: LMBackendProvider {
     let name = "llama-server-on-path"
     func tryCreate(modelIdentifier: String, modelPath: URL) async throws -> (any LMBackend)? {
+        guard ModelFileKind.isGGUF(modelPath) else { return nil }
         guard let llamaBinary = ProcessRunner.which("llama-server")
                             ?? LlamaServerProvisioner.cachedBinaryIfExists() else {
             return nil
@@ -104,7 +121,8 @@ struct LlamaServerOnPathProvider: LMBackendProvider {
         return try LlamaCppBackend(
             modelIdentifier: modelIdentifier,
             modelPath: modelPath,
-            runnerBinary: llamaBinary
+            runnerBinary: llamaBinary,
+            draft: DraftModelConfig.fromEnvironment(format: .gguf)
         )
     }
 }
@@ -112,6 +130,8 @@ struct LlamaServerOnPathProvider: LMBackendProvider {
 struct LlamaServerProvisionProvider: LMBackendProvider {
     let name = "llama-server-provision"
     func tryCreate(modelIdentifier: String, modelPath: URL) async throws -> (any LMBackend)? {
+        // Downloading a runner that cannot open this model helps nobody.
+        guard ModelFileKind.isGGUF(modelPath) else { return nil }
         guard let provisioned = await LlamaServerProvisioner.findOrProvision(confirm: {
             FileHandle.standardError.write(Data(
                 "  Download llama-server (~100 MB) from GitHub? [y/N] ".utf8
@@ -124,7 +144,8 @@ struct LlamaServerProvisionProvider: LMBackendProvider {
         return try LlamaCppBackend(
             modelIdentifier: modelIdentifier,
             modelPath: modelPath,
-            runnerBinary: provisioned
+            runnerBinary: provisioned,
+            draft: DraftModelConfig.fromEnvironment(format: .gguf)
         )
     }
 }
@@ -133,6 +154,7 @@ struct LlamaServerProvisionProvider: LMBackendProvider {
 struct PythonMLXProvider: LMBackendProvider {
     let name = "python-mlx"
     func tryCreate(modelIdentifier: String, modelPath: URL) async throws -> (any LMBackend)? {
+        if ModelFileKind.isGGUF(modelPath) { return nil }
         guard let mlx = MLXBackend.detect() else { return nil }
         return try MLXBackend(
             modelIdentifier: modelIdentifier,

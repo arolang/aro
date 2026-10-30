@@ -4,6 +4,7 @@
 // ============================================================
 
 import Foundation
+import Crypto
 
 /// Configuration for a single `aro ask` invocation.
 public struct AskSessionConfig: Sendable {
@@ -197,13 +198,14 @@ public actor AskSession {
         async let vectorReady: Void = vectorStore.load()
         async let mcpReady: Void = (config.skipMCP ? () : startMCPBridges())
         async let resolvedEntry = modelManager.entry(for: config.model)
-        async let resolvedDir = modelManager.modelDirectory(for: config.model)
+        // The file for THIS platform's format: config.json for MLX, the .gguf
+        // for llama-server, which cannot open a config.json (GitLab #940).
+        async let resolvedFile = modelManager.primaryFileURL(for: config.model)
 
         try await vectorReady
         await mcpReady
         let entry = try await resolvedEntry
-        let dir = await resolvedDir
-        let modelFile = dir.appendingPathComponent(entry.primaryFile)
+        let modelFile = await resolvedFile
         // A resident server already holds this model (GitLab #936): generate
         // there instead of loading it again. Everything else stays here.
         let selected: any LMBackend
@@ -272,14 +274,21 @@ public actor AskSession {
 
     public func shutdown() async {
         if let b = backend { await b.stop() }
+        await shutdownTools()
+    }
+
+    /// Stop the MCP bridges and leave the backend running — for a backend
+    /// that outlives this session (`--json --batch`, GitLab #946).
+    public func shutdownTools() async {
         for bridge in mcpBridges { await bridge.stop() }
+        mcpBridges = []
     }
 
     /// Run against a backend that is already started, instead of resolving
     /// one from the model manager. Used by tests, which drive the session
     /// with a scripted backend, and by callers that own the backend's
     /// lifetime themselves.
-    func installBackend(_ backend: any LMBackend, contextLength: Int = 8192) async {
+    public func installBackend(_ backend: any LMBackend, contextLength: Int = 8192) async {
         self.backend = backend
         self.contextLength = contextLength
         await backend.setContextWindow(contextLength)
@@ -319,6 +328,12 @@ public actor AskSession {
     /// The tally as one line, and the latency totals as another (GitLab #942).
     public func statisticsSummary() async -> String {
         await tally.summary() + "\n" + TelemetryTotals(rounds).summary
+    }
+
+    /// The backend this session generates on, once prepared — so a batch
+    /// can hand one loaded model to the next session (GitLab #946).
+    public func currentBackend() -> (backend: any LMBackend, contextLength: Int)? {
+        backend.map { ($0, contextLength) }
     }
 
     /// Every generation this session made, in order (GitLab #942).
@@ -365,14 +380,23 @@ public actor AskSession {
         }
         let firstAnswer = turnRepair?.original
             ?? turnMessages.last(where: { $0.role == "assistant" })?.content
+        let digest = SHA256.hash(data: Data(systemPrompt.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        let backendName = backend?.name ?? "none"
         return AskRunRecord(
-            prompt: prompt, model: config.model, backend: backend?.name ?? "none",
-            systemPromptSource: systemPromptSource,
-            systemPromptHash: AskContext.promptHash(systemPrompt),
+            prompt: prompt, model: config.model, backend: backendName,
+            systemPrompt: AskPromptIdentity(source: systemPromptSource, sha256: digest,
+                                            hash: String(digest.prefix(16))),
             reply: reply, firstAnswer: firstAnswer,
-            messages: turnMessages, toolCalls: turnToolCalls, selfRepair: turnRepair,
+            messages: turnMessages, toolCalls: turnToolCalls,
+            trajectory: turnToolCalls.map(AskTrajectoryStep.init),
+            selfRepair: turnRepair,
+            repairs: (turnRepair?.attempts ?? []).enumerated().map {
+                AskRepairStep(attempt: $0.offset + 1, diagnostic: $0.element.error,
+                              reply: $0.element.reply)
+            },
             renderedTrajectory: rendered, events: events,
-            telemetry: telemetry, totals: TelemetryTotals(telemetry),
+            telemetry: AskRunTelemetry(backend: backendName, rounds: telemetry),
             tally: await tally.current(), error: failure)
     }
     /// What the latest streamed generation showed (GitLab #935).

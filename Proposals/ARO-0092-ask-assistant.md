@@ -292,18 +292,29 @@ interface the self-improving training loop drives (GitLab #946).
 | Key | Content |
 |---|---|
 | `schema` | `1` |
+| `id` | Echoed from a `--batch` request line |
 | `prompt`, `model`, `backend` | What was asked, of which model, on which backend |
-| `system_prompt_source`, `system_prompt_hash` | Where the prompt came from (§2.4) and its hash |
+| `system_prompt` | `{source, sha256, hash}`: where the prompt came from (§2.4), its SHA-256 and the 16-digit release hash |
 | `reply` | The final answer, as `aro ask` prints it; `null` on failure |
 | `first_answer` | The answer before self-repair — equal to `reply` when none ran |
 | `messages` | The turn from the user's request to the first final answer: assistant turns with `tool_calls`, `tool` results, the harness's corrective nudges |
-| `tool_calls` | Each dispatched call: `round`, `id`, `name`, `arguments`, `output`, `failed` |
+| `trajectory` | Each dispatched tool call: `{round, tool, arguments (object), ok, result}` |
+| `tool_calls` | The same calls as dispatched: `round`, `id`, `name`, `arguments` (the string the model wrote), `output`, `failed` |
+| `repairs` | Each self-repair attempt: `{attempt, diagnostic, reply}`; empty when none ran |
 | `self_repair` | `null`, or `{original, original_error, attempts: [{error, reply}], succeeded}` |
 | `rendered_trajectory` | The conversation as the chat template renders it, system prompt and tools block included, when the backend renders prompts itself (native MLX); otherwise `null` |
 | `events` | The status lines the harness emitted |
-| `telemetry`, `totals` | The per-round rows of §2.3 and their totals |
+| `telemetry` | `{backend, prompt_tokens, completion_tokens, turns, seconds, rounds, totals}` — `rounds` are the per-generation rows of §2.3 |
 | `tally` | Retries, repairs, forced calls and the rest of the session tally |
 | `error` | Why the turn failed, or `null` |
+
+`aro ask --json --batch` reads one request per stdin line —
+`{"prompt": "…", "cwd": "/path", "fresh": true, "id": …}`, every key but
+`prompt` optional — and prints one record per line, flushing after each, with
+the model loaded once for the whole batch. Each request runs in a session of
+its own in its `cwd` (the current directory by default), with its own tools and
+`.context`; `fresh: true` deletes that `.context` first. A line that is not a
+request is answered with a record that carries only `error`.
 
 Repair turns are never part of `messages`: a first answer that failed `aro
 check` and the repaired one are two samples, not one.

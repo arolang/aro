@@ -44,15 +44,80 @@ public struct AskRepairRecord: Codable, Sendable, Equatable {
     }
 }
 
+/// One step of the tool trajectory, in the shape the served-path evaluator
+/// reads (`Train/lib/served_eval.py`).
+public struct AskTrajectoryStep: Codable, Sendable, Equatable {
+    public var round: Int
+    public var tool: String
+    /// The arguments as an object; a string the model wrote that is not JSON
+    /// is kept as `{"raw": …}`.
+    public var arguments: JSONValue
+    public var ok: Bool
+    public var result: String
+
+    init(_ call: AskToolCallRecord) {
+        round = call.round
+        tool = call.name
+        arguments = (try? JSONValue.decode(from: call.arguments)) ?? .object(["raw": .string(call.arguments)])
+        ok = !call.failed
+        result = call.output
+    }
+}
+
+/// One self-repair attempt, in the evaluator's shape.
+public struct AskRepairStep: Codable, Sendable, Equatable {
+    public var attempt: Int
+    public var diagnostic: String
+    public var reply: String
+}
+
+/// The system prompt a turn was served.
+public struct AskPromptIdentity: Codable, Sendable, Equatable {
+    public var source: String
+    /// SHA-256 of the prompt, hex.
+    public var sha256: String
+    /// `release_metadata.system_prompt_hash`: the first 16 hex digits.
+    public var hash: String
+}
+
+/// Per-round telemetry and its totals, under one key.
+public struct AskRunTelemetry: Codable, Sendable {
+    public var backend: String
+    public var promptTokens: Int
+    public var completionTokens: Int
+    /// Generations made, answer rounds, retries and repairs together.
+    public var turns: Int
+    public var seconds: Double
+    public var rounds: [LMRoundTelemetry]
+    public var totals: TelemetryTotals
+
+    enum CodingKeys: String, CodingKey {
+        case backend, turns, seconds, rounds, totals
+        case promptTokens = "prompt_tokens"
+        case completionTokens = "completion_tokens"
+    }
+
+    init(backend: String, rounds: [LMRoundTelemetry]) {
+        let totals = TelemetryTotals(rounds)
+        self.backend = backend
+        self.promptTokens = totals.promptTokens
+        self.completionTokens = totals.generatedTokens
+        self.turns = rounds.count
+        self.seconds = totals.totalSeconds
+        self.rounds = rounds
+        self.totals = totals
+    }
+}
+
 /// Everything `aro ask --json` prints for one turn.
 public struct AskRunRecord: Codable, Sendable {
     public var schema = 1
+    /// Echoed from a `--batch` request line.
+    public var id: String?
     public var prompt: String
     public var model: String
     public var backend: String
-    /// Where the system prompt came from, and its hash.
-    public var systemPromptSource: String
-    public var systemPromptHash: String
+    public var systemPrompt: AskPromptIdentity
     /// The final answer, as `aro ask` would print it.
     public var reply: String?
     /// The answer before self-repair: equal to `reply` when no repair ran.
@@ -63,7 +128,12 @@ public struct AskRunRecord: Codable, Sendable {
     /// `selfRepair`.
     public var messages: [AskMessage]
     public var toolCalls: [AskToolCallRecord]
+    /// `toolCalls` as the served-path evaluator reads them.
+    public var trajectory: [AskTrajectoryStep]
     public var selfRepair: AskRepairRecord?
+    /// `selfRepair`'s attempts as the evaluator reads them; empty when no
+    /// repair ran.
+    public var repairs: [AskRepairStep]
     /// The turn as the model's chat template rendered it (system prompt,
     /// tools block, history and the first final answer), when the backend
     /// renders prompts itself (native MLX). This is the served format the
@@ -71,16 +141,15 @@ public struct AskRunRecord: Codable, Sendable {
     public var renderedTrajectory: String?
     /// Status lines the harness emitted, in order.
     public var events: [String]
-    public var telemetry: [LMRoundTelemetry]
-    public var totals: TelemetryTotals
+    public var telemetry: AskRunTelemetry
     public var tally: SessionTally.Snapshot
     /// Set when the turn failed; `reply` is then nil.
     public var error: String?
 
     enum CodingKeys: String, CodingKey {
-        case schema, prompt, model, backend, reply, messages, events, telemetry, totals, tally, error
-        case systemPromptSource = "system_prompt_source"
-        case systemPromptHash = "system_prompt_hash"
+        case schema, id, prompt, model, backend, reply, messages, events, telemetry, tally, error
+        case trajectory, repairs
+        case systemPrompt = "system_prompt"
         case firstAnswer = "first_answer"
         case toolCalls = "tool_calls"
         case selfRepair = "self_repair"

@@ -58,9 +58,20 @@ struct AskRunRecordTests {
         #expect(repairRecord.attempts.count == 1)
         #expect(repairRecord.attempts[0].reply == fixed)
 
-        #expect(record.telemetry.map(\.kind) == ["answer", "answer", "repair"])
-        #expect(record.totals.rounds == 3)
-        #expect(record.systemPromptHash == TrainedSystemPrompt.hash)
+        #expect(record.telemetry.rounds.map(\.kind) == ["answer", "answer", "repair"])
+        #expect(record.telemetry.totals.rounds == 3)
+        #expect(record.telemetry.turns == 3)
+        #expect(record.systemPrompt.hash == TrainedSystemPrompt.hash)
+        #expect(record.systemPrompt.sha256.hasPrefix(TrainedSystemPrompt.hash))
+
+        // The served-path evaluator's view of the same turn.
+        #expect(record.trajectory.count == 1)
+        #expect(record.trajectory[0].tool == "read_file")
+        #expect(record.trajectory[0].arguments == .object(["path": .string("main.aro")]))
+        #expect(record.trajectory[0].ok)
+        #expect(record.repairs.count == 1)
+        #expect(record.repairs[0].attempt == 1)
+        #expect(record.repairs[0].diagnostic.contains("not a verb"))
         // A scripted backend renders nothing; MLX would.
         #expect(record.renderedTrajectory == nil)
     }
@@ -101,9 +112,15 @@ struct AskRunRecordTests {
         let record = await session.askRecorded("hi")
         let json = try JSONSerialization.jsonObject(
             with: JSONEncoder().encode(record)) as? [String: Any]
-        for key in ["schema", "reply", "first_answer", "messages", "tool_calls",
-                    "telemetry", "totals", "tally", "system_prompt_hash", "events"] {
+        for key in ["schema", "reply", "first_answer", "messages", "tool_calls", "trajectory",
+                    "repairs", "telemetry", "tally", "system_prompt", "events"] {
             #expect(json?[key] != nil, "missing \(key)")
         }
+        let telemetry = json?["telemetry"] as? [String: Any]
+        for key in ["backend", "prompt_tokens", "completion_tokens", "turns", "seconds",
+                    "rounds", "totals"] {
+            #expect(telemetry?[key] != nil, "missing telemetry.\(key)")
+        }
+        #expect((json?["system_prompt"] as? [String: Any])?["sha256"] is String)
     }
 }
