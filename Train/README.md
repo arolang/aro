@@ -687,6 +687,27 @@ that asks one prompt at a time (NB11's exploration does this), so the loop's
 logic is untouched and finds its answers cached. `ARO_TRAIN_GEN_BATCH` sets
 the batch (default 8; 1 turns batching off).
 
+### Data ablations on a proxy model
+
+A data change needs a yes or no, not a release. `training.sh --proxy` trains
+a small dense model of the same tokenizer family (default
+`mlx-community/Qwen3-0.6B-4bit`) with fixed hyper-parameters on a fixed-size,
+content-ranked sample of a dataset variant, scores it on the functional
+benchmark, and records the pass rate in `experiments.db` (notebook `proxy`)
+next to the dataset hash and the hyper-parameter hash:
+
+```bash
+Train/training.sh --proxy --data Train/output/work/05_dataset --label baseline --baseline
+Train/training.sh --proxy --data /tmp/variant --label no-dedup
+Train/training.sh --proxy --compare          # recorded runs, comparable groups together
+```
+
+The sample keeps every row of the baseline's draw that a variant still has,
+so two runs differ by the data change rather than by the draw. Which
+questions the proxy may answer is itself a measurement: check that a few past
+changes rank the same way on the proxy as on the 8B student before relying on
+it for that kind of change.
+
 ### Dry runs and smoke tests
 
 Every stage understands the same two switches. Scripts take them as flags;

@@ -27,6 +27,11 @@
 #   Train/training.sh --no-cache       # run every stage and generate every
 #                                        LLM call afresh (records and the
 #                                        generation cache are still written)
+#   Train/training.sh --proxy --data DIR --label NAME
+#                                      # data ablation instead of a run: train
+#                                        a small proxy on a sample of DIR and
+#                                        score it on the functional benchmark,
+#                                        ≤ 1 h (scripts/proxy_ablation.py)
 #
 # A rerun skips (⏭️ cached) every stage whose code, config, environment and
 # declared inputs (lib/stage_graph.py) are unchanged since it last succeeded
@@ -65,6 +70,7 @@ mkdir -p "${OUT_DIR}"
 
 # Parse our own flags before handing the remainder to nbconvert.
 EXECUTE=1
+PROXY=0
 SKIP=""
 FROM=""
 EXACT=""
@@ -101,6 +107,10 @@ while [[ $# -gt 0 ]]; do
       export ARO_TRAIN_FORCE="$2"
       shift 2
       ;;
+    --proxy)
+      PROXY=1
+      shift
+      ;;
     --no-cache)
       export ARO_TRAIN_NO_CACHE=1
       export ARO_TRAIN_GEN_CACHE=off
@@ -116,7 +126,7 @@ while [[ $# -gt 0 ]]; do
       break
       ;;
     -h|--help)
-      sed -n '2,50p' "$0"
+      sed -n '2,55p' "$0"
       exit 0
       ;;
     *)
@@ -201,6 +211,15 @@ fi
 # stop_gradient to the freshly installed package. Idempotent, and a no-op once
 # upstream fixes it; see Train/scripts/patch_mlx_lm.py.
 "${PYTHON}" "${TOOLS_DIR}/patch_mlx_lm.py"
+
+# ── Proxy ablation (GitLab #945) ──────────────────────────────────────────
+# Not a pipeline run: no teacher, no preflight, no 60 GB prefetch. The rest of
+# the command line (--data, --label, --iters, --baseline, --compare, …) goes
+# to the script. `${A[@]+…}`: bash 3.2 (macOS) treats an empty array as unset.
+if [[ "${PROXY}" -eq 1 ]]; then
+  echo "==> proxy ablation (scripts/proxy_ablation.py)"
+  exec "${PYTHON}" -u "${TOOLS_DIR}/proxy_ablation.py" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+fi
 
 # ── mlx preflight (GitLab #793) ───────────────────────────────────────────
 # LoRA on the 30B MoE teacher used to die inside its first validation pass
