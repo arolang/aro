@@ -489,6 +489,12 @@ def hparams_record(stage, **overrides):
     return row
 
 
+# How NB27 quantizes the release (GitLab #938). A name from
+# quantization.FORMATS; `ARO_RELEASE_QUANT` overrides it for one run. Stays
+# 6-bit gs32 until scripts/quant_study.py has measured the 8B student — the
+# study on a 0.6B toy is evidence about the harness, not about the student.
+RELEASE_QUANT = '6bit-gs32'
+
 FINETUNE_MODELS_DIR = MODELS_DIR / 'finetune'
 ITERATIVE_MODELS_DIR = MODELS_DIR / 'iterative'
 DISTILL_MODELS_DIR = MODELS_DIR / 'distill'
