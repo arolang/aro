@@ -104,6 +104,17 @@ numbers and a suggestion to `/clean`. A request is never sent without a
 ceiling. The native MLX backend enforces the window itself on the exact token
 count; `llama-server` is started with it as `--ctx-size`.
 
+### 2.1.1 The prompt cache
+
+The native MLX backend keeps the KV cache of its last generation together with
+the tokens it holds. A new prompt is fed to the model only from the first token
+where it differs from them: the next tool round reuses the previous round's
+prompt, and a new conversation reuses the system prompt and tools block. The
+transient OPEN PROJECT and OPEN FILE blocks are placed just before the latest
+user turn, after the stable history, so editing a file does not invalidate it.
+`ARO_ASK_NO_PROMPT_CACHE=1` disables the cache. `llama-server` is started with
+`--cache-reuse 256`. Telemetry reports the reused tokens as `cached_tokens`.
+
 ### 2.3 Telemetry
 
 Every generation is measured where it runs and recorded as a round:

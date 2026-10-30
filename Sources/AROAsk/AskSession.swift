@@ -487,7 +487,7 @@ public actor AskSession {
     }
 
     /// Convert stored messages to request messages, inserting the transient
-    /// OPEN PROJECT and OPEN FILE context blocks right after the system prompt.
+    /// OPEN PROJECT and OPEN FILE context blocks before the latest user turn.
     private func requestMessages(from messages: [AskMessage]) async -> [LMChatRequest.Message] {
         var out = messages.map { $0.toRequestMessage() }
         // The session's prompt, sent as it is (GitLab #920). Not the one
@@ -519,8 +519,14 @@ public actor AskSession {
             context.append(project)
         }
         if let focus = await focusFileMessage() { context.append(focus) }
+        // After the stable history, not at its head (GitLab #934): a prompt
+        // cache reuses the longest unchanged prefix, so a block that changes
+        // whenever the user edits a file belongs as late as it can go. Just
+        // before the latest user turn, it stays put across that turn's tool
+        // rounds; at index 1 it invalidated the whole history on every edit.
         if !context.isEmpty {
-            out.insert(contentsOf: context, at: out.isEmpty ? 0 : 1)
+            let at = out.lastIndex(where: { $0.role == "user" }) ?? out.count
+            out.insert(contentsOf: context, at: max(at, out.isEmpty ? 0 : 1))
         }
         return out
     }

@@ -89,6 +89,14 @@ private struct TokenizerBridge: MLXLMCommon.Tokenizer, @unchecked Sendable {
     }
 }
 
+/// The prompt cache's state. A class so the model's isolated closure can
+/// update it in place; only one generation uses it at a time (the backend's
+/// `cacheBusy` flag), which is what makes the unchecked conformance sound.
+final class PromptCacheBox: @unchecked Sendable {
+    var tokens: [Int] = []
+    var layers: [KVCache] = []
+}
+
 /// A tokenizer loader that uses swift-transformers `AutoTokenizer`.
 /// Also reads `chat_template.jinja` if present (Qwen3 models store the
 /// template in a separate file rather than inline in tokenizer_config.json).
@@ -132,6 +140,22 @@ public actor NativeMLXBackend: LMBackend {
     private let modelDirectory: URL
 
     private var container: ModelContainer?
+
+    /// The KV cache of the last generation and the tokens it holds
+    /// (GitLab #934). `ARO_ASK_NO_PROMPT_CACHE=1` turns it off — the fastest
+    /// way to tell whether a suspected bug is the cache.
+    private let promptCache = PromptCacheBox()
+    private let promptCacheEnabled =
+        ProcessInfo.processInfo.environment["ARO_ASK_NO_PROMPT_CACHE"] == nil
+    private var cacheBusy = false
+
+    /// Drop the cached prefix — under memory pressure, or before handing the
+    /// model to a different conversation that must not share it.
+    public func dropPromptCache() {
+        guard !cacheBusy else { return }
+        promptCache.tokens = []
+        promptCache.layers = []
+    }
     /// The model's context window (GitLab #941). Nothing else enforces it
     /// here: there is no server to refuse an oversized prompt, so MLX would
     /// otherwise attend past the length the model was trained for and
@@ -178,6 +202,7 @@ public actor NativeMLXBackend: LMBackend {
     }
 
     public func stop() async {
+        dropPromptCache()
         container = nil
     }
 
@@ -207,6 +232,12 @@ public actor NativeMLXBackend: LMBackend {
         let requestedMaxTokens = request.maxTokens ?? 16384
         let window = contextWindow
         let baseParameters = genParams
+        // One generation at a time owns the cache; a concurrent one (an
+        // embedder sharing the backend) runs uncached rather than corrupting
+        // it.
+        let cache: PromptCacheBox? = promptCacheEnabled && !cacheBusy ? promptCache : nil
+        if cache != nil { cacheBusy = true }
+        defer { if cache != nil { cacheBusy = false } }
 
         let outcome = try await container.perform { context in
             let bridge = context.tokenizer as? TokenizerBridge
@@ -231,9 +262,34 @@ public actor NativeMLXBackend: LMBackend {
                 parameters.maxTokens = min(requestedMaxTokens, room)
             }
 
-            let input = LMInput(tokens: MLXArray(promptTokens.map { Int32($0) }))
+            // Reuse the KV cache of the last generation for the prefix this
+            // prompt shares with it (GitLab #934): the previous round, or the
+            // system prompt and tools block of any earlier conversation.
+            var reused = 0
+            var layers: [KVCache]
+            if let cache, !cache.layers.isEmpty,
+               cache.layers.allSatisfy({ $0.isTrimmable }),
+               cache.layers.allSatisfy({ $0.offset == cache.tokens.count }) {
+                reused = PromptCachePlan.reusable(cached: cache.tokens, prompt: promptTokens)
+                let excess = cache.tokens.count - reused
+                if excess > 0 { for layer in cache.layers { _ = layer.trim(excess) } }
+                if reused > 0, cache.layers.allSatisfy({ $0.offset == reused }) {
+                    layers = cache.layers
+                } else {
+                    reused = 0
+                    layers = context.model.newCache(parameters: parameters)
+                }
+            } else {
+                layers = context.model.newCache(parameters: parameters)
+            }
+            // Forget the old contents first: if this generation fails, the
+            // cache must not claim tokens it no longer holds.
+            cache?.tokens = []
+            cache?.layers = []
+
+            let input = LMInput(tokens: MLXArray(promptTokens[reused...].map { Int32($0) }))
             let iterator = try TokenIterator(
-                input: input, model: context.model, parameters: parameters)
+                input: input, model: context.model, cache: layers, parameters: parameters)
 
             // Token by token rather than through `generate`'s text stream.
             // That stream runs MLXLMCommon's own tool-call processor, which
@@ -246,22 +302,35 @@ public actor NativeMLXBackend: LMBackend {
                 if let id = context.tokenizer.convertTokenToId(token) { stopTokens.insert(id) }
             }
             var generated: [Int] = []
+            // Every token the iterator returned has been fed back into the
+            // model, the stop token included, so all of them are in the cache.
+            var returned: [Int] = []
             var firstToken: Date?
             for token in iterator {
                 // The first token is where the prompt has been read: the
                 // iterator evaluates lazily, so this is the prefill's end.
                 if firstToken == nil { firstToken = Date() }
+                returned.append(token)
                 if Task.isCancelled { break }
                 if token == context.tokenizer.unknownTokenId || stopTokens.contains(token) { break }
                 generated.append(token)
             }
             Stream().synchronize()
+            if let cache {
+                let held = PromptCachePlan.heldAfter(prompt: promptTokens, returned: returned)
+                // Kept only when the cache agrees about what it holds.
+                if layers.allSatisfy({ $0.offset == held.count }) {
+                    cache.tokens = held
+                    cache.layers = layers
+                }
+            }
             let finished = Date()
             let text = context.tokenizer.decode(tokenIds: generated, skipSpecialTokens: false)
             let first = firstToken ?? finished
             let decodeSeconds = finished.timeIntervalSince(first)
             return GenerationOutcome(
                 text: text, promptTokens: promptTokens.count,
+                cachedTokens: reused,
                 generatedTokens: generated.count,
                 prefillSeconds: first.timeIntervalSince(rendered),
                 firstTokenSeconds: first.timeIntervalSince(started),
@@ -293,7 +362,7 @@ public actor NativeMLXBackend: LMBackend {
         lastTelemetry = LMRoundTelemetry(
             backend: name, model: modelIdentifier,
             modelRevision: modelRevision(in: modelDirectory),
-            promptTokens: outcome.promptTokens, cachedTokens: 0,
+            promptTokens: outcome.promptTokens, cachedTokens: outcome.cachedTokens,
             prefillSeconds: outcome.prefillSeconds,
             timeToFirstTokenSeconds: outcome.firstTokenSeconds,
             generatedTokens: outcome.generatedTokens,
@@ -310,6 +379,7 @@ public actor NativeMLXBackend: LMBackend {
     private struct GenerationOutcome: Sendable {
         let text: String
         let promptTokens: Int
+        let cachedTokens: Int
         let generatedTokens: Int
         let prefillSeconds: Double
         let firstTokenSeconds: Double

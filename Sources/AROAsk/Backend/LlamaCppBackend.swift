@@ -50,6 +50,9 @@ public actor LlamaCppBackend: LMBackend {
             "--host", "127.0.0.1",
             "--port", String(port),
             "--ctx-size", String(contextWindow),
+            // Reuse the KV cache across requests that share a prefix
+            // (GitLab #934): every tool round re-sends the whole history.
+            "--cache-reuse", "256",
             "--jinja",
         ]
         if ProcessInfo.processInfo.environment["ARO_ASK_VERBOSE"] == nil {
