@@ -17,6 +17,12 @@ public actor LlamaCppBackend: LMBackend {
     private let draft: DraftModelConfig?
     private var process: Process?
     private var client: OpenAIClient?
+    /// `--ctx-size`, from the model manifest (GitLab #941).
+    private var contextWindow = 8192
+
+    public func setContextWindow(_ tokens: Int) async {
+        if tokens > 0 { contextWindow = tokens }
+    }
 
     public init(
         modelIdentifier: String,
@@ -47,7 +53,8 @@ public actor LlamaCppBackend: LMBackend {
         if process != nil { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: runnerBinary)
-        p.arguments = Self.arguments(model: modelPath, port: port, draft: draft)
+        p.arguments = Self.arguments(model: modelPath, port: port, draft: draft,
+                                     contextWindow: contextWindow)
         if ProcessInfo.processInfo.environment["ARO_ASK_VERBOSE"] == nil {
             p.standardOutput = FileHandle(forWritingAtPath: "/dev/null")
             p.standardError = FileHandle(forWritingAtPath: "/dev/null")
@@ -72,12 +79,14 @@ public actor LlamaCppBackend: LMBackend {
     /// it too. The draft length is llama.cpp's own: the flag that sets it was
     /// `--draft-max` and is now `--spec-draft-n-max`, and current builds
     /// refuse the old spelling, so `ARO_ASK_NUM_DRAFT` applies to MLX only.
-    static func arguments(model: URL, port: Int, draft: DraftModelConfig?) -> [String] {
+    static func arguments(model: URL, port: Int, draft: DraftModelConfig?,
+                          contextWindow: Int = 8192) -> [String] {
         var args = [
             "--model", model.path,
             "--host", "127.0.0.1",
             "--port", String(port),
-            "--ctx-size", "8192",
+            // From the model manifest (GitLab #941).
+            "--ctx-size", String(contextWindow),
             "--jinja",
             "-ngl", "99",
             "--cache-reuse", "256",
@@ -113,10 +122,18 @@ public actor LlamaCppBackend: LMBackend {
 
     public func chat(request: LMChatRequest) async throws -> LMChatResponse.Choice.Message {
         guard let client = client else { throw LMBackendError.notStarted }
-        let (message, usage) = try await client.chatWithUsage(request)
+        let started = Date()
+        let (message, usage, timings) = try await client.chatWithTimings(request)
         lastUsage = usage
+        lastTelemetry = .fromServer(
+            backend: name, model: modelIdentifier,
+            revision: modelRevision(in: modelPath.deletingLastPathComponent()),
+            usage: usage, timings: timings, totalSeconds: Date().timeIntervalSince(started))
         return message
     }
 
+    private var lastTelemetry: LMRoundTelemetry?
+
     public func usageOfLastChat() async -> LMUsage? { lastUsage }
+    public func telemetryOfLastChat() async -> LMRoundTelemetry? { lastTelemetry }
 }

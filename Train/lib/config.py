@@ -1613,18 +1613,56 @@ def _prompt_qualifier_reference(catalog=None):
     return _prompt_wrap([n + ',' for n in names]).rstrip(',')
 
 
-def build_system_prompt(kb=None, max_syntax_chars=None):
+# Whether the prompt carries the action and qualifier catalogues (GitLab #937).
+#
+# They are ~2.4 KB of every first turn — and every training row, where the
+# same prefix is prepended to an answer of a few hundred tokens. The catalogue
+# is trained on every row already, and `list_actions` / `aro_knowledge` cover
+# the long tail, so the question is whether the model still keeps to the
+# closed namespace without it. That is an experiment, not a default: set
+# ARO_PROMPT_CATALOGUES=0 for a training run, measure it with the functional
+# benchmark (unknown-verb and unknown-qualifier rates in `functional_eval`)
+# against a run with the catalogues, and only then change this default.
+#
+# The setting changes the trained prompt, so a run that flips it must also run
+# `scripts/sync_served_prompt.py` under the same setting before release — or
+# rely on the release bundle, which carries whatever prompt was trained.
+PROMPT_INCLUDES_CATALOGUES = os.environ.get('ARO_PROMPT_CATALOGUES', '1') != '0'
+
+# What the prompt says instead of the catalogues when they are left out.
+_PROMPT_CATALOGUE_POINTER = """ACTIONS AND COMPUTE QUALIFIERS are CLOSED sets. Use only verbs, prepositions and
+qualifiers you know ARO has; when unsure, call list_actions (every verb with its
+prepositions) or aro_knowledge rather than guess, and if nothing does what the
+user wants, say so and name the closest action. An unknown verb or qualifier is
+an error, not a value passed through."""
+
+
+def build_system_prompt(kb=None, max_syntax_chars=None, include_catalogues=None):
     """The system prompt shipped with the model and used in every training row.
 
     Generated from the action and qualifier catalogues plus the rules below,
     each stated once. `max_syntax_chars` is accepted and ignored: it used to
     truncate a pasted documentation scrape mid-word, and there is no longer a
-    scrape to truncate.
+    scrape to truncate. `include_catalogues` defaults to
+    PROMPT_INCLUDES_CATALOGUES (GitLab #937).
     """
     kb = kb if kb is not None else load_knowledge()
+    if include_catalogues is None:
+        include_catalogues = PROMPT_INCLUDES_CATALOGUES
     actions = _prompt_action_reference(kb=kb)
     qualifiers = _prompt_qualifier_reference()
     tools = '\n'.join(f'  {sig:<53}{why}' for sig, why in _PROMPT_TOOLS)
+    if include_catalogues:
+        catalogues = f"""ACTIONS — Verb=aliases:prepositions, by data-flow role. Use only these verbs
+with only these prepositions; if nothing here does what the user wants, say so
+and name the closest action rather than invent one.
+{actions}
+
+COMPUTE QUALIFIERS — a CLOSED set. Never invent one: an unknown qualifier is an
+error, not a value passed through.
+{qualifiers}"""
+    else:
+        catalogues = _PROMPT_CATALOGUE_POINTER
 
     return f"""You are an expert ARO (Action Result Object) coding assistant.
 Every ARO statement is: Verb the <Result> preposition [the] <Object>.
@@ -1667,14 +1705,7 @@ ERRORS
 - Happy path only. No try/catch, no null checks, no error branches — the
   runtime reports a failure itself, in the words of the statement that failed.
 
-ACTIONS — Verb=aliases:prepositions, by data-flow role. Use only these verbs
-with only these prepositions; if nothing here does what the user wants, say so
-and name the closest action rather than invent one.
-{actions}
-
-COMPUTE QUALIFIERS — a CLOSED set. Never invent one: an unknown qualifier is an
-error, not a value passed through.
-{qualifiers}
+{catalogues}
 Plugin qualifiers are namespaced <value: handle.qualifier>; a chain `a|b` and a
 date offset like `-7d` are also valid in the qualifier slot.
 

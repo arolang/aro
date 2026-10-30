@@ -163,20 +163,31 @@ public actor ModelManager {
     /// The weights format this process downloads and runs (GitLab #940).
     public nonisolated let format: ModelFormat
 
+    /// Where models are cached: `~/.cache/aro/ask/`, or `$HF_HOME` when set.
+    ///
+    /// Static so the prompt resolver can find a model's bundled files without
+    /// an actor hop (GitLab #920): it used to look in the HuggingFace hub
+    /// layout, where nothing this manager downloads ever lands.
+    public static func defaultCacheDirectory() -> URL {
+        let env = ProcessInfo.processInfo.environment
+        if let hfHome = env["HF_HOME"], !hfHome.isEmpty {
+            return URL(fileURLWithPath: hfHome)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache")
+            .appendingPathComponent("aro")
+            .appendingPathComponent("ask")
+    }
+
+    /// The directory a model is (or would be) downloaded into.
+    public static func modelDirectory(for modelId: String,
+                                      in cacheDir: URL = defaultCacheDirectory()) -> URL {
+        cacheDir.appendingPathComponent(modelId.replacingOccurrences(of: "/", with: "--"))
+    }
+
     public init(format: ModelFormat = .preferred()) throws {
         self.format = format
-        // Cache in ~/.cache/aro/ask/ (respects HF_HOME)
-        let env = ProcessInfo.processInfo.environment
-        let base: URL
-        if let hfHome = env["HF_HOME"] {
-            base = URL(fileURLWithPath: hfHome)
-        } else {
-            base = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".cache")
-                .appendingPathComponent("aro")
-                .appendingPathComponent("ask")
-        }
-        self.cacheDir = base
+        self.cacheDir = Self.defaultCacheDirectory()
         try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
 
         let data = Data(embeddedModelManifestJSON.utf8)
@@ -187,18 +198,31 @@ public actor ModelManager {
         if let e = manifest.models.first(where: { $0.modelId == modelId }) {
             return e
         }
-        // Default entry for unknown models
+        // Default entry for unknown models. The window is the model's own
+        // `max_position_embeddings` when it is on disk, capped at 32k, and
+        // 4096 otherwise: now that every request is held to the window
+        // (GitLab #941), a guess smaller than the trained prompt would refuse
+        // every request to a model that could take it.
         return ModelEntry(
             modelId: modelId,
             primaryFile: "config.json",
             backend: "auto",
-            contextLength: 4096
+            contextLength: Self.declaredContextLength(in: modelDirectory(for: modelId)) ?? 4096
         )
     }
 
+    /// `max_position_embeddings` from a model directory's config.json.
+    static func declaredContextLength(in dir: URL) -> Int? {
+        // No config, or one without the field, is simply "unknown".
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent("config.json")),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let n = json["max_position_embeddings"] as? Int, n > 0
+        else { return nil }
+        return min(n, 32_768)
+    }
+
     public func modelDirectory(for modelId: String) -> URL {
-        let sanitized = modelId.replacingOccurrences(of: "/", with: "--")
-        return cacheDir.appendingPathComponent(sanitized)
+        Self.modelDirectory(for: modelId, in: cacheDir)
     }
 
     /// What this process downloads and runs for `modelId`.

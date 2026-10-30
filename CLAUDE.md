@@ -86,6 +86,23 @@ aro mcp                  # Start the MCP server (Model Context Protocol).
 aro ask                  # Interactive AI coding assistant with tool calling
 aro ask "fix this"       # One-shot prompt; uses native MLX on macOS,
                          # llama-server on Linux (auto-downloaded)
+aro ask --json "write a greeter"   # One turn as one JSON object: reply,
+                         # first answer, messages, tool calls, self-repair
+                         # attempts apart, rendered trajectory, per-round
+                         # telemetry (ARO-0092 §7, GitLab #946)
+aro ask --json --batch < requests.jsonl   # one {"prompt","cwd","fresh","id"}
+                         # per line in, one record per line out, model
+                         # loaded once
+aro ask --stats "…"      # + rounds, prompt/cached tokens, prefill, TTFT,
+                         # decode tok/s on stderr; --telemetry-log FILE
+                         # appends the per-round rows as JSONL (GitLab #942)
+aro ask --serve          # Keep the model resident; one-shot `aro ask`
+                         # invocations generate on it over a local socket
+                         # (idle timeout 900 s; --no-resident opts out, #936)
+aro ask --dump-request "write a greeter"
+                         # The first request, as JSON, without loading a
+                         # model: the exact system prompt and tool schemas
+                         # the model is served (GitLab #920, #937)
 aro ask --export-training Train/data/corpus/seeds/ask_feedback
                          # Opt-in: turn this project's .context.repairs.jsonl
                          # into training seeds. Re-validates each pair against

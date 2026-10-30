@@ -76,8 +76,29 @@ public struct AskCommand: AsyncParsableCommand {
     @Flag(name: .long, help: "Read-only: the model is not given the tools that write files or run commands, so it explains the change instead of making it.")
     public var readOnly: Bool = false
 
-    @Flag(name: .long, help: "After the answer, print what the run cost and what the harness had to correct.")
+    @Flag(name: .long, help: "After the answer, print what the run cost — rounds, prompt and cached tokens, prefill, time to first token, decode tok/s — and what the harness had to correct.")
     public var stats: Bool = false
+
+    @Flag(name: .long, help: "One-shot, for machines: print the turn as one JSON object — reply, first answer, messages, tool calls, self-repair attempts, rendered trajectory, per-round telemetry — instead of text. Implies --no-stream; status lines go into the object.")
+    public var json: Bool = false
+
+    @Flag(name: .long, help: "Keep the model loaded and answer one-shot `aro ask` invocations from it over a local socket, until idle for --idle-timeout seconds.")
+    public var serve: Bool = false
+
+    @Option(name: .long, help: "With --serve: seconds without a request before the server unloads the model and exits (default 900).")
+    public var idleTimeout: Double = 900
+
+    @Flag(name: .long, help: "Load the model in this process even when an `aro ask --serve` for it is running.")
+    public var noResident: Bool = false
+
+    @Flag(name: .long, help: "With --json: read one request per line from stdin — {\"prompt\": …, \"cwd\": …, \"fresh\": true, \"id\": …} — and print one record per line, loading the model once.")
+    public var batch: Bool = false
+
+    @Flag(name: .long, help: "Do not stream the answer as it is generated; print it when it is finished.")
+    public var noStream: Bool = false
+
+    @Option(name: .long, help: "Append one JSON line per generation (tokens, prefill, TTFT, decode tok/s, backend, model revision) to this file. $ARO_ASK_TELEMETRY_LOG does the same.")
+    public var telemetryLog: String?
 
     @Option(name: .long, help: "Sampling temperature (default 0.2)")
     public var temperature: Double = 0.2
@@ -100,6 +121,9 @@ public struct AskCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Where to look for .context.repairs.jsonl when exporting (default: the current directory, plus one level of subdirectories).")
     public var exportFrom: String?
 
+    @Flag(name: .long, help: "Print the first request this prompt would send — messages and tool schemas, as JSON — and exit without loading a model.")
+    public var dumpRequest: Bool = false
+
     public func run() async throws {
         // Backends read ARO_ASK_VERBOSE from the environment to decide
         // whether to surface model-load and runner output. The flag is
@@ -119,11 +143,33 @@ public struct AskCommand: AsyncParsableCommand {
             return
         }
 
+        if dumpRequest {
+            try await runDumpRequest(cwd: cwd)
+            return
+        }
+
+        if serve {
+            try await runServe()
+            return
+        }
+
         let firstWord = prompt.first ?? ""
 
         // Slash commands that run offline
         if firstWord.hasPrefix("/") {
             try await runSlashCommand(cwd: cwd)
+            return
+        }
+
+        // A machine interface is never the REPL, even with no prompt
+        // argument: `--json --batch` reads its prompts from stdin.
+        if json {
+            guard batch || !prompt.isEmpty else {
+                FileHandle.standardError.write(Data(
+                    "aro ask --json needs a prompt, or --batch to read requests from stdin\n".utf8))
+                throw ExitCode.failure
+            }
+            try await runJSON(cwd: cwd)
             return
         }
 
@@ -133,21 +179,159 @@ public struct AskCommand: AsyncParsableCommand {
             return
         }
 
-        // One-shot prompt
-        let session = AskSession(config: sessionConfig(cwd: cwd))
+        // One-shot prompt — from a resident model when one is up (GitLab #936).
+        var oneShot = sessionConfig(cwd: cwd)
+        oneShot.useResidentModel = !noResident
+        let session = AskSession(config: oneShot)
         let manager = try ModelManager()
         try await ensureModel(manager: manager)
         try await session.prepare(modelManager: manager)
         defer { Task { await session.shutdown() } }
         let promptText = prompt.joined(separator: " ")
         let answer = try await session.ask(noThink ? "/no_think \(promptText)" : promptText)
-        print(answer)
+        // Already on screen when it streamed (GitLab #935); printed whole when
+        // it did not, or when a retry or repair changed it afterwards.
+        if !(await session.answerWasStreamed(answer)) { print(answer) }
         if stats {
             // To stderr: the answer is the output, and a pipeline reading it
             // should not have to strip a bill off the end (GitLab #878).
             FileHandle.standardError.write(
                 Data("\n\(await session.statisticsSummary())\n".utf8))
         }
+    }
+
+    // MARK: - Machine interface (GitLab #946)
+
+    /// One turn as one JSON object on stdout. Nothing else is written to
+    /// stdout; a failure is the object's `error` and a non-zero exit.
+    private func runJSON(cwd: URL) async throws {
+        var config = sessionConfig(cwd: cwd)
+        config.quiet = true
+        config.streamOutput = false
+        config.useResidentModel = !noResident
+        let session = AskSession(config: config)
+        let events = EventCollector()
+        await session.setEventSink { event in
+            if case .status(let line) = event { events.append(line) }
+        }
+        let manager = try ModelManager()
+        // No prompt for an update or a download: a machine cannot answer it.
+        guard await manager.isInstalled(model) else {
+            FileHandle.standardError.write(Data(
+                "aro ask --json: model \(model) is not installed; run `aro ask` once to download it\n".utf8))
+            throw ExitCode.failure
+        }
+        try await session.prepare(modelManager: manager)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+
+        if batch {
+            try await runBatch(first: session, config: config, encoder: encoder)
+            return
+        }
+
+        let text = prompt.joined(separator: " ")
+        var record = await session.askRecorded(noThink ? "/no_think \(text)" : text)
+        record.events = events.lines
+        await session.shutdown()
+        print(String(decoding: try encoder.encode(record), as: UTF8.self))
+        if record.error != nil { throw ExitCode.failure }
+    }
+
+    /// One request per stdin line, one record per stdout line, one loaded
+    /// model for all of them (GitLab #946). Each request gets a session of
+    /// its own in its own `cwd` — tools, `.context` and approvals as a
+    /// one-shot would have them — and `fresh: true` starts its conversation
+    /// over (it deletes that directory's `.context`). A line that is not a
+    /// request is answered with a record carrying only `error`.
+    private func runBatch(first: AskSession, config base: AskSessionConfig,
+                          encoder: JSONEncoder) async throws {
+        struct Line: Decodable {
+            var prompt: String
+            var cwd: String?
+            var fresh: Bool?
+            var id: JSONValue?
+        }
+        guard let loaded = await first.currentBackend() else { throw LMBackendError.notStarted }
+        defer { Task { await first.shutdown() } }
+        while let raw = readLine(strippingNewline: true) {
+            guard !raw.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+            guard let line = try? JSONDecoder().decode(Line.self, from: Data(raw.utf8)) else {
+                print(#"{"error":"not a request: expected {\"prompt\": …}","schema":1}"#)
+                fflush(stdout)
+                continue
+            }
+            var config = base
+            if let cwd = line.cwd {
+                config.workingDirectory = URL(fileURLWithPath: cwd, isDirectory: true).standardizedFileURL
+            }
+            let session = AskSession(config: config)
+            let events = EventCollector()
+            await session.setEventSink { event in
+                if case .status(let text) = event { events.append(text) }
+            }
+            if line.fresh == true { _ = try? await session.clear() }
+            try await session.prepareRegistryOnly()
+            await session.installBackend(loaded.backend, contextLength: loaded.contextLength)
+            var record = await session.askRecorded(noThink ? "/no_think \(line.prompt)" : line.prompt)
+            record.events = events.lines
+            switch line.id {
+            case .string(let s): record.id = s
+            case .number(let n): record.id = n.rounded() == n ? String(Int(n)) : String(n)
+            case .some(let other): record.id = CanonicalJSON.render(other)
+            case .none: break
+            }
+            // Only the tools and MCP bridges are this session's; the model is
+            // the batch's.
+            await session.shutdownTools()
+            print(String(decoding: try encoder.encode(record), as: UTF8.self))
+            fflush(stdout)
+        }
+    }
+
+    // MARK: - Resident model (GitLab #936)
+
+    /// `aro ask --serve`: load the model once and answer generation requests
+    /// from one-shot invocations until idle.
+    private func runServe() async throws {
+        let manager = try ModelManager()
+        try await ensureModel(manager: manager)
+        let entry = try await manager.entry(for: model)
+        // The file for this platform's format (GitLab #940).
+        let backend = try await BackendFactory.detect(
+            modelIdentifier: model, modelPath: await manager.primaryFileURL(for: model))
+        await backend.setContextWindow(entry.contextLength ?? 8192)
+        try await backend.start()
+        let server = ResidentServer(backend: backend, model: model, idleTimeout: idleTimeout)
+        // The server blocks on its socket; give it a thread of its own rather
+        // than one of the concurrency pool's.
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            Thread.detachNewThread {
+                cont.resume(with: Result {
+                    try server.run { line in
+                        FileHandle.standardError.write(Data("[aro ask --serve] \(line)\n".utf8))
+                    }
+                })
+            }
+        }
+        await backend.stop()
+    }
+
+    // MARK: - Request dump (#920, #937)
+
+    /// The exact first request, for comparing the served prompt with the
+    /// trained one and for counting the first-turn prefix. Registers the
+    /// tools (and the MCP bridges, unless `--no-mcp`) but loads no model.
+    private func runDumpRequest(cwd: URL) async throws {
+        let session = AskSession(config: sessionConfig(cwd: cwd))
+        try await session.prepareRegistryOnly()
+        let text = prompt.joined(separator: " ")
+        let request = try await session.firstRequest(
+            for: noThink ? "/no_think \(text)" : text)
+        await session.shutdown()
+        let encoder = OpenAIClient.encoder()
+        encoder.outputFormatting.insert(.prettyPrinted)
+        print(String(decoding: try encoder.encode(request), as: UTF8.self))
     }
 
     // MARK: - Training export (#800)
@@ -564,7 +748,7 @@ public struct AskCommand: AsyncParsableCommand {
             // Regular prompt
             do {
                 let answer = try await session.ask(trimmed)
-                print("\n\(answer)")
+                if !(await session.answerWasStreamed(answer)) { print("\n\(answer)") }
             } catch {
                 TerminalUI.printError("\(error)")
             }
@@ -583,7 +767,13 @@ public struct AskCommand: AsyncParsableCommand {
             readOnly: readOnly,
             focusFile: file.map {
                 URL(fileURLWithPath: $0, relativeTo: cwd).standardizedFileURL
-            }
+            },
+            telemetryLog: telemetryLog.map {
+                URL(fileURLWithPath: $0, relativeTo: cwd).standardizedFileURL
+            },
+            // Streamed to a terminal; a pipe gets the final answer only, as
+            // before, so a script reading stdout sees one answer.
+            streamOutput: isatty(STDOUT_FILENO) != 0 && !noStream && !json
         )
     }
 
@@ -622,4 +812,12 @@ public struct AskCommand: AsyncParsableCommand {
             break
         }
     }
+}
+
+/// Status lines collected for `--json`.
+final class EventCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var collected: [String] = []
+    func append(_ line: String) { lock.lock(); collected.append(line); lock.unlock() }
+    var lines: [String] { lock.lock(); defer { lock.unlock() }; return collected }
 }
