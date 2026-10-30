@@ -73,7 +73,6 @@ extension CFamilyScaffold {
         var provides = """
         - type: c-plugin
           path: src/
-          handler: \(handle.lowercased())
           build:
             compiler: \(compiler)
             flags: \(flags)
