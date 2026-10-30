@@ -296,6 +296,29 @@ class TestWiring(unittest.TestCase):
             self.assertIn('gen_cache.aro_check_dir(', code, name)
             self.assertNotRegex(code, r"subprocess\.run\(\s*\[\s*['\"]?\w*['\"]?,\s*'check'", name)
 
+    def test_nb11_prefetches_its_exploration_in_batches(self):
+        self.assertIn('gen_cache.prefetch(', self.code('11_synthetic_data_generation'))
+
+    def test_nb06_batches_its_chapter_phases(self):
+        code = self.code('06_llm_knowledge_extraction')
+        self.assertEqual(code.count('chat_prefetch(['), 2)
+        self.assertIn('messages = _guide_messages(chapter_name, content)', code)
+        self.assertIn('messages = _by_example_messages(chapter_name, content)', code)
+
+    def test_every_notebook_cell_still_parses(self):
+        import ast
+        for nb_path in sorted((TRAIN / 'notebooks').glob('*.ipynb')):
+            nb = json.loads(nb_path.read_text())
+            for i, cell in enumerate(nb['cells']):
+                if cell['cell_type'] != 'code':
+                    continue
+                lines = [('pass' if l.lstrip().startswith(('%', '!')) else l)
+                         for l in ''.join(cell['source']).splitlines()]
+                try:
+                    ast.parse('\n'.join(lines))
+                except SyntaxError as exc:
+                    self.fail(f'{nb_path.name} cell {i}: {exc}')
+
     def test_nb11_runs_under_the_stall_watchdog(self):
         nb = json.loads((TRAIN / 'notebooks' / '00_META_PIPELINE.ipynb').read_text())
         runner = next(''.join(c['source']) for c in nb['cells']

@@ -666,6 +666,27 @@ case) leaves everything after it cached.
 `--force 13` fetches upstream again. `26_post_release_validation` always runs —
 it validates what is on the Hub, which can change from elsewhere.
 
+### The generation cache
+
+Every model call a stage makes through `lib/gen_cache.py` — which is what
+`config.load_model()` and `config.ensure_mlx_lm()` hand out — is stored in
+`output/work/gen_cache/generations.sqlite` under `sha256(model + revision +
+adapter digest, prompt token ids, max_tokens, sampling params, n)` and
+committed as soon as it returns; `n` counts repeats of the identical sampled
+call, so best-of-N still gets N samples and a rerun replays the same N. A
+rerun therefore generates only what changed, and a killed stage loses the call
+it was inside. `aro check` verdicts are cached alongside, keyed by the binary's
+content: a rebuilt `aro` re-validates everything and regenerates nothing.
+`--no-cache` (`ARO_TRAIN_GEN_CACHE=off`) generates afresh and records the
+result. `01_init --fresh` leaves the cache alone — it is content-addressed, so
+nothing in it can be stale.
+
+Independent prompts go through mlx_lm's continuous batching:
+`gen_cache.generate_many()` for a list, `gen_cache.prefetch()` ahead of a loop
+that asks one prompt at a time (NB11's exploration does this), so the loop's
+logic is untouched and finds its answers cached. `ARO_TRAIN_GEN_BATCH` sets
+the batch (default 8; 1 turns batching off).
+
 ### Dry runs and smoke tests
 
 Every stage understands the same two switches. Scripts take them as flags;
