@@ -530,6 +530,9 @@ HPARAMS = {
     # and off by default): Qwen3-0.6B LoRA-tuned on the student's own mixture.
     # The student's values, except the rate: a 0.6B base moves further per
     # step than an 8B, so it takes the boosters' 1e-5, not the student's 2e-5.
+    # And the capacity: the shared rank 8 on 16 blocks, not the student's
+    # rank-64/all-blocks budget (GitLab #924) — a draft imitates the student's
+    # next tokens, it does not learn a language.
     'draft': dict(_SHARED, **{
         'lora_layers':   16,
         'learning_rate': 1e-5,
