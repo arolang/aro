@@ -56,11 +56,11 @@ keeps the number it was written under.
 | 19 | `19_preference_sft` | Preference-filtered SFT |
 | 20 | `20_evaluation` | Evaluate model |
 | 21 | `21_iterative_loop` | Iterative self-improvement loop |
-| 22 | `22_distillation` | Distill 30B -> Qwen3-8B student |
-| 23 | `23_material_finetune` | Booster 1 -- material fine-tune (fused onto distilled student) |
-| 24 | `24_thinking_finetune` | Booster 2 -- thinking fine-tune (fused onto material) |
-| 25 | `25_conversation_finetune` | Booster 3 -- conversation fine-tune (fused onto thinking) = FINAL model |
-| 27 | `27_package` | Package & upload the FINAL model (selects the booster chain) |
+| 22 | `22_distillation` | Distill 30B -> Qwen3-8B student: one mixture SFT = FINAL model |
+| 23 | `23_material_finetune` | Booster chain only -- material booster |
+| 24 | `24_thinking_finetune` | Booster chain only -- thinking booster |
+| 25 | `25_conversation_finetune` | Booster chain only -- conversation booster |
+| 27 | `27_package` | Package & upload the FINAL model (the distilled student) |
 | 26 | `26_post_release_validation` | Download the published model + smoke-test (runs after package) |
 
 <!-- END GENERATED STAGE TABLE -->

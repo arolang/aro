@@ -273,7 +273,7 @@ in the GitLab tracker under the `training` label.
 | Train = serve: length | ✅ | `max_seq_len` is the served window (8192, the manifest's `context_length`, checked against `ModelManager.swift`); the served first turn measures 5.7k tokens; over-length rows are dropped and counted per `length_policy`, with a histogram in stats.json and meta.json — never truncated (#925) |
 | Train = serve: thinking | ⚠️ | `/no_think` is prepended at serve time and never trained; `enable_thinking` is never passed |
 | Prompt masking | ✅ | `--mask-prompt` on every `mlx_lm lora` call; `HPARAMS[*]['mask_prompt']` and `check_hparams.py` fail CI on a call or row without it (#922) |
-| One mixture, one adapter | ❌ | three LoRAs fused in sequence (material → thinking → conversation), each on a narrow slice |
+| One mixture, one adapter | ⚠️ | NB22 trains one adapter on one mixture (corpus + teacher + material + thinking + conversation at `config.STUDENT_MIXTURE` shares, curriculum-ordered) and fuses once; the slices are evaluation strata. The A/B against the chain (`ARO_TRAIN_BOOSTER_CHAIN=1`) on `functional_eval` has not been run (#923) |
 | Capacity | ⚠️ | LoRA rank 8, 16 layers, everywhere |
 | Semantic negatives | ⚠️ | preference pairs are check-graded mutations; check-passing semantic mistakes are not systematically generated |
 | Stale prose sources | ⚠️ | code blocks are gated; prose claims from known-stale chapters are mined as truth |

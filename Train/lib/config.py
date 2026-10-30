@@ -598,6 +598,45 @@ TEACHER_IS_INFERENCE_ONLY = (
 # nothing but evaluates 18's adapter, which under the flag does not exist.
 TEACHER_TRAINING_STAGES = ('07', '18', '19', '20', '21')
 
+# ── One mixture SFT on the student (GitLab #923) ─────────────────────────────
+# NB22 trains one adapter on one dataset and fuses once; that model ships. The
+# three boosters it replaces (NB23 material → NB24 thinking → NB25
+# conversation, each a LoRA fused on the previous) are kept only for the A/B
+# against the chain: ARO_TRAIN_BOOSTER_CHAIN=1 runs them again and makes NB22
+# train without their slices. See lib/mixture.py.
+BOOSTER_CHAIN = os.environ.get('ARO_TRAIN_BOOSTER_CHAIN', '').strip().lower() in (
+    '1', 'true', 'yes')
+BOOSTER_STAGES = ('23', '24', '25')
+
+# The former booster corpora as shares of the student's mixture. The rest is
+# the assembled corpus (05_dataset, already weighted by verification rung in
+# NB17) plus the teacher's distillation outputs, taken whole. A share is a
+# fraction of the FINAL mixture; `max_repeat` bounds how often a small slice
+# may be repeated to reach it, because repeating 24 conversations forty times
+# teaches those 24 conversations. None of these shares is measured yet — the
+# A/B in GitLab #923 is what will measure them; the reasons are the priors.
+STUDENT_MIXTURE_VERSION = 'v1-2026-10-30'
+STUDENT_MIXTURE = {
+    # Hand-curated, check-validated: the highest-trust pairs we have (§3.2 of
+    # docs/aro-llm-finetuning.md), and the slice the material booster existed
+    # to emphasise. ~1k rows; at 10% of a ~10k-row mixture it is seen about
+    # once — the emphasis comes from it no longer being diluted, not from
+    # repetition.
+    'material':     {'share': 0.10, 'max_repeat': 2},
+    # Reasoning traces. Trained in think mode (GitLab #926), so they are also
+    # what keeps the switch meaningful; 10% is enough to keep the mode alive
+    # without making every answer a long one.
+    'thinking':     {'share': 0.10, 'max_repeat': 2},
+    # Multi-turn edits. The corpus is tiny (24 conversations, ~100 turns once
+    # expanded); 3% at no more than 3 repeats is what it can carry without
+    # being memorised (#790's 140-epoch booster is the counter-example).
+    'conversation': {'share': 0.03, 'max_repeat': 3},
+}
+
+# Held out of every slice before mixing and scored on the fused student: the
+# former boosters become evaluation strata instead of training stages.
+STUDENT_STRATA_SIZES = {'material': 40, 'thinking': 120, 'conversation': 6}
+
 
 def refuse_teacher_training(stage):
     """Stop a stage that would LoRA-train the teacher while it is inference-only.

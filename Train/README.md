@@ -119,11 +119,11 @@ keeps the number it was written under.
 | 19 | `19_preference_sft` | Preference-filtered SFT |
 | 20 | `20_evaluation` | Evaluate model |
 | 21 | `21_iterative_loop` | Iterative self-improvement loop |
-| 22 | `22_distillation` | Distill 30B -> Qwen3-8B student |
-| 23 | `23_material_finetune` | Booster 1 -- material fine-tune (fused onto distilled student) |
-| 24 | `24_thinking_finetune` | Booster 2 -- thinking fine-tune (fused onto material) |
-| 25 | `25_conversation_finetune` | Booster 3 -- conversation fine-tune (fused onto thinking) = FINAL model |
-| 27 | `27_package` | Package & upload the FINAL model (selects the booster chain) |
+| 22 | `22_distillation` | Distill 30B -> Qwen3-8B student: one mixture SFT = FINAL model |
+| 23 | `23_material_finetune` | Booster chain only -- material booster |
+| 24 | `24_thinking_finetune` | Booster chain only -- thinking booster |
+| 25 | `25_conversation_finetune` | Booster chain only -- conversation booster |
+| 27 | `27_package` | Package & upload the FINAL model (the distilled student) |
 | 26 | `26_post_release_validation` | Download the published model + smoke-test (runs after package) |
 
 <!-- END GENERATED STAGE TABLE -->
@@ -543,12 +543,30 @@ both make the next round worse.
 
 ### Distillation & packaging
 
-Stages 22 to 27. The teacher becomes an 8B student, three boosters fuse
-onto it in sequence, and `27_package` uploads the last one.
+Stages 22 to 27. The teacher becomes an 8B student in one training stage, and
+`27_package` uploads it.
+
+#### One mixture, one adapter (GitLab #923)
+
+`22_distillation` trains the student once, on one dataset: the assembled
+corpus (`05_dataset/train.jsonl`, NB17's final file), the teacher's outputs,
+and the three former booster corpora — curated material, reasoning traces,
+multi-turn conversations — at the shares in `config.STUDENT_MIXTURE`, each row
+tagged with its `mixture_source` and the whole ordered by the curriculum. One
+adapter, one fuse; the composition is in `06_distill/mixture_report.json`. A
+held-out slice of each former booster corpus is scored on the fused student as
+an evaluation stratum (`metrics.json` → `strata_metrics`).
+
+The sequential booster chain — material, then thinking, then conversation,
+each a LoRA fused on the previous — is default-skipped. Sequential fine-tunes
+on disjoint slices are the textbook setting for forgetting, and the gate below
+could refuse a regression but not attribute one. `ARO_TRAIN_BOOSTER_CHAIN=1`
+runs the chain again (NB22 then trains without the slices), for the A/B
+against the mixture on `functional_eval`.
 
 #### Each booster is gated before it fuses (GitLab #791)
 
-The three boosters fuse in sequence, so a stage that loses ground becomes the
+When the chain runs, the three boosters fuse in sequence, so a stage that loses ground becomes the
 base for the next one and the damage is only visible at the 104-prompt sweep at
 the very end, three fuses later, attributable to none of them. Every stage now
 measures a held-out before/after and passes it to
@@ -564,7 +582,7 @@ what the rest of the chain calls "the student", announced by one `print`, with
 the next booster then anchoring on that. `fusion_gate.resolve_base` refuses,
 naming what it looked for; `ARO_TRAIN_ALLOW_BASE_FALLBACK=1` says you meant it.
 
-**Release ordering:** `27_package` is the last-numbered notebook. Execution order (set by the `NOTEBOOKS` list in `00_META_PIPELINE`, not the filename numbers) is `… → distillation → material → thinking → conversation → 27_package(+upload) → 26_post_release_validation`, so the model that gets uploaded is the **final** one after the full booster chain. (Post-release validation keeps a lower number but runs after packaging because it tests the upload.)
+**Release ordering:** `27_package` is the last-numbered notebook. Execution order (set by the `NOTEBOOKS` list in `00_META_PIPELINE`, not the filename numbers) is `… → distillation → 27_package(+upload) → 26_post_release_validation` (with the booster chain between distillation and packaging only under `ARO_TRAIN_BOOSTER_CHAIN=1`), so the model that gets uploaded is the **final** one. (Post-release validation keeps a lower number but runs after packaging because it tests the upload.)
 
 ## Reproducing a run
 
