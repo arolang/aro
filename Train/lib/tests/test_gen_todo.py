@@ -78,3 +78,15 @@ def test_an_entry_with_no_body_is_counted_not_dropped(tmp_path):
     assert len(entries) == 1
     assert entries[0]['prompt'] == ''
     assert gen_todo.stats(entries)['empty_prompts'] == 1
+
+
+def test_nb11_writes_its_failure_list_under_output_work():
+    # The repository-root GEN_TODO.md is the tracked inventory this module
+    # parses; NB11 used to overwrite it, or delete it after a clean run
+    # (audit B16).
+    import json
+    nb = Path(__file__).resolve().parents[2] / 'notebooks' / '11_synthetic_data_generation.ipynb'
+    code = '\n'.join(''.join(c['source']) for c in json.loads(nb.read_text())['cells']
+                     if c['cell_type'] == 'code')
+    assert "_todo_path = DATA_ROOT / 'GEN_TODO.md'" in code
+    assert "ARO_ROOT / 'GEN_TODO.md'" not in code
