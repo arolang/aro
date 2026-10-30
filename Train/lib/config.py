@@ -489,6 +489,21 @@ def hparams_record(stage, **overrides):
     return row
 
 
+# The speculative-decoding draft (GitLab #939, scripts/draft_model.py): a
+# Qwen3-0.6B — the 8B student's tokenizer, which a draft must share — LoRA-tuned
+# on the student's own mixture. Optional and off by default. Its row sits apart
+# from the table above because no notebook trains it; the values are the
+# student's, except the rate: a 0.6B base moves further per step than an 8B,
+# so it takes the boosters' 1e-5 rather than the student's 2e-5.
+HPARAMS['draft'] = dict(_SHARED, **{
+    'lora_layers':   16,
+    'learning_rate': 1e-5,
+    'batch_size':    4,      # 0.6B: four rows fit where the 8B fits one
+    'grad_accum':    4,      # effective 16, the student's
+    'iters':         1000,
+})
+DRAFT_BASE_MODEL_ID = 'mlx-community/Qwen3-0.6B-bf16'
+
 # How NB27 quantizes the release (GitLab #938). A name from
 # quantization.FORMATS; `ARO_RELEASE_QUANT` overrides it for one run. Stays
 # 6-bit gs32 until scripts/quant_study.py has measured the 8B student — the
