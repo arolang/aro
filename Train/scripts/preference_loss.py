@@ -203,6 +203,13 @@ def train_preference(args):
         'scale': args.lora_scale,
     }
     linear_to_lora_layers(model, args.num_layers, lora_parameters)
+    if args.grad_checkpoint:
+        # Recompute each block's activations in the backward pass instead of
+        # keeping them. A pair is two full sequences, and at the served window
+        # (8192) the 8B student ran out of GPU memory on a 128 GB machine
+        # without it — the same switch mlx_lm lora takes for the SFT step.
+        from mlx_lm.tuner.trainer import grad_checkpoint
+        grad_checkpoint(model.layers[0])
     if args.resume_adapter_file:
         print(f'Loading fine-tuned weights from {args.resume_adapter_file}',
               flush=True)
@@ -346,6 +353,11 @@ def build_parser():
                     help='weight of the ranking hinge term')
     ap.add_argument('--max-grad-norm', type=float, default=1.0)
     ap.add_argument('--max-seq-length', type=int, default=4096)
+    ap.add_argument('--grad-checkpoint', dest='grad_checkpoint',
+                    action='store_true', default=True,
+                    help='recompute activations in the backward pass (default)')
+    ap.add_argument('--no-grad-checkpoint', dest='grad_checkpoint',
+                    action='store_false')
     ap.add_argument('--steps-per-report', type=int, default=5)
     ap.add_argument('--steps-per-eval', type=int, default=25)
     ap.add_argument('--val-pairs', type=int, default=16,
