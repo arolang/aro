@@ -342,14 +342,29 @@ def select_within_caps(samples, caps=None, default_cap=None):
 #     inherit mlx-lm's default, which is 8. The "rank 16" in the warm-start
 #     chart title was a label, never a setting.
 #
-HPARAMS_VERSION = 'v2-2026-10-30'   # v2: mask_prompt everywhere (#922)
+HPARAMS_VERSION = 'v3-2026-10-30'   # v2: mask_prompt (#922); v3: served window 8192 (#925)
 
 _SHARED = {
     'lora_rank':     8,       # see note above — measured, not inherited
     'lora_dropout':  0.0,     # unchanged from every stage; no stage has varied it
     'lora_scale':    20.0,    # ditto
     'weight_decay':  0.01,    # AdamW; added in #416 against memorisation
-    'max_seq_len':   4096,
+    # The served context window (GitLab #925): `context_length` in the model
+    # manifest aro ask ships, which seq_length.SERVED_CONTEXT_WINDOW mirrors
+    # and test_seq_length checks against ModelManager.swift. A served first
+    # turn is ~5.7k tokens before the user types anything (prompt + tool
+    # catalogue + the template's tool schemas, GitLab #919), so 4096 held no
+    # served row at all; 8192 leaves ~2.4k for the answer, and nothing longer
+    # is ever served. The student is 8B, so every student stage passes
+    # --grad-checkpoint at this length. The teacher stages inherit the window
+    # because they read the same rows (at 4096 every one would be cut before
+    # its answer); they are default-off (TEACHER_IS_INFERENCE_ONLY) and their
+    # memory at 8192 on the 30B MoE is unmeasured.
+    'max_seq_len':   8192,
+    # What happens to a row longer than max_seq_len: 'drop' it and count it
+    # (seq_length.length_report). Never truncate — under --mask-prompt a cut
+    # row trains on part of an answer, or on none of it.
+    'length_policy': 'drop',
     # Loss on the assistant tokens only (GitLab #922). Every row carries the
     # ~2k-token system prompt; without the mask that prompt, repeated on every
     # row, is most of the gradient, and the stage learns to recite its own
@@ -373,7 +388,7 @@ HPARAMS = {
                                 # iteration count and epoch maths are
                                 # unchanged by the batch_size drop above.
         'val_batches':   25,
-        'max_seq_len':   2048,  # the only stage below the shared 4096, and
+        'max_seq_len':   2048,  # the only stage below the shared window, and
                                 # deliberately: it trains on the action/syntax
                                 # reference, whose pairs are short, so a longer
                                 # window buys padding and nothing else.
@@ -464,9 +479,6 @@ HPARAMS = {
         'batch_size':    1,
         'grad_accum':    8,
         'iters':         300,
-        'max_seq_len':   5120,  # justified exception: multi-turn transcripts
-                                # genuinely run past 4096, and truncating one
-                                # mid-turn teaches a conversation that stops.
     }),
 }
 
