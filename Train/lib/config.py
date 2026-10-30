@@ -582,8 +582,9 @@ TEACHER_IS_INFERENCE_ONLY = (
 # refuse_teacher_training(). 07 is the warm-start adapter and 21 the iterative
 # LoRA rounds: their only readers are other teacher stages, NB11/NB22's
 # generator (which uses the base teacher when the flag holds) and packaging's
-# fallbacks, so under the flag they cost hours and feed nothing.
-TEACHER_TRAINING_STAGES = ('07', '18', '19', '21')
+# fallbacks, so under the flag they cost hours and feed nothing. 20 trains
+# nothing but evaluates 18's adapter, which under the flag does not exist.
+TEACHER_TRAINING_STAGES = ('07', '18', '19', '20', '21')
 
 
 def refuse_teacher_training(stage):
