@@ -275,7 +275,7 @@ in the GitLab tracker under the `training` label.
 | Prompt masking | ⚠️ | masked in NB07/18/19/22/25, **not** in the boosters NB23/NB24 that produce the shipped model |
 | One mixture, one adapter | ❌ | three LoRAs fused in sequence (material → thinking → conversation), each on a narrow slice |
 | Capacity | ⚠️ | LoRA rank 8, 16 layers, everywhere |
-| Semantic negatives | ⚠️ | preference pairs are check-graded mutations; check-passing semantic mistakes are not systematically generated |
+| Semantic negatives | ⚠️ | `35_preference_pairs` (stage 16f) builds run-graded pairs for ten check-passing mistakes into `output/work/preference/semantic_pairs.jsonl`, with a `semantic:<class>` benchmark stratum per mistake; HTTP-only mistakes (`operationId` mismatch, `Extract … from <request: body>`) and `Publish` scope have no mutator yet, and the preference pass has to read the file |
 | Stale prose sources | ⚠️ | every doc miner (04, 06, 10, 29) filters by passage through `lib/stale_prose.py`: denylisted passages (`data/corpus/stale_passages.json`), passages whose code is baselined or fails `aro check`, and history sentences are left out; the denylist is hand-kept and only as complete as the last audit |
 | On-policy data | ⚠️ | repair log export exists, but the chat repair logger records the first *repair attempt* as `broken_output` and never logs first-try fixes |
 | Translation ground truth | ❌ | no execution-checked Python/Go → ARO pairs; translation pass rate 0–50 % across rounds |

@@ -149,6 +149,15 @@ STAGES = {
     '16_eval_derived_merge': _io(
         inputs=('train:data/corpus/eval_derived', 'pairs:<', *_GATE),
         outputs=('pairs:NB15b',)),
+    # Preference pairs for the student (GitLab #799, #927). Rewritten whole
+    # on every run; the schema is in scripts/35_preference_pairs.py and the
+    # paths in lib/paths.py (PREFERENCE_DIR). Its sources are every earlier
+    # pair, the curated material, and the Examples run against expected.txt.
+    '35_preference_pairs': _io(
+        inputs=('train:data/corpus/material/curated.jsonl', _EXAMPLES,
+                'pairs:<', *_GATE),
+        outputs=('work:preference/semantic_pairs.jsonl',
+                 'work:preference/repair_pairs.jsonl')),
     '17_dataset_assembly': _io(
         inputs=('work:04_validated/valid_samples.jsonl',
                 'work:04_validated/all_samples.jsonl', 'pairs:*', _KB,

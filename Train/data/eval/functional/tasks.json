@@ -323,6 +323,78 @@
         "starts-with"
       ],
       "reference": "Use the literal affix operator: `... when <path> starts with \"/api\".` The same operator works in `where` clauses."
+    },
+    {
+      "id": "sem-join-text",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:concat_operator",
+      "prompt": "Write a complete ARO application whose Application-Start creates a first name \"Ada\" and a last name \"Lovelace\", joins them with a space, and logs the full name to the console.",
+      "expected_output": "Ada Lovelace",
+      "reference": "(Application-Start: Names) {\n    Create the <first-name> with \"Ada\".\n    Create the <last-name> with \"Lovelace\".\n    Compute the <full-name> from <first-name> ++ \" \" ++ <last-name>.\n    Log <full-name> to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "sem-first-element",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:list_index",
+      "prompt": "Write a complete ARO application that creates the list [10, 20, 30] and logs its FIRST element to the console.",
+      "expected_output": "10",
+      "reference": "(Application-Start: First) {\n    Create the <xs> with [10, 20, 30].\n    Extract the <head: first> from the <xs>.\n    Log <head> to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "sem-inclusive-range",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:range_end",
+      "prompt": "Write a complete ARO application that logs each whole number from 1 to 4, inclusive, one per line, using a range.",
+      "expected_output": "1\n2\n3\n4",
+      "reference": "(Application-Start: Count) {\n    for each <n> in 1->4 {\n        Log <n> to the <console>.\n    }\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "sem-empty-retrieve",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:null_vs_empty",
+      "prompt": "Write a complete ARO application that retrieves every user from the user-repository (which starts out empty) and logs `no users` when the result has nothing in it.",
+      "expected_output": "no users",
+      "reference": "(Application-Start: Users) {\n    Retrieve the <users> from the <user-repository>.\n    Log \"no users\" to the <console> when <users> is empty.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "sem-deliver-order",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:emit_vs_deliver",
+      "prompt": "Write a complete ARO application whose Application-Start raises a `Ping` event and then logs `done`. A handler for `Ping` logs `handled`. `handled` must be logged before `done`.",
+      "expected_output": "handled\ndone",
+      "reference": "(Application-Start: Pinger) {\n    Deliver a <Ping: event> with { n: 1 }.\n    Log \"done\" to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n\n(On Ping: Ping Handler) {\n    Log \"handled\" to the <console>.\n    Return an <OK: status> for the <ping>.\n}\n"
+    },
+    {
+      "id": "sem-remaining-stock",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:operand_swap",
+      "prompt": "Write a complete ARO application: a shop has 10 items in stock and sells 3. Compute how many remain and log the number.",
+      "expected_output": "7",
+      "reference": "(Application-Start: Stock) {\n    Create the <stock> with 10.\n    Create the <sold> with 3.\n    Compute the <remaining> from <stock> - <sold>.\n    Log <remaining> to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "sem-adult-boundary",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:comparison_boundary",
+      "prompt": "Write a complete ARO application with an age of 18 that logs `adult` when the age is 18 or more.",
+      "expected_output": "adult",
+      "reference": "(Application-Start: Age) {\n    Create the <age> with 18.\n    Log \"adult\" to the <console> when <age> >= 18.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "sem-total",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:wrong_qualifier",
+      "prompt": "Write a complete ARO application that logs the total (the sum) of the numbers in the list [3, 9, 4].",
+      "expected_output": "16",
+      "reference": "(Application-Start: Total) {\n    Create the <xs> with [3, 9, 4].\n    Compute the <total: sum> from <xs>.\n    Log <total> to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n"
     }
   ]
 }
