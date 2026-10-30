@@ -162,6 +162,12 @@ STAGES = {
     '36_full_application_pairs': _io(
         inputs=(_EXAMPLES, _KB, 'pairs:<', *_GATE),
         outputs=('pairs:NB36_apps', 'pairs:NB36_tests?', 'pairs:NB36_plugins')),
+    # Python/Go written by the teacher, kept on identical output (GitLab #929).
+    # Optional output: without a model (or `go`) it may legitimately add none.
+    '39_translation_pairs': _io(
+        inputs=('train:data/corpus/material/curated.jsonl', _EXAMPLES,
+                'pairs:<', *_GATE),
+        outputs=('pairs:NB39_translation?',)),
     '38_ask_feedback_pairs': _io(
         inputs=('train:data/corpus/seeds/ask_feedback', 'pairs:<', *_GATE),
         outputs=('pairs:NB38_ask?', 'work:preference/ask_feedback_pairs.jsonl?')),

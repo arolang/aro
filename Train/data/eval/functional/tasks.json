@@ -395,6 +395,42 @@
       "prompt": "Write a complete ARO application that logs the total (the sum) of the numbers in the list [3, 9, 4].",
       "expected_output": "16",
       "reference": "(Application-Start: Total) {\n    Create the <xs> with [3, 9, 4].\n    Compute the <total: sum> from <xs>.\n    Log <total> to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "tr-py-loop",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "translation",
+      "prompt": "Translate this Python program to ARO:\n\n```python\nfor n in range(1, 5):\n    print(n * n)\n```",
+      "expected_output": "1\n4\n9\n16",
+      "reference": "(Application-Start: Squares) {\n    for each <n> in 1->4 {\n        Compute the <square> from <n> * <n>.\n        Log <square> to the <console>.\n    }\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "tr-py-join",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "translation",
+      "prompt": "Translate this Python program to ARO:\n\n```python\nfirst = \"Grace\"\nlast = \"Hopper\"\nprint(first + \" \" + last)\n```",
+      "expected_output": "Grace Hopper",
+      "reference": "(Application-Start: Name) {\n    Create the <first> with \"Grace\".\n    Create the <last> with \"Hopper\".\n    Compute the <full> from <first> ++ \" \" ++ <last>.\n    Log <full> to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "tr-go-total",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "translation",
+      "prompt": "Translate this Go program to ARO:\n\n```go\npackage main\n\nimport \"fmt\"\n\nfunc main() {\n\tprices := []int{4, 8, 15}\n\ttotal := 0\n\tfor _, p := range prices {\n\t\ttotal += p\n\t}\n\tfmt.Println(total)\n}\n```",
+      "expected_output": "27",
+      "reference": "(Application-Start: Total) {\n    Create the <prices> with [4, 8, 15].\n    Compute the <total: sum> from <prices>.\n    Log <total> to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "tr-go-guard",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "translation",
+      "prompt": "Translate this Go program to ARO:\n\n```go\npackage main\n\nimport \"fmt\"\n\nfunc main() {\n\tage := 20\n\tif age >= 18 {\n\t\tfmt.Println(\"adult\")\n\t}\n\tfmt.Println(\"checked\")\n}\n```",
+      "expected_output": "adult\nchecked",
+      "reference": "(Application-Start: Age) {\n    Create the <age> with 20.\n    Log \"adult\" to the <console> when <age> >= 18.\n    Log \"checked\" to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n"
     }
   ]
 }

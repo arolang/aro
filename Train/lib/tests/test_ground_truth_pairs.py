@@ -146,7 +146,7 @@ def test_data_script_stages_run_before_assembly():
     meta = json.loads((TRAIN / 'notebooks' / '00_META_PIPELINE.ipynb').read_text())
     src = next(''.join(c['source']) for c in meta['cells'] if c.get('id') == 'meta-setup')
     order = ['16_eval_derived_merge', '28_diagnostic_repairs', '30_fim_pairs',
-             '36_full_application_pairs',
+             '36_full_application_pairs', '39_translation_pairs',
              '38_ask_feedback_pairs', '35_preference_pairs', '17_dataset_assembly']
     positions = [src.index(f"'{name}'") for name in order]
     assert positions == sorted(positions)

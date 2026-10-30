@@ -1,7 +1,7 @@
 """round_eval — the loop's execution-grounded round evaluation.
 
 The grader is faked here; the live test at the bottom checks the REAL
-benchmark's ruler against the real binary (capability + fail-path on all 29
+benchmark's ruler against the real binary (capability + fail-path on all 33
 execution-graded tasks), which is the part that must never silently rot.
 """
 
@@ -67,7 +67,7 @@ def test_execution_tasks_drop_prose_and_sort(tmp_path, monkeypatch):
 
 def test_execution_tasks_read_the_real_benchmark():
     out = round_eval.execution_tasks()
-    assert len(out) == 29
+    assert len(out) == 33
     assert {t['grade_by'] for t in out} <= {'execution_output', 'aro_test'}
     ids = [t['id'] for t in out]
     assert ids == sorted(ids)
@@ -220,7 +220,7 @@ def test_the_real_ruler_is_healthy():
     assert report['reference_failed'] == [], report['reference_failed']
     assert report['vacuous'] == [], report['vacuous']
     assert report['unreachable'] == [], report['unreachable']
-    assert len(report["usable"]) == 29
+    assert len(report["usable"]) == 33
 
 
 if __name__ == '__main__':
