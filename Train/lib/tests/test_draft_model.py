@@ -32,7 +32,11 @@ class TestDraftModel(unittest.TestCase):
         import config
         import draft_model as dm
         hp = config.hparams('draft')
-        self.assertEqual(hp['lora_rank'], config.HPARAMS['student']['lora_rank'])
+        # The shared rank, not the student's: the student's rank-64/all-blocks
+        # capacity (GitLab #924) is for learning a new language on an 8B; a
+        # 0.6B draft only has to imitate the student's next tokens.
+        self.assertEqual(hp['lora_rank'], config.HPARAMS['material']['lora_rank'])
+        self.assertNotEqual(hp['lora_layers'], -1)
         cmd = dm.lora_command('base', 'data', 'ad', hp, python='py')
         self.assertEqual(cmd[cmd.index('--iters') + 1], str(hp['iters']))
         self.assertIn('--mask-prompt', cmd)

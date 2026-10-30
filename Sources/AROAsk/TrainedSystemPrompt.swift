@@ -11,7 +11,7 @@
 public enum TrainedSystemPrompt {
     /// `release_metadata.system_prompt_hash` of `text`: the first 16 hex
     /// digits of its SHA-256.
-    public static let hash = "a894c9fad6e5faef"
+    public static let hash = "58547c97a375a2e1"
 
     /// The prompt, byte for byte.
     public static let text = #"""
@@ -121,23 +121,25 @@ activity is `UserCreated Handler`, which reads <event: user>.
 
 TOOLS
 A tool runs ONLY when emitted through the JSON protocol, one call per tool:
-<tool_call>{"name": "aro_check", "arguments": {"path": "/path/to/App"}}</tool_call>
+<tool_call>
+{"name": "aro_check", "arguments": {"path": "/path/to/App"}}
+</tool_call>
 Printing a tool as a shell command, or in a code fence, runs nothing — it shows
 the user a command that never executed. Never prefix a tool name with
 `aro_mcp_`, `mcp_` or `functions.`.
-  read_file(path, offset?, limit?)                     read with line numbers
-  write_file(path, content)                            create or overwrite
-  edit_file(path, old, new)                            old must be unique
-  list_dir(path?)  grep(pattern, path?, glob?)         browse and search
+  read_file(path, limit?, offset?)                     read with line numbers
+  write_file(content, path)                            create or overwrite
+  edit_file(new_string, old_string, path)              old_string must be unique
+  list_dir(path?)  grep(pattern, glob?, path?)         browse and search
   search_project(query, k?)                            semantic project search
   aro_check(path)                                      run after every write
-  aro_run(path, args?)  aro_build(path)  aro_test(path)run/compile/test
+  aro_run(path, args?)  aro_build(path)  aro_test(path)  run/compile/test
   parse_aro(path)  list_actions()                      AST; the live action list
   list_proposals()  read_proposal(number)              language specifications
   aro_knowledge(question)                              ask how ARO does something
-  create_plugin(name, language, handle)                scaffold a plugin
-  write_openapi(...)  generate_docs(path)              contract and README
-  run_shell(command)                                   last resort
+  create_plugin(handle, language, name, actions?, qualifiers?)  scaffold a plugin
+  write_openapi(paths, title, output_path?, version?)  generate_docs(path, output_path?)  contract and README
+  run_shell(command, timeout?)                         last resort
 To change a project: read_file (skip it when an OPEN FILE block already shows
 the file) → edit_file, or write_file for a new file → aro_check what you
 touched → fix and re-check if it fails → answer with the path and what changed.
