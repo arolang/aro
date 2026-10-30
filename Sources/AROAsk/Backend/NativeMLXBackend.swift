@@ -52,6 +52,17 @@ private struct TokenizerBridge: MLXLMCommon.Tokenizer, @unchecked Sendable {
     /// falling back to the standard Qwen/ChatML format.
     var chatTemplateOverride: String?
 
+    /// The template applied with an explicit generation-prompt choice, for
+    /// rendering a finished trajectory (GitLab #946).
+    func renderTokens(messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+                      addGenerationPrompt: Bool) throws -> [Int] {
+        try upstream.applyChatTemplate(
+            messages: messages,
+            chatTemplate: chatTemplateOverride.map { .literal($0) },
+            addGenerationPrompt: addGenerationPrompt,
+            truncation: false, maxLength: nil, tools: tools, additionalContext: nil)
+    }
+
     /// Whether the template reads pre-rendered tool schemas (GitLab #921);
     /// see `ChatTemplateMessages.patchTemplate`.
     var toolsArePreRendered = false
@@ -385,6 +396,23 @@ public actor NativeMLXBackend: LMBackend {
             content: cleanedText.isEmpty ? nil : cleanedText,
             toolCalls: detectedToolCalls.isEmpty ? nil : detectedToolCalls
         )
+    }
+
+    public func renderedPrompt(for request: LMChatRequest,
+                               addGenerationPrompt: Bool) async -> String? {
+        guard let container else { return nil }
+        let messages = ChatTemplateMessages.dictionaries(from: request.messages)
+        let definitions = request.tools ?? []
+        // A rendering that fails is an absent field in `--json`, not an error
+        // in the turn it describes.
+        return try? await container.perform { context in
+            guard let bridge = context.tokenizer as? TokenizerBridge else { return nil }
+            let tools = definitions.isEmpty ? nil : ChatTemplateMessages.toolSpecs(
+                definitions, preRendered: bridge.toolsArePreRendered)
+            let tokens = try bridge.renderTokens(messages: messages, tools: tools,
+                                                 addGenerationPrompt: addGenerationPrompt)
+            return context.tokenizer.decode(tokenIds: tokens, skipSpecialTokens: false)
+        }
     }
 
     /// What one generation produced, carried out of the model's isolation.

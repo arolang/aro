@@ -52,6 +52,7 @@ aro ask /docs ./MyApp
 | `--file <path>` | Treat this file as "the open file"; its content is injected into every request |
 | `--read-only` | Withhold the tools that write or execute; the model explains the change instead |
 | `--stats` | After the answer, print what the run cost and what the harness corrected (stderr) — §2.3 |
+| `--json` | One-shot, for machines: print the turn as one JSON object (§7) |
 | `--no-stream` | Print the answer when it is finished instead of as it is generated — §2.5 |
 | `--telemetry-log <file>` | Append one JSON line per generation to `<file>` (also `$ARO_ASK_TELEMETRY_LOG`) — §2.3 |
 | `--dump-request` | Print the first request the prompt would send — messages and tool schemas, as JSON — and exit without loading a model |
@@ -264,7 +265,33 @@ parser rejects teaches it to the assistant too. `Scripts/check-doc-examples.py`
 exists for that reason (GitLab #834), and grading the pipeline on `aro check`
 rather than on text similarity follows from the same argument.
 
-## 7. Out of scope
+## 7. Machine interface: `aro ask --json`
+
+`aro ask --json "<prompt>"` runs one turn without streaming, without prompts
+(the model must already be installed) and with nothing on stdout but one JSON
+object; a failed turn is the object's `error` and a non-zero exit. It is the
+interface the self-improving training loop drives (GitLab #946).
+
+| Key | Content |
+|---|---|
+| `schema` | `1` |
+| `prompt`, `model`, `backend` | What was asked, of which model, on which backend |
+| `system_prompt_source`, `system_prompt_hash` | Where the prompt came from (§2.4) and its hash |
+| `reply` | The final answer, as `aro ask` prints it; `null` on failure |
+| `first_answer` | The answer before self-repair — equal to `reply` when none ran |
+| `messages` | The turn from the user's request to the first final answer: assistant turns with `tool_calls`, `tool` results, the harness's corrective nudges |
+| `tool_calls` | Each dispatched call: `round`, `id`, `name`, `arguments`, `output`, `failed` |
+| `self_repair` | `null`, or `{original, original_error, attempts: [{error, reply}], succeeded}` |
+| `rendered_trajectory` | The conversation as the chat template renders it, system prompt and tools block included, when the backend renders prompts itself (native MLX); otherwise `null` |
+| `events` | The status lines the harness emitted |
+| `telemetry`, `totals` | The per-round rows of §2.3 and their totals |
+| `tally` | Retries, repairs, forced calls and the rest of the session tally |
+| `error` | Why the turn failed, or `null` |
+
+Repair turns are never part of `messages`: a first answer that failed `aro
+check` and the repaired one are two samples, not one.
+
+## 8. Out of scope
 
 - Cloud models. `$ARO_ASK_ENDPOINT` will point at whatever you give it, but
   nothing ships configured to send a project anywhere.

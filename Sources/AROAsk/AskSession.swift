@@ -315,6 +315,54 @@ public actor AskSession {
     // MARK: - Measured generations (GitLab #942)
 
     private var rounds: [LMRoundTelemetry] = []
+
+    // MARK: - The turn as data (GitLab #946)
+
+    private var turnMessages: [AskMessage] = []
+    /// The whole conversation at the snapshot, for rendering.
+    private var turnHistory: [AskMessage] = []
+    private var turnToolCalls: [AskToolCallRecord] = []
+    private var turnRepair: AskRepairRecord?
+
+    /// Record the turn's messages: from its user request to the end.
+    private func snapshotTurn(_ messages: [AskMessage], prompt: String) {
+        let start = messages.lastIndex { $0.role == "user" && $0.content == prompt } ?? 0
+        turnMessages = Array(messages[start...])
+        turnHistory = messages
+    }
+
+    /// Run one turn and return it as data, failure included — the machine
+    /// interface `aro ask --json` prints (GitLab #946).
+    public func askRecorded(_ prompt: String, events: [String] = []) async -> AskRunRecord {
+        let roundsBefore = rounds.count
+        var reply: String?
+        var failure: String?
+        do {
+            reply = try await ask(prompt)
+        } catch {
+            failure = "\(error)"
+        }
+        let telemetry = Array(rounds[roundsBefore...])
+        var rendered: String?
+        if let backend {
+            let tools = await toolScope(for: prompt).attached.map(\.toolDefinition)
+            let request = LMChatRequest(
+                model: config.model, messages: await requestMessages(from: turnHistory),
+                tools: tools.isEmpty ? nil : tools)
+            rendered = await backend.renderedPrompt(for: request, addGenerationPrompt: false)
+        }
+        let firstAnswer = turnRepair?.original
+            ?? turnMessages.last(where: { $0.role == "assistant" })?.content
+        return AskRunRecord(
+            prompt: prompt, model: config.model, backend: backend?.name ?? "none",
+            systemPromptSource: systemPromptSource,
+            systemPromptHash: AskContext.promptHash(systemPrompt),
+            reply: reply, firstAnswer: firstAnswer,
+            messages: turnMessages, toolCalls: turnToolCalls, selfRepair: turnRepair,
+            renderedTrajectory: rendered, events: events,
+            telemetry: telemetry, totals: TelemetryTotals(telemetry),
+            tally: await tally.current(), error: failure)
+    }
     /// What the latest streamed generation showed (GitLab #935).
     private var lastStreamed = ""
 
@@ -625,6 +673,16 @@ public actor AskSession {
         await tally.record(turn: true)
         context.messages.append(AskMessage(role: "user", content: prompt))
         try contextStore.save(context)
+
+        // What this turn did, for `--json` (GitLab #946).
+        turnMessages = []
+        turnHistory = []
+        turnToolCalls = []
+        turnRepair = nil
+        var snapshotTaken = false
+        defer {
+            if !snapshotTaken { snapshotTurn(context.messages, prompt: prompt) }
+        }
 
         // Auto-compact: summarize old turns when context grows too large
         try await compactIfNeeded(&context)
@@ -1048,6 +1106,10 @@ public actor AskSession {
                 }
 
                 let finalText = stripped.text
+                // The trajectory up to the first final answer; repair turns
+                // are recorded apart from it.
+                snapshotTurn(context.messages, prompt: prompt)
+                snapshotTaken = true
                 let validated = try await selfRepairIfNeeded(
                     text: finalText,
                     originalUserRequest: prompt,
@@ -1116,6 +1178,10 @@ public actor AskSession {
                     toolConsecutiveFailures[name] = 0
                 }
                 toolCallsMade.append(name)
+                turnToolCalls.append(AskToolCallRecord(
+                    round: round, id: call.id, name: name,
+                    arguments: call.function.arguments,
+                    output: ToolResultEnvelope.visible(output), failed: failed))
                 await tally.record(toolCall: true, toolFailure: failed)
                 if ToolRequirement.wroteARO(tool: name, argumentsJSON: call.function.arguments) {
                     wroteAROFile = true
@@ -1408,6 +1474,9 @@ public actor AskSession {
         // assistant message, broken == fixed — was never logged at all.
         let original = text
         var repairedAfter: Int?
+        turnRepair = AskRepairRecord(original: original, originalError: originalError,
+                                     attempts: [], succeeded: false)
+        defer { turnRepair?.succeeded = repairedAfter != nil }
 
         let preRepairCount = context.messages.count
         let totalAttempts = Self.repairTempOffsets.count
@@ -1498,6 +1567,7 @@ public actor AskSession {
             }
             let reply = try await measuredChat(backend, request, kind: "repair")
             let repairStripped = stripThinking(reply.content ?? "").text
+            turnRepair?.attempts.append(.init(error: error, reply: repairStripped))
             // Never overwrite currentText with empty content — if the
             // repair model goes into think-stall (`<think></think>` and
             // EOS), we still want to surface the prior best attempt

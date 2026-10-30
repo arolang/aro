@@ -294,9 +294,18 @@ public protocol LMBackend: Sendable {
     /// returns the whole reply and never calls `onText`.
     func chat(request: LMChatRequest,
               onText: (@Sendable (String) -> Void)?) async throws -> LMChatResponse.Choice.Message
+
+    /// The prompt as the model's chat template renders `request`, for a
+    /// backend that renders it itself (GitLab #946). nil from the others:
+    /// a server renders its prompt where the client cannot see it.
+    func renderedPrompt(for request: LMChatRequest, addGenerationPrompt: Bool) async -> String?
 }
 
 public extension LMBackend {
+    func renderedPrompt(for request: LMChatRequest, addGenerationPrompt: Bool) async -> String? {
+        nil
+    }
+
     func chat(request: LMChatRequest,
               onText: (@Sendable (String) -> Void)?) async throws -> LMChatResponse.Choice.Message {
         try await chat(request: request)

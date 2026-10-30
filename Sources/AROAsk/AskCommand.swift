@@ -69,6 +69,9 @@ public struct AskCommand: AsyncParsableCommand {
     @Flag(name: .long, help: "After the answer, print what the run cost — rounds, prompt and cached tokens, prefill, time to first token, decode tok/s — and what the harness had to correct.")
     public var stats: Bool = false
 
+    @Flag(name: .long, help: "One-shot, for machines: print the turn as one JSON object — reply, first answer, messages, tool calls, self-repair attempts, rendered trajectory, per-round telemetry — instead of text. Implies --no-stream; status lines go into the object.")
+    public var json: Bool = false
+
     @Flag(name: .long, help: "Do not stream the answer as it is generated; print it when it is finished.")
     public var noStream: Bool = false
 
@@ -131,6 +134,11 @@ public struct AskCommand: AsyncParsableCommand {
             return
         }
 
+        if json {
+            try await runJSON(cwd: cwd)
+            return
+        }
+
         // One-shot prompt
         let session = AskSession(config: sessionConfig(cwd: cwd))
         let manager = try ModelManager()
@@ -148,6 +156,37 @@ public struct AskCommand: AsyncParsableCommand {
             FileHandle.standardError.write(
                 Data("\n\(await session.statisticsSummary())\n".utf8))
         }
+    }
+
+    // MARK: - Machine interface (GitLab #946)
+
+    /// One turn as one JSON object on stdout. Nothing else is written to
+    /// stdout; a failure is the object's `error` and a non-zero exit.
+    private func runJSON(cwd: URL) async throws {
+        var config = sessionConfig(cwd: cwd)
+        config.quiet = true
+        config.streamOutput = false
+        let session = AskSession(config: config)
+        let events = EventCollector()
+        await session.setEventSink { event in
+            if case .status(let line) = event { events.append(line) }
+        }
+        let manager = try ModelManager()
+        // No prompt for an update or a download: a machine cannot answer it.
+        guard await manager.isInstalled(model) else {
+            FileHandle.standardError.write(Data(
+                "aro ask --json: model \(model) is not installed; run `aro ask` once to download it\n".utf8))
+            throw ExitCode.failure
+        }
+        try await session.prepare(modelManager: manager)
+        let text = prompt.joined(separator: " ")
+        var record = await session.askRecorded(noThink ? "/no_think \(text)" : text)
+        record.events = events.lines
+        await session.shutdown()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        print(String(decoding: try encoder.encode(record), as: UTF8.self))
+        if record.error != nil { throw ExitCode.failure }
     }
 
     // MARK: - Request dump (#920, #937)
@@ -605,7 +644,7 @@ public struct AskCommand: AsyncParsableCommand {
             },
             // Streamed to a terminal; a pipe gets the final answer only, as
             // before, so a script reading stdout sees one answer.
-            streamOutput: isatty(STDOUT_FILENO) != 0 && !noStream
+            streamOutput: isatty(STDOUT_FILENO) != 0 && !noStream && !json
         )
     }
 
@@ -644,4 +683,12 @@ public struct AskCommand: AsyncParsableCommand {
             break
         }
     }
+}
+
+/// Status lines collected for `--json`.
+final class EventCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var collected: [String] = []
+    func append(_ line: String) { lock.lock(); collected.append(line); lock.unlock() }
+    var lines: [String] { lock.lock(); defer { lock.unlock() }; return collected }
 }
