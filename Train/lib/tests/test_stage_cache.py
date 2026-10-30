@@ -441,5 +441,77 @@ class TestWiring(unittest.TestCase):
             self.assertIn(env, sh)
 
 
+class TestMetaLoop(unittest.TestCase):
+    """The meta notebook's own cells, twice, with every stage stubbed.
+
+    The first pass runs everything that is not default-skipped; the second
+    must cache all of it except the stage that is uncacheable by design.
+    """
+
+    def run_pass(self, cells, work):
+        import paths
+        g = {'__name__': '__main__'}
+        setup = cells['meta-setup'].replace('specs = _list_kernels()',
+                                            "specs = {'fake-kernel': {}}")
+        old = {k: getattr(paths, k) for k in ('WORK_DIR', 'MODELS_DIR', 'RELEASE_DIR')}
+        paths.WORK_DIR, paths.MODELS_DIR, paths.RELEASE_DIR = (
+            work, work / 'models', work / 'release')
+        cwd = os.getcwd()
+        os.chdir(TRAIN / 'notebooks')
+        try:
+            exec(compile(setup, 'meta-setup', 'exec'), g)
+            for cid in ('meta-helpers', 'meta-runner'):
+                exec(compile(cells[cid], cid, 'exec'), g)
+
+            def fake_run(num, name, kernel):
+                for spec in sg.STAGES[name].outputs:
+                    kind, target = sg.resolve_spec(spec.rstrip('?'), g['_ROOTS'])
+                    if kind == 'path' and target is not None and not target.exists():
+                        if target.suffix:
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            target.write_text('x')
+                        else:
+                            target.mkdir(parents=True, exist_ok=True)
+                            (target / 'f').write_text('x')
+                return 'done', None
+
+            g['run_notebook'] = fake_run
+            exec(compile(cells['meta-run'], 'meta-run', 'exec'), g)
+        finally:
+            os.chdir(cwd)
+            for k, v in old.items():
+                setattr(paths, k, v)
+        return {r['name']: r['status'] for r in g['rows']}
+
+    def test_second_pass_is_cached(self):
+        nb = json.loads(META.read_text())
+        cells = {c.get('id'): ''.join(c['source']) for c in nb['cells']}
+        keys = ('KERNEL_NAME', 'ARO_TRAIN_FORCE', 'ARO_TRAIN_NO_CACHE',
+                'ARO_TRAIN_EXACT', 'ARO_TRAIN_FROM', 'ARO_TRAIN_SKIP',
+                'ARO_TRAIN_FRESH', 'ARO_TRAIN_STAGE_CACHE')
+        saved = {k: os.environ.get(k) for k in keys}
+        for k in keys:
+            os.environ.pop(k, None)
+        os.environ['KERNEL_NAME'] = 'fake-kernel'
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                first = self.run_pass(cells, Path(tmp))
+                second = self.run_pass(cells, Path(tmp))
+                os.environ['ARO_TRAIN_FORCE'] = '15'
+                forced = self.run_pass(cells, Path(tmp))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        ran = sorted(n for n, s in first.items() if s == 'done')
+        self.assertGreater(len(ran), 15)
+        again = sorted(n for n, s in second.items() if s == 'done')
+        self.assertEqual(again, ['26_post_release_validation'])
+        self.assertEqual(sorted(n for n, s in forced.items() if s == 'done'),
+                         ['15_validation', '26_post_release_validation'])
+
+
 if __name__ == '__main__':
     unittest.main()
