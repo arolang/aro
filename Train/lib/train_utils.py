@@ -352,6 +352,15 @@ def degenerate_run_reason(metrics, warmup=DEFAULT_WARMUP_ITERS):
     if metrics.get('training_failed'):
         return 'the run recorded training_failed'
 
+    if metrics.get('loss_nan'):
+        return 'the run recorded a NaN loss'
+
+    # Written by `stage_meta` for stages without a warmup ramp, where "best
+    # iteration inside warmup" cannot fire: the first evaluation was the best
+    # one and every later evaluation was worse.
+    if metrics.get('val_never_improved'):
+        return 'validation loss never improved after the first evaluation'
+
     best_iter = metrics.get('best_val_iter')
     if best_iter is not None:
         try:
@@ -376,6 +385,144 @@ def degenerate_run_reason(metrics, warmup=DEFAULT_WARMUP_ITERS):
 def run_is_usable(metrics, warmup=DEFAULT_WARMUP_ITERS):
     """Convenience inverse of `degenerate_run_reason`."""
     return degenerate_run_reason(metrics, warmup=warmup) is None
+
+
+# ── Student-path run records (stage-I/O audit B11) ───────────────────────────
+# NB27's selector asks each fused model's `meta.json` whether the run that
+# produced it is usable (#788). NB18 wrote one; the stages that produce the
+# shipped model — distillation and the boosters — wrote none, so the check
+# passed every one of them by default. These helpers give those stages the
+# record: the losses parsed from mlx_lm's own output, and a meta.json in
+# NB18's schema beside the fused directory.
+
+_TRAIN_LOSS_RE = re.compile(r'Iter\s+(\d+):\s+Train loss\s+([-\w.]+)', re.IGNORECASE)
+_VAL_LOSS_RE = re.compile(r'Iter\s+(\d+):\s+Val loss\s+([-\w.]+)', re.IGNORECASE)
+
+
+def _loss(text):
+    try:
+        return float(text.rstrip(','))
+    except ValueError:
+        return float('nan')
+
+
+def parse_lora_log(lines):
+    """Train/val loss series from `mlx_lm lora` output lines."""
+    out = {'train_iters': [], 'train_losses': [], 'val_iters': [], 'val_losses': []}
+    for line in lines:
+        m = _VAL_LOSS_RE.search(line)
+        if m:
+            out['val_iters'].append(int(m.group(1)))
+            out['val_losses'].append(_loss(m.group(2)))
+            continue
+        m = _TRAIN_LOSS_RE.search(line)
+        if m:
+            out['train_iters'].append(int(m.group(1)))
+            out['train_losses'].append(_loss(m.group(2)))
+    return out
+
+
+class LoraRun:
+    """What one `mlx_lm lora` subprocess did: exit status and its losses."""
+
+    def __init__(self, returncode, losses):
+        self.returncode = returncode
+        self.losses = losses
+
+    @property
+    def ok(self):
+        return self.returncode == 0
+
+
+def run_lora(cmd, echo=True, runner=None):
+    """Run an `mlx_lm lora` command, streaming its output and parsing losses.
+
+    Streams line by line, so the meta pipeline's stall watchdog still sees a
+    stage that is writing. `runner` replaces subprocess.Popen in tests.
+    """
+    import subprocess
+    import sys
+    popen = runner or subprocess.Popen
+    proc = popen([str(c) for c in cmd], stdout=subprocess.PIPE,
+                 stderr=subprocess.STDOUT, text=True, bufsize=1)
+    lines = []
+    for line in proc.stdout:
+        lines.append(line)
+        if echo:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+    returncode = proc.wait()
+    return LoraRun(returncode, parse_lora_log(lines))
+
+
+def _finite(x):
+    return isinstance(x, (int, float)) and x == x and x not in (float('inf'), float('-inf'))
+
+
+def stage_meta(stage, hp, losses, *, base_model, adapter_dir, fused_dir,
+               train_samples, iters, returncode=0, lr_warmup=0, extra=None):
+    """A run record in NB18's meta.json schema, plus what NB27 checks.
+
+    `hp` is the stage's HPARAMS row. `losses` is `parse_lora_log` output.
+    """
+    val = losses.get('val_losses') or []
+    val_iters = losses.get('val_iters') or []
+    train = losses.get('train_losses') or []
+    finite_val = [(v, i) for v, i in zip(val, val_iters) if _finite(v)]
+    best_loss, best_iter = (min(finite_val) if finite_val else (None, None))
+    loss_nan = any(not _finite(v) for v in val + train)
+    never_improved = bool(len(finite_val) > 1 and best_iter == finite_val[0][1])
+    meta = {
+        'stage':           stage,
+        'base_model':      str(base_model),
+        'adapter_dir':     str(adapter_dir),
+        'fused_dir':       str(fused_dir),
+        'train_samples':   int(train_samples),
+        'iters':           int(iters),
+        'batch_size':      hp.get('batch_size'),
+        'grad_accum':      hp.get('grad_accum', 1),
+        'effective_batch': hp.get('batch_size', 1) * hp.get('grad_accum', 1),
+        'lora_layers':     hp.get('lora_layers'),
+        'lora_rank':       hp.get('lora_rank'),
+        'learning_rate':   hp.get('learning_rate'),
+        'weight_decay':    hp.get('weight_decay'),
+        'max_seq_len':     hp.get('max_seq_len'),
+        'mask_prompt':     hp.get('mask_prompt'),
+        'lr_warmup':       int(lr_warmup),
+        'best_val_loss':   best_loss,
+        'best_val_iter':   best_iter,
+        'final_train_loss': train[-1] if train else None,
+        'loss_nan':        loss_nan,
+        'val_never_improved': never_improved,
+        'training_failed': returncode != 0,
+        'stopped_early':   False,
+    }
+    if extra:
+        meta.update(extra)
+    return meta
+
+
+def write_stage_meta(fused_dir, meta):
+    """Write `meta` to `<fused_dir>/../meta.json`, where NB27 reads it."""
+    path = Path(fused_dir).parent / 'meta.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(meta, indent=2))
+    return path
+
+
+def meta_warmup(meta, default=DEFAULT_WARMUP_ITERS):
+    """The warmup a meta.json's run actually used, for degenerate_run_reason.
+
+    A booster runs at a constant rate, so judging it against the teacher's
+    100-iteration warmup would reject a healthy run whose best evaluation came
+    at iteration 50. A record without `lr_warmup` keeps the default.
+    """
+    if isinstance(meta, dict) and meta.get('lr_warmup') is not None:
+        try:
+            return int(meta['lr_warmup'])
+        except (TypeError, ValueError):
+            pass
+    return default
 
 
 # A multi-turn booster needs enough distinct conversations that the run is
