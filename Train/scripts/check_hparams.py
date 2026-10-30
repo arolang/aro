@@ -6,13 +6,16 @@ heterogeneous-task gradient noise" and 4 in another "for NaN robustness", on
 the same model — and nothing made the disagreement visible. config.HPARAMS is
 now the one table; this check is what keeps it the one table.
 
-Two things are checked per training notebook:
+Three things are checked per training notebook:
 
   * every constant the stage uses is read from `HP[...]`, not written as a
     literal;
   * the mlx-lm command line passes no quoted numeric literal for a flag that
     HPARAMS covers — `'--learning-rate', '1e-5'` bypasses the table just as
-    effectively as an assignment does, and is easier to miss.
+    effectively as an assignment does, and is easier to miss;
+  * every `mlx_lm lora` call passes `--mask-prompt`, and every HPARAMS row
+    says mask_prompt=True (GitLab #922) — the boosters that produced the
+    shipped model trained on the system prompt for want of the flag.
 
     python3 Train/scripts/check_hparams.py          # exit 1 on any finding
     python3 Train/scripts/check_hparams.py --list   # print the table instead
@@ -128,9 +131,45 @@ def check_notebook(nb_path: Path, stage: str, mapping: dict):
     return findings
 
 
-def check_all(script_dir: Path = NOTEBOOKS_DIR, stages=None):
-    stages = stages if stages is not None else NOTEBOOK_STAGES
+# An `mlx_lm lora` invocation in a cell, in either quoting style.
+_LORA_CALL = re.compile(r"""['"]mlx_lm['"]\s*,\s*['"]lora['"]""")
+
+
+def check_mask_prompt(nb_path: Path):
+    """Every `mlx_lm lora` call trains on the answer only (GitLab #922).
+
+    Checked per cell: the flag has to be in the cell that builds the command,
+    which is where a reader looks for it. A cell that builds its command
+    through `student_training.lora_command(...)` is covered by that helper.
+    """
+    nb = json.loads(nb_path.read_text())
     findings = []
+    for ci, cell in enumerate(nb.get('cells', [])):
+        if cell.get('cell_type') != 'code':
+            continue
+        src = ''.join(cell.get('source', []))
+        if _LORA_CALL.search(src) and '--mask-prompt' not in src:
+            findings.append(
+                f'{nb_path.name}: cell {ci}: an mlx_lm lora call without '
+                f'--mask-prompt — the loss would include the ~2k-token '
+                f'system prompt on every row (GitLab #922)')
+    return findings
+
+
+def check_table(hparams=None):
+    """Rows of the table itself that no notebook can be blamed for."""
+    hparams = hparams if hparams is not None else config.HPARAMS
+    findings = []
+    for stage, row in sorted(hparams.items()):
+        if row.get('mask_prompt') is not True:
+            findings.append(f'HPARAMS[{stage!r}]: mask_prompt is '
+                            f'{row.get("mask_prompt")!r}, not True (GitLab #922)')
+    return findings
+
+
+def check_all(script_dir: Path = NOTEBOOKS_DIR, stages=None, hparams=None):
+    stages = stages if stages is not None else NOTEBOOK_STAGES
+    findings = check_table(hparams)
     for name, (stage, mapping) in sorted(stages.items()):
         path = script_dir / name
         if not path.is_file():
@@ -138,6 +177,10 @@ def check_all(script_dir: Path = NOTEBOOKS_DIR, stages=None):
                             'update NOTEBOOK_STAGES in check_hparams.py')
             continue
         findings.extend(check_notebook(path, stage, mapping))
+    # Every notebook, not only the mapped ones: a lora call in a generation
+    # stage trains a model too.
+    for path in sorted(script_dir.glob('*.ipynb')):
+        findings.extend(check_mask_prompt(path))
     return findings
 
 

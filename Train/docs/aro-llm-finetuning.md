@@ -272,7 +272,7 @@ in the GitLab tracker under the `training` label.
 | Train = serve: history | ❌ | the MLX backend drops the assistant's own tool calls from history on round 2+ |
 | Train = serve: length | ❌ | `max_seq_len` 4096; the first served turn is ~5–6k tokens |
 | Train = serve: thinking | ⚠️ | `/no_think` is prepended at serve time and never trained; `enable_thinking` is never passed |
-| Prompt masking | ⚠️ | masked in NB07/18/19/22/25, **not** in the boosters NB23/NB24 that produce the shipped model |
+| Prompt masking | ✅ | `--mask-prompt` on every `mlx_lm lora` call; `HPARAMS[*]['mask_prompt']` and `check_hparams.py` fail CI on a call or row without it (#922) |
 | One mixture, one adapter | ❌ | three LoRAs fused in sequence (material → thinking → conversation), each on a narrow slice |
 | Capacity | ⚠️ | LoRA rank 8, 16 layers, everywhere |
 | Semantic negatives | ⚠️ | preference pairs are check-graded mutations; check-passing semantic mistakes are not systematically generated |

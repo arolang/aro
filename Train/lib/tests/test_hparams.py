@@ -120,6 +120,66 @@ class TestChecker(unittest.TestCase):
         self.assertIn('notebook missing', findings[0])
 
 
+class TestMaskPrompt(unittest.TestCase):
+    """GitLab #922: no training call computes loss on the system prompt."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _notebook(self, name, lines):
+        nb = {'cells': [{'cell_type': 'code', 'source': [l + '\n' for l in lines],
+                         'metadata': {}, 'outputs': [], 'execution_count': None}],
+              'metadata': {}, 'nbformat': 4, 'nbformat_minor': 5}
+        (self.dir / name).write_text(json.dumps(nb))
+        return name
+
+    def test_every_stage_masks_the_prompt(self):
+        for stage, row in config.HPARAMS.items():
+            with self.subTest(stage=stage):
+                self.assertIs(row['mask_prompt'], True)
+
+    def test_unmasked_lora_call_is_caught(self):
+        name = self._notebook('x.ipynb', [
+            "HP = hparams('sft')",
+            'cmd = [sys.executable, "-m", "mlx_lm", "lora", "--train"]',
+        ])
+        findings = ch.check_all(self.dir, {name: ('sft', {})})
+        self.assertEqual(len(findings), 1)
+        self.assertIn('--mask-prompt', findings[0])
+
+    def test_masked_lora_call_passes(self):
+        name = self._notebook('x.ipynb', [
+            "HP = hparams('sft')",
+            "cmd = [sys.executable, '-m', 'mlx_lm', 'lora', '--mask-prompt']",
+        ])
+        self.assertEqual(ch.check_all(self.dir, {name: ('sft', {})}), [])
+
+    def test_unmapped_notebooks_are_scanned_too(self):
+        self._notebook('11_gen.ipynb', ["cmd = ['mlx_lm', 'lora', '--train']"])
+        findings = ch.check_all(self.dir, {})
+        self.assertEqual(len(findings), 1)
+        self.assertIn('11_gen.ipynb', findings[0])
+
+    def test_a_row_that_unmasks_is_caught(self):
+        table = {'sft': dict(config.HPARAMS['sft'], mask_prompt=False)}
+        findings = ch.check_table(table)
+        self.assertEqual(len(findings), 1)
+        self.assertIn('mask_prompt', findings[0])
+
+    def test_the_boosters_that_ship_mask_the_prompt(self):
+        """The two stages #922 found unmasked."""
+        nb_dir = Path(__file__).resolve().parents[2] / 'notebooks'
+        for name in ('23_material_finetune.ipynb', '24_thinking_finetune.ipynb'):
+            with self.subTest(notebook=name):
+                self.assertEqual(ch.check_mask_prompt(nb_dir / name), [])
+                src = (nb_dir / name).read_text()
+                self.assertIn('--mask-prompt', src)
+
+
 class TestRealNotebooks(unittest.TestCase):
     def test_the_shipped_notebooks_are_clean(self):
         """This is the CI gate, asserted here too so it fails locally first."""

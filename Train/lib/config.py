@@ -342,7 +342,7 @@ def select_within_caps(samples, caps=None, default_cap=None):
 #     inherit mlx-lm's default, which is 8. The "rank 16" in the warm-start
 #     chart title was a label, never a setting.
 #
-HPARAMS_VERSION = 'v1-2026-09-21'
+HPARAMS_VERSION = 'v2-2026-10-30'   # v2: mask_prompt everywhere (#922)
 
 _SHARED = {
     'lora_rank':     8,       # see note above — measured, not inherited
@@ -350,6 +350,12 @@ _SHARED = {
     'lora_scale':    20.0,    # ditto
     'weight_decay':  0.01,    # AdamW; added in #416 against memorisation
     'max_seq_len':   4096,
+    # Loss on the assistant tokens only (GitLab #922). Every row carries the
+    # ~2k-token system prompt; without the mask that prompt, repeated on every
+    # row, is most of the gradient, and the stage learns to recite its own
+    # instructions. check_hparams.py fails CI on an `mlx_lm lora` call that
+    # does not pass `--mask-prompt`, and on a row that sets this False.
+    'mask_prompt':   True,
 }
 
 HPARAMS = {
