@@ -174,6 +174,8 @@ def _files_in(path):
     p = Path(path)
     if not p.exists():
         return 0
+    if p.is_file():
+        return 1          # 01 also clears single resume files (comment_pairs.jsonl)
     return sum(1 for f in p.rglob('*') if f.is_file())
 
 
