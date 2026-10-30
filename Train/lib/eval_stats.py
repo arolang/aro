@@ -191,6 +191,33 @@ def detectable_effect(n, p=0.5, alpha=0.05, power=0.80, tol=1e-4):
     return hi
 
 
+def mcnemar_required_n(delta, discordant, alpha=0.05, power=0.80):
+    """Paired tasks needed for McNemar to call a `delta` change in pass rate.
+
+    The release gate compares a candidate with the previous release on the
+    *same* tasks (`release_gate.mcnemar_p`), so the unpaired `required_n`
+    overstates what it needs: only the tasks the two models disagree about
+    carry information. With `discordant` the fraction of tasks on which they
+    disagree (p_d = p_10 + p_01) and `delta` = p_01 - p_10 the change, the
+    normal approximation (Connor 1987) is
+
+        n = (z_a*sqrt(p_d) + z_b*sqrt(p_d - delta^2))^2 / delta^2
+
+    `delta` cannot exceed `discordant` — a 10-point move needs at least ten
+    points of disagreement — and math.inf is returned when it does or when
+    delta is zero. This is the number that sizes the per-job release set
+    (GitLab #932): 250 tasks resolve a 5-point move whenever the releases
+    disagree on 8 % of tasks or fewer, and a 7-point move up to 15 %.
+    """
+    d = abs(delta)
+    if d == 0 or d > discordant or discordant <= 0:
+        return math.inf
+    z_a = Z_95 if abs(alpha - 0.05) < 1e-9 else _z_two_sided(alpha)
+    z_b = Z_POWER_80 if abs(power - 0.80) < 1e-9 else _z_one_sided(1 - power)
+    term = z_a * math.sqrt(discordant) + z_b * math.sqrt(discordant - d * d)
+    return int(math.ceil(term * term / (d * d)))
+
+
 def sufficiency_report(per_task_counts, floor=MIN_PROMPTS_PER_TASK):
     """Which task sets are too small to be read as measurements.
 
