@@ -123,5 +123,16 @@ class TestStagesWriteTheRecord(unittest.TestCase):
                       student[:student.index("return distill_fused")])
 
 
+class TestNB27IterativeSelection(unittest.TestCase):
+    """Audit B10: packaging takes the PROMOTED iterative round, not the newest."""
+
+    def test_selector_asks_the_loop_policy(self):
+        selector = [c for c in cells('27_package.ipynb')
+                    if 'def find_best_fused_model' in c][0]
+        self.assertIn('promoted_model_dir(', selector)
+        self.assertIn("'rounds' / 'round_results.json'", selector)
+        self.assertNotIn("_highest_fused(ITERATIVE_MODELS_DIR", selector)
+
+
 if __name__ == '__main__':
     unittest.main()
