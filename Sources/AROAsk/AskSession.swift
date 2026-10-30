@@ -126,6 +126,11 @@ public actor AskSession {
     /// (GitLab #878).
     private let tally = SessionTally()
     private var focusFile: URL?
+    /// The system prompt this session sends, resolved once (GitLab #920).
+    public let systemPrompt: String
+    /// Where it came from: an override file, a verified model bundle, or the
+    /// built-in training prompt.
+    public let systemPromptSource: String
     private var eventSink: (@Sendable (AskEvent) -> Void)?
     private var editorHooks: AskEditorHooks?
 
@@ -135,6 +140,10 @@ public actor AskSession {
     public init(config: AskSessionConfig, approver: (any ToolApprover)? = nil) {
         self.config = config
         self.focusFile = config.focusFile
+        let resolved = AskContext.resolveSystemPrompt(
+            model: config.model, workingDirectory: config.workingDirectory)
+        self.systemPrompt = resolved.text
+        self.systemPromptSource = resolved.source
         self.contextStore = ContextStore(workingDirectory: config.workingDirectory)
         self.registry = ToolRegistry()
         let indexURL = config.workingDirectory
@@ -434,23 +443,29 @@ public actor AskSession {
     /// OPEN PROJECT and OPEN FILE context blocks right after the system prompt.
     private func requestMessages(from messages: [AskMessage]) async -> [LMChatRequest.Message] {
         var out = messages.map { $0.toRequestMessage() }
-        // Replace the prompt's tool list with the tools actually attached
-        // (GitLab #867). The stored system message keeps the shipped text —
-        // `.context` is a record of the conversation, not of what the harness
-        // did to it — and the substitution happens on the way out, once per
-        // request, so MCP tools that only exist at runtime are listed too.
-        if let first = out.first, first.role == "system", let text = first.content {
+        // The session's prompt, sent as it is (GitLab #920). Not the one
+        // frozen into `.context` when the conversation began — an old
+        // conversation would otherwise be served whatever prompt was current
+        // then — and nothing is appended to it: the model is trained on this
+        // exact string, and the template's own tools block is the true list
+        // of what is attached (#867's guarantee, without a second list in
+        // the system prompt).
+        if let first = out.first, first.role == "system" {
             let scope = ToolScope.apply(
                 to: await registry.list(),
                 situation: ToolScope.Situation(readOnly: config.readOnly))
-            var prompt = ToolPromptCatalogue.substituted(into: text, tools: scope.attached)
+            // A prompt in the older layout, with an AVAILABLE TOOLS section,
+            // still has that section rewritten to the tools attached.
+            out[0].content = ToolPromptCatalogue.hasSection(systemPrompt)
+                ? ToolPromptCatalogue.substituted(into: systemPrompt, tools: scope.attached)
+                : systemPrompt
             // A model that finds no way to write should know it is a policy,
             // so it answers with what to change rather than hunting for a
-            // tool that is not there (#875).
+            // tool that is not there (#875). A message of its own, so the
+            // trained prompt above stays byte-identical.
             if let notice = ToolScope.withheldNotice(scope.withheld) {
-                prompt += "\n\n" + notice + "\n"
+                out.insert(LMChatRequest.Message(role: "system", content: notice), at: 1)
             }
-            out[0].content = prompt
         }
         var context: [LMChatRequest.Message] = []
         if config.injectProjectContext, let project = projectContextMessage() {
@@ -461,6 +476,36 @@ public actor AskSession {
             out.insert(contentsOf: context, at: out.isEmpty ? 0 : 1)
         }
         return out
+    }
+
+    /// The tools a request for `prompt` is given, and the names withheld.
+    /// One function so `ask` and `firstRequest` cannot disagree.
+    private func toolScope(for prompt: String) async -> (attached: [AskToolDescriptor], withheld: [String]) {
+        ToolScope.apply(
+            to: await registry.list(),
+            situation: ToolScope.Situation(readOnly: config.readOnly))
+    }
+
+    /// The first request `ask(prompt)` would send, built the same way and
+    /// sent nowhere. Nothing is persisted.
+    ///
+    /// `aro ask --dump-request` prints it, which is how the prompt the model
+    /// is actually served can be compared with the one it was trained on
+    /// (GitLab #920) and how the first-turn prefix is measured (GitLab #937)
+    /// without loading a model.
+    public func firstRequest(for prompt: String) async throws -> LMChatRequest {
+        var context = try contextStore.load() ?? AskContext(model: config.model)
+        context.messages.append(AskMessage(role: "user", content: prompt))
+        let tools = await toolScope(for: prompt).attached.map(\.toolDefinition)
+        return LMChatRequest(
+            model: config.model,
+            messages: await requestMessages(from: context.messages),
+            tools: tools.isEmpty ? nil : tools,
+            temperature: config.temperature,
+            stream: false,
+            topP: config.topP,
+            topK: config.topK
+        )
     }
 
     // MARK: - Chat loop (post-inference tool-calling middleware)
@@ -479,9 +524,7 @@ public actor AskSession {
         try await compactIfNeeded(&context)
 
         // Which of the registered tools this request is given (#875).
-        let allTools = await registry.list()
-        let scope = ToolScope.apply(
-            to: allTools, situation: ToolScope.Situation(readOnly: config.readOnly))
+        let scope = await toolScope(for: prompt)
         let tools = scope.attached.map(\.toolDefinition)
         if let notice = ToolScope.withheldNotice(scope.withheld) {
             emitStatus(notice)
@@ -1732,7 +1775,7 @@ public actor AskSession {
             let request = LMChatRequest(
                 model: config.model,
                 messages: [
-                    LMChatRequest.Message(role: "system", content: AskContext.defaultSystemPrompt),
+                    LMChatRequest.Message(role: "system", content: systemPrompt),
                     LMChatRequest.Message(role: "user", content: handlerPrompt),
                 ],
                 tools: nil,
@@ -1850,7 +1893,7 @@ public actor AskSession {
             let request = LMChatRequest(
                 model: config.model,
                 messages: [
-                    LMChatRequest.Message(role: "system", content: AskContext.defaultSystemPrompt),
+                    LMChatRequest.Message(role: "system", content: systemPrompt),
                     LMChatRequest.Message(role: "user", content: fixPrompt),
                 ],
                 tools: nil,

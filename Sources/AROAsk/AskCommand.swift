@@ -87,6 +87,9 @@ public struct AskCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Where to look for .context.repairs.jsonl when exporting (default: the current directory, plus one level of subdirectories).")
     public var exportFrom: String?
 
+    @Flag(name: .long, help: "Print the first request this prompt would send — messages and tool schemas, as JSON — and exit without loading a model.")
+    public var dumpRequest: Bool = false
+
     public func run() async throws {
         // Backends read ARO_ASK_VERBOSE from the environment to decide
         // whether to surface model-load and runner output. The flag is
@@ -100,6 +103,11 @@ public struct AskCommand: AsyncParsableCommand {
         // absurd (GitLab #800).
         if let destination = exportTraining {
             try runExportTraining(destination: destination, cwd: cwd)
+            return
+        }
+
+        if dumpRequest {
+            try await runDumpRequest(cwd: cwd)
             return
         }
 
@@ -132,6 +140,23 @@ public struct AskCommand: AsyncParsableCommand {
             FileHandle.standardError.write(
                 Data("\n\(await session.statisticsSummary())\n".utf8))
         }
+    }
+
+    // MARK: - Request dump (#920, #937)
+
+    /// The exact first request, for comparing the served prompt with the
+    /// trained one and for counting the first-turn prefix. Registers the
+    /// tools (and the MCP bridges, unless `--no-mcp`) but loads no model.
+    private func runDumpRequest(cwd: URL) async throws {
+        let session = AskSession(config: sessionConfig(cwd: cwd))
+        try await session.prepareRegistryOnly()
+        let text = prompt.joined(separator: " ")
+        let request = try await session.firstRequest(
+            for: noThink ? "/no_think \(text)" : text)
+        await session.shutdown()
+        let encoder = OpenAIClient.encoder()
+        encoder.outputFormatting.insert(.prettyPrinted)
+        print(String(decoding: try encoder.encode(request), as: UTF8.self))
     }
 
     // MARK: - Training export (#800)

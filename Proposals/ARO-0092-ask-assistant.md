@@ -50,6 +50,10 @@ aro ask /docs ./MyApp
 | `--verbose` | Print backend chatter and the raw output, `<think>` blocks included |
 | `--no-think` | Disable the model's thinking mode for this turn |
 | `--file <path>` | Treat this file as "the open file"; its content is injected into every request |
+| `--read-only` | Withhold the tools that write or execute; the model explains the change instead |
+| `--stats` | After the answer, print what the run cost and what the harness corrected (stderr) |
+| `--dump-request` | Print the first request the prompt would send — messages and tool schemas, as JSON — and exit without loading a model |
+| `--export-training <dir>` | Export `.context.repairs.jsonl` as training seeds (§5.1) |
 
 In the REPL, `/file <path>` changes the focused file and `/clean` discards the
 conversation.
@@ -98,6 +102,27 @@ summarised — and if it still does not fit the request is refused with the
 numbers and a suggestion to `/clean`. A request is never sent without a
 ceiling. The native MLX backend enforces the window itself on the exact token
 count; `llama-server` is started with it as `--ctx-size`.
+
+### 2.2 The system prompt
+
+There is one system prompt: the one the model is trained on,
+`build_system_prompt()` in `Train/lib/config.py`, generated from the action and
+qualifier catalogues. It is resolved once per session, in this order:
+
+1. `$ARO_SYSTEM_PROMPT_FILE`;
+2. `aro_system_prompt.txt` in the working directory (a project override);
+3. `aro_system_prompt.txt` bundled in the model's own cache directory
+   (`~/.cache/aro/ask/<org>--<name>/`, or `$HF_HOME`), and then in a
+   HuggingFace hub snapshot — in both cases only when the `model_manifest.json`
+   beside it records the file's hash as `system_prompt_hash`;
+4. the training prompt compiled into the CLI (`TrainedSystemPrompt.swift`,
+   written from the generator by `Train/scripts/sync_served_prompt.py`).
+
+A release bundles the prompt and the manifest with the weights and is refused
+when the two disagree. The resolved prompt is sent byte for byte as the first
+message of every request, including `/fix` and a conversation resumed from an
+older `.context`; nothing is appended to it. The list of attached tools is the
+template's own tools block. A `--read-only` notice is a separate system message.
 
 ## 3. Tools
 

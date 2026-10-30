@@ -55,19 +55,30 @@ public actor ModelManager {
     private let cacheDir: URL
     private let manifest: ModelManifest
 
-    public init() throws {
-        // Cache in ~/.cache/aro/ask/ (respects HF_HOME)
+    /// Where models are cached: `~/.cache/aro/ask/`, or `$HF_HOME` when set.
+    ///
+    /// Static so the prompt resolver can find a model's bundled files without
+    /// an actor hop (GitLab #920): it used to look in the HuggingFace hub
+    /// layout, where nothing this manager downloads ever lands.
+    public static func defaultCacheDirectory() -> URL {
         let env = ProcessInfo.processInfo.environment
-        let base: URL
-        if let hfHome = env["HF_HOME"] {
-            base = URL(fileURLWithPath: hfHome)
-        } else {
-            base = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".cache")
-                .appendingPathComponent("aro")
-                .appendingPathComponent("ask")
+        if let hfHome = env["HF_HOME"], !hfHome.isEmpty {
+            return URL(fileURLWithPath: hfHome)
         }
-        self.cacheDir = base
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache")
+            .appendingPathComponent("aro")
+            .appendingPathComponent("ask")
+    }
+
+    /// The directory a model is (or would be) downloaded into.
+    public static func modelDirectory(for modelId: String,
+                                      in cacheDir: URL = defaultCacheDirectory()) -> URL {
+        cacheDir.appendingPathComponent(modelId.replacingOccurrences(of: "/", with: "--"))
+    }
+
+    public init() throws {
+        self.cacheDir = Self.defaultCacheDirectory()
         try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
 
         let data = Data(embeddedModelManifestJSON.utf8)
@@ -88,8 +99,7 @@ public actor ModelManager {
     }
 
     public func modelDirectory(for modelId: String) -> URL {
-        let sanitized = modelId.replacingOccurrences(of: "/", with: "--")
-        return cacheDir.appendingPathComponent(sanitized)
+        Self.modelDirectory(for: modelId, in: cacheDir)
     }
 
     /// Check if a model is already downloaded.
