@@ -185,12 +185,21 @@ STAGES = {
                 'models:material/fused', 'models:distill/student/fused',
                 'models:dpo', 'models:iterative', 'models:finetune',
                 'work:05_dataset/stats.json', _KB, 'pairs:*',
-                'train:data/eval/eval_prompts.json', 'aro'),
-        outputs=('release:aro-coder-6bit', 'release:release_state.json')),
+                'train:data/eval/eval_prompts.json', 'aro',
+                # the functional benchmark the gate grades (GitLab #932)
+                'train:data/eval/functional',
+                # DWQ calibrates on these rows when RELEASE_QUANT asks for it
+                'work:05_dataset/valid.jsonl',
+                # which suite, which format, whether the served path or the
+                # GGUF step runs (GitLab #931, #938, #940)
+                'env:ARO_GATE_SUITE', 'env:ARO_RELEASE_QUANT',
+                'env:ARO_SERVED_EVAL_MODE', 'env:ARO_SKIP_GGUF'),
+        outputs=('release:aro-coder-6bit', 'release:release_state.json',
+                 'release:aro-coder-gguf?')),
     # Validates what is on the Hub, which another machine may have replaced
     # since; a cached result would vouch for a model it never downloaded.
     '26_post_release_validation': _io(
-        inputs=('release:aro-coder-6bit', 'aro'),
+        inputs=('release:aro-coder-6bit', 'aro', 'train:data/eval/functional'),
         outputs=('release:eval/last-run.json',),
         cacheable=False,
         uncacheable_reason='validates the published model, which can change remotely'),

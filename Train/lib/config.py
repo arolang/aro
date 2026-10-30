@@ -464,6 +464,18 @@ HPARAMS = {
                                 # genuinely run past 4096, and truncating one
                                 # mid-turn teaches a conversation that stops.
     }),
+
+    # Speculative-decoding draft (GitLab #939, scripts/draft_model.py, optional
+    # and off by default): Qwen3-0.6B LoRA-tuned on the student's own mixture.
+    # The student's values, except the rate: a 0.6B base moves further per
+    # step than an 8B, so it takes the boosters' 1e-5, not the student's 2e-5.
+    'draft': dict(_SHARED, **{
+        'lora_layers':   16,
+        'learning_rate': 1e-5,
+        'batch_size':    4,     # 0.6B: four rows fit where the 8B fits one
+        'grad_accum':    4,     # effective 16, the student's
+        'iters':         1000,
+    }),
 }
 
 
@@ -491,19 +503,8 @@ def hparams_record(stage, **overrides):
     return row
 
 
-# The speculative-decoding draft (GitLab #939, scripts/draft_model.py): a
-# Qwen3-0.6B — the 8B student's tokenizer, which a draft must share — LoRA-tuned
-# on the student's own mixture. Optional and off by default. Its row sits apart
-# from the table above because no notebook trains it; the values are the
-# student's, except the rate: a 0.6B base moves further per step than an 8B,
-# so it takes the boosters' 1e-5 rather than the student's 2e-5.
-HPARAMS['draft'] = dict(_SHARED, **{
-    'lora_layers':   16,
-    'learning_rate': 1e-5,
-    'batch_size':    4,      # 0.6B: four rows fit where the 8B fits one
-    'grad_accum':    4,      # effective 16, the student's
-    'iters':         1000,
-})
+# The base of the speculative-decoding draft (HPARAMS['draft'], GitLab #939):
+# Qwen3-0.6B, because a draft must share the 8B student's tokenizer.
 DRAFT_BASE_MODEL_ID = 'mlx-community/Qwen3-0.6B-bf16'
 
 # How NB27 quantizes the release (GitLab #938). A name from
