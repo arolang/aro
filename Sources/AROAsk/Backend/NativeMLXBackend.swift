@@ -132,6 +132,15 @@ public actor NativeMLXBackend: LMBackend {
     private let modelDirectory: URL
 
     private var container: ModelContainer?
+    /// The model's context window (GitLab #941). Nothing else enforces it
+    /// here: there is no server to refuse an oversized prompt, so MLX would
+    /// otherwise attend past the length the model was trained for and
+    /// degrade without saying so.
+    private var contextWindow: Int?
+
+    public func setContextWindow(_ tokens: Int) async {
+        if tokens > 0 { contextWindow = tokens }
+    }
 
     public init(modelIdentifier: String, modelDirectory: URL) {
         self.modelIdentifier = modelIdentifier
@@ -194,8 +203,9 @@ public actor NativeMLXBackend: LMBackend {
             topP: Float(request.topP ?? SamplingDefaults.aroCoding.topP)
         )
         genParams.topK = request.topK ?? SamplingDefaults.aroCoding.topK
-        genParams.maxTokens = request.maxTokens ?? 16384
-        let parameters = genParams
+        let requestedMaxTokens = request.maxTokens ?? 16384
+        let window = contextWindow
+        let baseParameters = genParams
 
         let outcome = try await container.perform { context in
             let bridge = context.tokenizer as? TokenizerBridge
@@ -203,6 +213,21 @@ public actor NativeMLXBackend: LMBackend {
                 toolDefinitions, preRendered: bridge?.toolsArePreRendered ?? false)
             let promptTokens = try context.tokenizer.applyChatTemplate(
                 messages: messages, tools: tools, additionalContext: nil)
+
+            // The window, enforced on the exact count (GitLab #941): the
+            // answer gets what is left and not a token more, and a prompt
+            // that leaves nothing is an error rather than a generation past
+            // the window.
+            var parameters = baseParameters
+            parameters.maxTokens = requestedMaxTokens
+            if let window {
+                let room = window - promptTokens.count
+                guard room > 0 else {
+                    throw LMBackendError.contextOverflow(promptTokens: promptTokens.count,
+                                                         window: window)
+                }
+                parameters.maxTokens = min(requestedMaxTokens, room)
+            }
 
             let input = LMInput(tokens: MLXArray(promptTokens.map { Int32($0) }))
             let iterator = try TokenIterator(

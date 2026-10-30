@@ -184,10 +184,19 @@ public protocol LMBackend: Sendable {
     /// reads. Backends that cannot count return `nil` and the budget keeps
     /// using its estimate, so this is additive.
     func usageOfLastChat() async -> LMUsage?
+
+    /// The model's context window, from the model manifest (GitLab #941).
+    ///
+    /// Called before `start()`. A backend that renders the prompt itself
+    /// enforces it — the window is a property of the model, not of a
+    /// server that happens to check it — and one that starts a server
+    /// starts it with this size.
+    func setContextWindow(_ tokens: Int) async
 }
 
 public extension LMBackend {
     func usageOfLastChat() async -> LMUsage? { nil }
+    func setContextWindow(_ tokens: Int) async {}
 }
 
 public enum LMBackendError: Error, CustomStringConvertible {
@@ -196,6 +205,8 @@ public enum LMBackendError: Error, CustomStringConvertible {
     case httpError(Int, String)
     case invalidResponse(String)
     case notStarted
+    /// The rendered prompt leaves no room for an answer (GitLab #941).
+    case contextOverflow(promptTokens: Int, window: Int)
 
     public var description: String {
         switch self {
@@ -229,6 +240,9 @@ public enum LMBackendError: Error, CustomStringConvertible {
             return "Invalid LM backend response: \(msg)"
         case .notStarted:
             return "LM backend was used before start() was called"
+        case .contextOverflow(let prompt, let window):
+            return "The prompt is \(prompt) tokens and the model's window is \(window): "
+                 + "there is no room left for an answer"
         }
     }
 }

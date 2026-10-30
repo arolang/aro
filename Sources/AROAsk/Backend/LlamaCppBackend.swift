@@ -16,6 +16,12 @@ public actor LlamaCppBackend: LMBackend {
     private let port: Int
     private var process: Process?
     private var client: OpenAIClient?
+    /// `--ctx-size`, from the model manifest (GitLab #941).
+    private var contextWindow = 8192
+
+    public func setContextWindow(_ tokens: Int) async {
+        if tokens > 0 { contextWindow = tokens }
+    }
 
     public init(
         modelIdentifier: String,
@@ -43,7 +49,7 @@ public actor LlamaCppBackend: LMBackend {
             "--model", modelPath.path,
             "--host", "127.0.0.1",
             "--port", String(port),
-            "--ctx-size", "8192",
+            "--ctx-size", String(contextWindow),
             "--jinja",
         ]
         if ProcessInfo.processInfo.environment["ARO_ASK_VERBOSE"] == nil {

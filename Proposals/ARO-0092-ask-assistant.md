@@ -83,6 +83,22 @@ byte for byte:
 `ChatTemplateParityTests` holds the MLX rendering of a multi-round conversation
 to a reference produced by jinja2.
 
+### 2.1 The context window
+
+The model manifest states the context window (8 192 tokens for
+`aro-coder-6bit`). Every request — the answer, each corrective retry, each
+self-repair attempt, the compaction summary, `/fix` — is sent with a
+`max_tokens` ceiling equal to what the window has left after the prompt, capped
+at 16 384. The prompt is priced as sent, tool schemas included: from the last
+exact count the backend reported, plus an estimate for what was added since.
+
+When less than 512 tokens would be left, the conversation is shrunk first —
+earlier tool results are elided down to their paths, then older turns are
+summarised — and if it still does not fit the request is refused with the
+numbers and a suggestion to `/clean`. A request is never sent without a
+ceiling. The native MLX backend enforces the window itself on the exact token
+count; `llama-server` is started with it as `--ctx-size`.
+
 ## 3. Tools
 
 The model acts through a fixed registry (`Sources/AROAsk/Tools`), not through

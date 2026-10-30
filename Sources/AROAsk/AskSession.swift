@@ -179,9 +179,10 @@ public actor AskSession {
             modelIdentifier: config.model,
             modelPath: modelFile
         )
+        self.contextLength = entry.contextLength ?? 8192
+        await selected.setContextWindow(contextLength)
         try await selected.start()
         self.backend = selected
-        self.contextLength = entry.contextLength ?? 8192
         await budget.setWindow(contextLength)
     }
 
@@ -239,6 +240,7 @@ public actor AskSession {
     func installBackend(_ backend: any LMBackend, contextLength: Int = 8192) async {
         self.backend = backend
         self.contextLength = contextLength
+        await backend.setContextWindow(contextLength)
         await budget.setWindow(contextLength)
     }
 
@@ -484,6 +486,9 @@ public actor AskSession {
         if let notice = ToolScope.withheldNotice(scope.withheld) {
             emitStatus(notice)
         }
+        // The schemas ride along in every request; the budget prices them
+        // in from round one (GitLab #941).
+        await budget.setOverhead(characters: TokenBudget.toolCharacters(tools))
 
         // Per-tool failure tracking + session-wide failure ceiling.
         // A flaky or broken tool would otherwise drive the model into
@@ -544,13 +549,6 @@ public actor AskSession {
                 }
             }
 
-            // What is left for the answer after the prompt (GitLab #869).
-            // nil means "even the floor does not fit" — the compaction above
-            // has already had its turn, so the honest thing is to let the
-            // backend's own default stand and let it say what it says.
-            let allowance = await budget.outputAllowance(
-                for: context.messages, requested: Self.requestedOutputTokens)
-
             // A lookup this turn owes and has not made (GitLab #873). Named
             // in `tool_choice`, which takes the third option away: the model
             // may not answer instead of calling it. Only a *confirmed*
@@ -571,17 +569,23 @@ public actor AskSession {
                 emitStatus("requiring \(forced.preferred) — \(forced.reason)")
             }
 
-            let request = LMChatRequest(
+            var request = LMChatRequest(
                 model: config.model,
                 messages: await requestMessages(from: context.messages),
                 tools: tools.isEmpty ? nil : tools,
                 temperature: config.temperature,
                 stream: false,
-                maxTokens: allowance,
                 topP: config.topP,
                 topK: config.topK,
                 forcedToolCall: forced?.preferred
             )
+            // What is left for the answer after the prompt, counted on the
+            // request as it will be sent, tool schemas included (GitLab
+            // #869, #941). When not even the floor is left, the conversation
+            // is shrunk — tool results first, then a summary — and when that
+            // is not enough the request is refused with a reason. It is never
+            // sent without a ceiling.
+            request = try await fitToWindow(request, context: &context)
             var reply = try await backend.chat(request: request)
 
             // What that request actually cost, from whoever counted it
@@ -590,7 +594,7 @@ public actor AskSession {
             // backend that does neither returns nil and the estimate stands.
             await budget.observe(
                 usage: await backend.usageOfLastChat(),
-                promptCharacters: TokenBudget.characters(in: context.messages))
+                promptCharacters: TokenBudget.characters(in: request))
 
             // Verbose mode: dump the raw model output (including `<think>`)
             // to stderr so the user can see what the model was reasoning
@@ -619,6 +623,7 @@ public actor AskSession {
             // followed by four good paragraphs is an answer with a preamble,
             // and regenerating it costs the reader the wait and gains
             // nothing (GitLab #872).
+            retries: do {
             if stripped.truncatedDuringThinking
                 && stripped.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && (reply.toolCalls ?? []).isEmpty
@@ -636,7 +641,7 @@ public actor AskSession {
                         )
                     }
                 }
-                let retryRequest = LMChatRequest(
+                let retryRequestUnsized = LMChatRequest(
                     model: config.model,
                     messages: await requestMessages(from: retryMessages),
                     tools: tools.isEmpty ? nil : tools,
@@ -645,6 +650,12 @@ public actor AskSession {
                     topP: config.topP,
                     topK: config.topK
                 )
+                // A retry the window cannot take is skipped, not sent
+                // uncapped (GitLab #941); the reply in hand stands.
+                guard let retryRequest = await sized(retryRequestUnsized) else {
+                    emitStatus("context window is full — not retrying")
+                    break retries
+                }
                 let retryReply = try await backend.chat(request: retryRequest)
                 if Self.isVerbose, let raw = retryReply.content, !raw.isEmpty {
                     FileHandle.standardError.write(Data(
@@ -692,7 +703,7 @@ public actor AskSession {
                         content: "/no_think " + directivePrefix + base
                     )
                 }
-                let directiveRequest = LMChatRequest(
+                let directiveRequestUnsized = LMChatRequest(
                     model: config.model,
                     messages: await requestMessages(from: directiveMessages),
                     tools: tools.isEmpty ? nil : tools,
@@ -701,6 +712,12 @@ public actor AskSession {
                     topP: config.topP,
                     topK: config.topK
                 )
+                // A retry the window cannot take is skipped, not sent
+                // uncapped (GitLab #941); the reply in hand stands.
+                guard let directiveRequest = await sized(directiveRequestUnsized) else {
+                    emitStatus("context window is full — not retrying")
+                    break retries
+                }
                 let directiveReply = try await backend.chat(request: directiveRequest)
                 if Self.isVerbose, let raw = directiveReply.content, !raw.isEmpty {
                     FileHandle.standardError.write(Data(
@@ -748,7 +765,7 @@ public actor AskSession {
                     protocol so it actually executes, then use its result to answer.
                     """
                 ))
-                let nudgeRequest = LMChatRequest(
+                let nudgeRequestUnsized = LMChatRequest(
                     model: config.model,
                     messages: await requestMessages(from: nudgeMessages),
                     tools: tools.isEmpty ? nil : tools,
@@ -757,6 +774,12 @@ public actor AskSession {
                     topP: config.topP,
                     topK: config.topK
                 )
+                // A retry the window cannot take is skipped, not sent
+                // uncapped (GitLab #941); the reply in hand stands.
+                guard let nudgeRequest = await sized(nudgeRequestUnsized) else {
+                    emitStatus("context window is full — not retrying")
+                    break retries
+                }
                 let nudgeReply = try await backend.chat(request: nudgeRequest)
                 if Self.isVerbose, let raw = nudgeReply.content, !raw.isEmpty {
                     FileHandle.standardError.write(Data(
@@ -774,6 +797,8 @@ public actor AskSession {
                     reply = nudgeReply
                     stripped = nudgeStripped
                 }
+            }
+
             }
 
             if stripped.truncatedDuringThinking {
@@ -1308,7 +1333,7 @@ public actor AskSession {
             let temp = min(1.5, config.temperature + Self.repairTempOffsets[attempt - 1])
             await tally.recordRepair("aro-check")
 
-            let request = LMChatRequest(
+            let unsized = LMChatRequest(
                 model: config.model,
                 messages: await requestMessages(from: context.messages),
                 tools: tools.isEmpty ? nil : tools,
@@ -1317,6 +1342,10 @@ public actor AskSession {
                 topP: SamplingDefaults.aroCoding.topP,
                 topK: SamplingDefaults.aroCoding.topK
             )
+            guard let request = await sized(unsized) else {
+                emitStatus("context window is full — returning the last output unrepaired")
+                break
+            }
             let reply = try await backend.chat(request: request)
             let repairStripped = stripThinking(reply.content ?? "").text
             // Never overwrite currentText with empty content — if the
@@ -1404,6 +1433,53 @@ public actor AskSession {
         }
     }
 
+    // MARK: - Fitting a request into the window (GitLab #941)
+
+    /// The request with its output ceiling set, or nil when the window
+    /// cannot take even the floor.
+    private func sized(_ request: LMChatRequest,
+                       requested: Int = AskSession.requestedOutputTokens) async -> LMChatRequest? {
+        guard case .fits(let maxTokens) = await budget.allowance(
+            for: request, requested: request.maxTokens.map { min($0, requested) } ?? requested)
+        else { return nil }
+        var out = request
+        out.maxTokens = maxTokens
+        return out
+    }
+
+    /// The main request, made to fit: sized as it is, or after shrinking the
+    /// conversation, or refused with the numbers.
+    private func fitToWindow(_ request: LMChatRequest,
+                             context: inout AskContext) async throws -> LMChatRequest {
+        if let fitted = await sized(request) { return fitted }
+
+        // Cheap and lossless first: elide old tool results down to their
+        // provenance (#868) until the floor fits again.
+        let ratio = await budget.charsPerToken
+        let overhead = await budget.overheadCharacters
+        let target = contextLength - TokenBudget.safetyMargin - 512
+        let report = ToolResultCompactor.compactUntilFits(&context.messages, fits: { msgs in
+            TokenBudget.tokens(in: msgs, charsPerToken: ratio)
+                + Int(Double(overhead) / ratio) < target
+        })
+        if report.didAnything {
+            await tally.record(compacted: report.compacted)
+            emitStatus("context window is full — elided \(report.compacted) earlier tool result(s)")
+        }
+        var retry = request
+        retry.messages = await requestMessages(from: context.messages)
+        if let fitted = await sized(retry) { return fitted }
+
+        // Then the lossy step: summarise older turns.
+        try await compactIfNeeded(&context, force: true)
+        retry.messages = await requestMessages(from: context.messages)
+        if let fitted = await sized(retry) { return fitted }
+
+        throw AskSessionError.contextFull(
+            promptTokens: await budget.promptTokens(forCharacters: TokenBudget.characters(in: retry)),
+            window: contextLength)
+    }
+
     // MARK: - Auto context compaction
 
     /// Rough token estimate: ~4 characters per token, which is conservative
@@ -1425,11 +1501,11 @@ public actor AskSession {
     /// When the conversation exceeds 70% of the context window, summarize
     /// older turns into a single message so the model stays sharp.
     /// Keeps: system prompt (index 0), summary, and the most recent turns.
-    private func compactIfNeeded(_ context: inout AskContext) async throws {
+    private func compactIfNeeded(_ context: inout AskContext, force: Bool = false) async throws {
         guard let backend = backend else { return }
         let tokens = await estimateTokens(context.messages)
         let threshold = contextLength * 70 / 100
-        guard tokens > threshold else { return }
+        guard force || tokens > threshold else { return }
 
         // Keep the system prompt and the last few messages (recent context).
         // Everything in between gets summarized.
@@ -1467,7 +1543,8 @@ public actor AskSession {
             topK: SamplingDefaults.aroCoding.topK
         )
 
-        let summaryReply = try await backend.chat(request: summaryRequest)
+        guard let sizedSummary = await sized(summaryRequest, requested: 1024) else { return }
+        let summaryReply = try await backend.chat(request: sizedSummary)
         let summary = summaryReply.content ?? "(summary unavailable)"
 
         emitStatus("Context compacted: \(toSummarize.count) messages → summary")
@@ -1665,7 +1742,8 @@ public actor AskSession {
                 topK: SamplingDefaults.aroCoding.topK
             )
 
-            guard let reply = try? await backend.chat(request: request),
+            guard let fitted = await sized(request),
+                  let reply = try? await backend.chat(request: fitted),
                   let handler = extractAroBlocks(reply.content ?? "").first?
                     .trimmingCharacters(in: .whitespacesAndNewlines),
                   !handler.isEmpty
@@ -1787,7 +1865,13 @@ public actor AskSession {
                 topK: SamplingDefaults.aroCoding.topK
             )
 
-            let reply = try await backend.chat(request: request)
+            guard let fitted = await sized(request) else {
+                throw AskSessionError.contextFull(
+                    promptTokens: await budget.promptTokens(
+                        forCharacters: TokenBudget.characters(in: request)),
+                    window: contextLength)
+            }
+            let reply = try await backend.chat(request: fitted)
             let output = reply.content ?? ""
 
             // Parse fixed files from output
@@ -2152,5 +2236,21 @@ extension AskMessage {
             toolCallId: toolCallId,
             toolCalls: toolCallsValue
         )
+    }
+}
+
+/// Failures of the session itself, as opposed to a backend's or a tool's.
+public enum AskSessionError: Error, CustomStringConvertible {
+    /// The prompt leaves no room for an answer, even after compaction
+    /// (GitLab #941).
+    case contextFull(promptTokens: Int, window: Int)
+
+    public var description: String {
+        switch self {
+        case .contextFull(let prompt, let window):
+            return "The conversation no longer fits the model's \(window)-token context window "
+                 + "(about \(prompt) tokens before the answer, even after compaction). "
+                 + "Start a new conversation with /clean, or ask with fewer files open."
+        }
     }
 }
