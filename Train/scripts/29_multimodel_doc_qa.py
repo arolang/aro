@@ -180,7 +180,10 @@ def split_sections(text: str) -> list[tuple[str, str]]:
 # ── generation ───────────────────────────────────────────────────────────────
 
 def load_model(model_id: str):
-    from mlx_lm import load
+    # gen_cache.load registers the model's identity, so every call below
+    # is cached and a 26–44 h sweep resumes from what it already has
+    # (GitLab #943).
+    from gen_cache import load
     source = resolve_model(model_id)
     if source != model_id:
         print(f'loading {model_id} (local copy: {source}) ...')
@@ -194,8 +197,7 @@ def load_model(model_id: str):
 
 
 def generate_pairs(model, tokenizer, title: str, body: str) -> list[dict]:
-    from mlx_lm import generate
-    from mlx_lm.sample_utils import make_sampler
+    from gen_cache import generate, make_sampler
 
     prompt = GEN_PROMPT.replace('{title}', title).replace('{body}', body)
     messages = [{'role': 'user', 'content': prompt}]
