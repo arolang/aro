@@ -66,6 +66,23 @@ Inference is delegated to a local runner speaking an OpenAI-compatible
 The model is fetched on first run and cached. `aro ask` is not available on
 Windows (GitLab #701).
 
+Every backend renders the same prompt from the same conversation. The native
+MLX backend renders it in-process through the model's `chat_template.jinja`;
+the others send OpenAI JSON and the server renders it. So that the two agree
+byte for byte:
+
+- an assistant turn carries its `tool_calls`, with the arguments as the string
+  the model generated, and the template re-renders them as `<tool_call>`
+  blocks; tool results are `role: tool`;
+- tool schemas are serialised the way Python's `json.dumps(…, sort_keys=True,
+  ensure_ascii=False)` writes them, on MLX by the backend and on the wire by a
+  key-sorted encoder;
+- generation is read token by token, so a `<tool_call>` span always reaches the
+  call parser.
+
+`ChatTemplateParityTests` holds the MLX rendering of a multi-round conversation
+to a reference produced by jinja2.
+
 ## 3. Tools
 
 The model acts through a fixed registry (`Sources/AROAsk/Tools`), not through

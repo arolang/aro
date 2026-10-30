@@ -13,6 +13,7 @@
 
 import Foundation
 import Darwin
+import MLX
 import MLXLLM
 import MLXLMCommon
 import Tokenizers
@@ -51,36 +52,35 @@ private struct TokenizerBridge: MLXLMCommon.Tokenizer, @unchecked Sendable {
     /// falling back to the standard Qwen/ChatML format.
     var chatTemplateOverride: String?
 
+    /// Whether the template reads pre-rendered tool schemas (GitLab #921);
+    /// see `ChatTemplateMessages.patchTemplate`.
+    var toolsArePreRendered = false
+
     func applyChatTemplate(
         messages: [[String: any Sendable]],
         tools: [[String: any Sendable]]?,
         additionalContext: [String: any Sendable]?
     ) throws -> [Int] {
-        let stringMessages: [[String: String]] = messages.map { msg in
-            var result: [String: String] = [:]
-            for (k, v) in msg { result[k] = "\(v)" }
-            return result
-        }
-        // swift-transformers 1.3+ types `tools:` as `[ToolSpec]?` where
-        // `ToolSpec == [String: any Sendable]` — pass the input as-is.
-        let anyTools: [[String: any Sendable]]? = tools
-
-        // Try with the model's built-in template first
+        // Passed through as dictionaries. They used to be flattened to
+        // `[String: String]` with `"\(v)"`, which turned an assistant's
+        // `tool_calls` array into its Swift description — one more reason
+        // the calls never reached the template (GitLab #921).
         do {
             return try upstream.applyChatTemplate(
-                messages: stringMessages,
+                messages: messages,
                 chatTemplate: chatTemplateOverride.map { .literal($0) },
                 addGenerationPrompt: true,
                 truncation: false,
                 maxLength: nil,
-                tools: anyTools
+                tools: tools,
+                additionalContext: additionalContext
             )
         } catch {
             // If no chat template, fall back to ChatML format and encode manually
             var prompt = ""
-            for msg in stringMessages {
-                let role = msg["role"] ?? "user"
-                let content = msg["content"] ?? ""
+            for msg in messages {
+                let role = (msg["role"] as? String) ?? "user"
+                let content = (msg["content"] as? String) ?? ""
                 prompt += "<|im_start|>\(role)\n\(content)<|im_end|>\n"
             }
             prompt += "<|im_start|>assistant\n"
@@ -113,7 +113,11 @@ private struct HFTokenizerLoader: TokenizerLoader, Sendable {
         }
 
         var bridge = TokenizerBridge(hfTokenizer)
-        bridge.chatTemplateOverride = chatTemplate
+        if let template = chatTemplate {
+            let patched = ChatTemplateMessages.patchTemplate(template)
+            bridge.chatTemplateOverride = patched.template
+            bridge.toolsArePreRendered = patched.patched
+        }
         return bridge
     }
 }
@@ -171,79 +175,62 @@ public actor NativeMLXBackend: LMBackend {
     public func chat(request: LMChatRequest) async throws -> LMChatResponse.Choice.Message {
         guard let container else { throw LMBackendError.notStarted }
 
-        // Convert messages to Chat.Message format
-        let chatMessages: [Chat.Message] = request.messages.compactMap { msg in
-            switch msg.role {
-            case "system":    return .system(msg.content ?? "")
-            case "user":      return .user(msg.content ?? "")
-            case "assistant": return .assistant(msg.content ?? "")
-            case "tool":      return .tool(msg.content ?? "")
-            default:          return .user(msg.content ?? "")
-            }
-        }
-
-        // Convert tool definitions to MLXLMCommon.ToolSpec format
-        // ToolSpec is [String: any Sendable] — an OpenAI-style function spec dict
-        let tools: [MLXLMCommon.ToolSpec]? = request.tools?.map { def in
-            [
-                "type": "function" as any Sendable,
-                "function": [
-                    "name": def.function.name,
-                    "description": def.function.description,
-                    "parameters": convertToDict(def.function.parameters),
-                ] as [String: any Sendable] as any Sendable,
-            ] as MLXLMCommon.ToolSpec
-        }
+        // The history as the template should see it, tool calls included
+        // (GitLab #921). Built here, outside the model's isolation, because
+        // it is plain data.
+        let messages = ChatTemplateMessages.dictionaries(from: request.messages)
+        let toolDefinitions = request.tools ?? []
 
         // Build generation parameters.
         //
         // Qwen3-Coder runs in "thinking mode" by default: it emits a
         // `<think>...</think>` block of internal reasoning, then the actual
         // answer (or tool call). Code-gen prompts with tools attached can
-        // easily burn 2-4k tokens just thinking, and our system prompt +
-        // tool schemas already consume ~3k of the prompt budget. 4096 was
-        // not enough headroom and the model frequently got cut off mid-
-        // `<think>` with no visible output. Qwen3-Coder's context window
-        // is 32k+, so 16k of output budget is safe.
-        // From the caller where it said, from the shared defaults otherwise
-        // (GitLab #877) — so the three backends stop decoding differently.
+        // easily burn 2-4k tokens just thinking. From the caller where it
+        // said, from the shared defaults otherwise (GitLab #877) — so the
+        // three backends stop decoding differently.
         var genParams = GenerateParameters(
             temperature: Float(request.temperature ?? SamplingDefaults.aroCoding.temperature),
             topP: Float(request.topP ?? SamplingDefaults.aroCoding.topP)
         )
         genParams.topK = request.topK ?? SamplingDefaults.aroCoding.topK
-        // The caller's reservation where it set one (GitLab #869), which is
-        // how a prompt near the window still gets an answer instead of an
-        // overflow; 16 384 otherwise, for the reason above.
         genParams.maxTokens = request.maxTokens ?? 16384
+        let parameters = genParams
 
-        // Prepare input with chat template and tools
-        let userInput = UserInput(
-            prompt: .chat(chatMessages),
-            tools: tools
-        )
+        let outcome = try await container.perform { context in
+            let bridge = context.tokenizer as? TokenizerBridge
+            let tools = toolDefinitions.isEmpty ? nil : ChatTemplateMessages.toolSpecs(
+                toolDefinitions, preRendered: bridge?.toolsArePreRendered ?? false)
+            let promptTokens = try context.tokenizer.applyChatTemplate(
+                messages: messages, tools: tools, additionalContext: nil)
 
-        // Prepare input (applies chat template) then generate
-        let lmInput = try await container.prepare(input: userInput)
+            let input = LMInput(tokens: MLXArray(promptTokens.map { Int32($0) }))
+            let iterator = try TokenIterator(
+                input: input, model: context.model, parameters: parameters)
 
-        // The exact prompt length, from the tokenizer that is about to read
-        // it (GitLab #870). Every other backend has to ask a server for this
-        // number or guess at it; here the tokens are already in hand, so the
-        // budget gets a measurement rather than an estimate.
-        let promptTokens = lmInput.text.tokens.size
-        let stream = try await container.generate(
-            input: lmInput,
-            parameters: genParams
-        )
-        var accumulated = ""
-        for try await generation in stream {
-            switch generation {
-            case .chunk(let text):
-                accumulated += text
-            default:
-                break
+            // Token by token rather than through `generate`'s text stream.
+            // That stream runs MLXLMCommon's own tool-call processor, which
+            // removes a `<tool_call>` span from the text and reports it as a
+            // separate event — an event this backend never read, so a call
+            // the model made could vanish before `parseToolCalls` saw it.
+            var stopTokens = context.configuration.eosTokenIds
+            if let eos = context.tokenizer.eosTokenId { stopTokens.insert(eos) }
+            for token in context.configuration.extraEOSTokens {
+                if let id = context.tokenizer.convertTokenToId(token) { stopTokens.insert(id) }
             }
+            var generated: [Int] = []
+            for token in iterator {
+                if Task.isCancelled { break }
+                if token == context.tokenizer.unknownTokenId || stopTokens.contains(token) { break }
+                generated.append(token)
+            }
+            Stream().synchronize()
+            let text = context.tokenizer.decode(tokenIds: generated, skipSpecialTokens: false)
+            return GenerationOutcome(text: text, promptTokens: promptTokens.count,
+                                     generatedTokens: generated.count)
         }
+
+        let accumulated = outcome.text
         // The missing-space-before-`<` bug the base model bakes into ARO
         // output is normalised centrally in AskSession so every backend gets
         // the same correction — see AskSession.normalizeAROWhitespace.
@@ -260,12 +247,22 @@ public actor NativeMLXBackend: LMBackend {
         let detectedToolCalls = parseToolCalls(from: textForToolParsing)
 
         let cleanedText = stripToolCallMarkup(from: accumulated)
-        lastUsage = LMUsage(promptTokens: promptTokens)
+        // The exact prompt length, from the tokenizer that read it
+        // (GitLab #870).
+        lastUsage = LMUsage(promptTokens: outcome.promptTokens,
+                            completionTokens: outcome.generatedTokens)
         return LMChatResponse.Choice.Message(
             role: "assistant",
             content: cleanedText.isEmpty ? nil : cleanedText,
             toolCalls: detectedToolCalls.isEmpty ? nil : detectedToolCalls
         )
+    }
+
+    /// What one generation produced, carried out of the model's isolation.
+    private struct GenerationOutcome: Sendable {
+        let text: String
+        let promptTokens: Int
+        let generatedTokens: Int
     }
 
     private var lastUsage: LMUsage?
@@ -347,7 +344,11 @@ public actor NativeMLXBackend: LMBackend {
         }
 
         let arguments: String
-        if let args = obj["arguments"] {
+        if let raw = ChatTemplateMessages.rawArguments(inToolCallJSON: json) {
+            // As the model wrote it (GitLab #921): the history replays these
+            // bytes, so they should be the bytes it generated.
+            arguments = raw
+        } else if let args = obj["arguments"] {
             if let argsData = try? JSONSerialization.data(withJSONObject: args),
                let argsStr = String(data: argsData, encoding: .utf8) {
                 arguments = argsStr
@@ -389,23 +390,6 @@ public actor NativeMLXBackend: LMBackend {
             )
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    // MARK: - Schema conversion
-
-    /// Convert JSONValue to a plain [String: any Sendable] dictionary for ToolSpec.
-    private func convertToDict(_ value: JSONValue) -> any Sendable {
-        switch value {
-        case .string(let s): return s as any Sendable
-        case .number(let n): return n as any Sendable
-        case .bool(let b): return b as any Sendable
-        case .null: return NSNull() as any Sendable
-        case .array(let arr): return arr.map { convertToDict($0) } as any Sendable
-        case .object(let obj):
-            var dict: [String: any Sendable] = [:]
-            for (k, v) in obj { dict[k] = convertToDict(v) }
-            return dict as any Sendable
-        }
     }
 
     // MARK: - Metal shader library setup
