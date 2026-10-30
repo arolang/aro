@@ -144,6 +144,8 @@ public struct LMChatResponse: Codable, Sendable {
     /// The server's own token accounting for this exchange, where it
     /// reports one (GitLab #870).
     public var usage: LMUsage?
+    /// llama-server's own timings, when the server is llama.cpp (GitLab #942).
+    public var timings: LMServerTimings?
 }
 
 /// What a backend counted for one exchange.
@@ -164,6 +166,93 @@ public struct LMUsage: Codable, Sendable, Equatable {
     public init(promptTokens: Int? = nil, completionTokens: Int? = nil) {
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
+    }
+}
+
+/// What one generation cost, measured where it ran (GitLab #942).
+///
+/// Every inference change worth making — a prompt cache, streaming, a
+/// resident model, a shorter prefix — needs a number before and after, and
+/// the only latency signal there was, was the whole request's wall time.
+/// Fields a backend cannot measure are nil rather than guessed.
+public struct LMRoundTelemetry: Codable, Sendable, Equatable {
+    /// What the session sent this request for: `answer`, `retry:no-think`,
+    /// `repair`, `summary`, `fix`, … Set by the session.
+    public var kind: String?
+    /// The tool-call round within the turn, from 0. Set by the session.
+    public var round: Int?
+    public var backend: String
+    public var model: String
+    /// The model's revision, where the backend knows it (the HuggingFace
+    /// commit the model directory was downloaded at).
+    public var modelRevision: String?
+    public var promptTokens: Int?
+    /// Prompt tokens served from a prompt cache rather than prefilled.
+    public var cachedTokens: Int?
+    /// Seconds spent reading the prompt, up to the first generated token.
+    public var prefillSeconds: Double?
+    /// Request start to first generated token.
+    public var timeToFirstTokenSeconds: Double?
+    /// Request start to the first token a reader can see — after `<think>`
+    /// and `<tool_call>` spans, which are not shown (GitLab #935).
+    public var timeToFirstVisibleTokenSeconds: Double?
+    public var generatedTokens: Int?
+    public var decodeTokensPerSecond: Double?
+    /// Request start to the reply, as the session saw it.
+    public var totalSeconds: Double
+
+    enum CodingKeys: String, CodingKey {
+        case kind, round, backend, model
+        case modelRevision = "model_revision"
+        case promptTokens = "prompt_tokens"
+        case cachedTokens = "cached_tokens"
+        case prefillSeconds = "prefill_s"
+        case timeToFirstTokenSeconds = "ttft_s"
+        case timeToFirstVisibleTokenSeconds = "ttfvt_s"
+        case generatedTokens = "generated_tokens"
+        case decodeTokensPerSecond = "decode_tok_s"
+        case totalSeconds = "total_s"
+    }
+
+    public init(kind: String? = nil, round: Int? = nil, backend: String, model: String,
+                modelRevision: String? = nil, promptTokens: Int? = nil,
+                cachedTokens: Int? = nil, prefillSeconds: Double? = nil,
+                timeToFirstTokenSeconds: Double? = nil,
+                timeToFirstVisibleTokenSeconds: Double? = nil,
+                generatedTokens: Int? = nil, decodeTokensPerSecond: Double? = nil,
+                totalSeconds: Double) {
+        self.kind = kind
+        self.round = round
+        self.backend = backend
+        self.model = model
+        self.modelRevision = modelRevision
+        self.promptTokens = promptTokens
+        self.cachedTokens = cachedTokens
+        self.prefillSeconds = prefillSeconds
+        self.timeToFirstTokenSeconds = timeToFirstTokenSeconds
+        self.timeToFirstVisibleTokenSeconds = timeToFirstVisibleTokenSeconds
+        self.generatedTokens = generatedTokens
+        self.decodeTokensPerSecond = decodeTokensPerSecond
+        self.totalSeconds = totalSeconds
+    }
+}
+
+/// The server-side timings llama-server adds to a completion response.
+public struct LMServerTimings: Codable, Sendable, Equatable {
+    public var cacheN: Int?
+    public var promptN: Int?
+    public var promptMs: Double?
+    public var predictedN: Int?
+    public var predictedMs: Double?
+    public var predictedPerSecond: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case cacheN = "cache_n"
+        case promptN = "prompt_n"
+        case promptMs = "prompt_ms"
+        case predictedN = "predicted_n"
+        case predictedMs = "predicted_ms"
+        case predictedPerSecond = "predicted_per_second"
     }
 }
 
@@ -192,11 +281,56 @@ public protocol LMBackend: Sendable {
     /// server that happens to check it — and one that starts a server
     /// starts it with this size.
     func setContextWindow(_ tokens: Int) async
+
+    /// What the most recent `chat` cost (GitLab #942). nil from a backend
+    /// that measures nothing; the session then records wall time and usage.
+    func telemetryOfLastChat() async -> LMRoundTelemetry?
 }
 
 public extension LMBackend {
     func usageOfLastChat() async -> LMUsage? { nil }
     func setContextWindow(_ tokens: Int) async {}
+    func telemetryOfLastChat() async -> LMRoundTelemetry? { nil }
+}
+
+extension LMRoundTelemetry {
+    /// Telemetry for an OpenAI-compatible reply: llama-server's timings when
+    /// it sent them, the usage counts otherwise.
+    static func fromServer(backend: String, model: String, revision: String?,
+                           usage: LMUsage?, timings: LMServerTimings?,
+                           totalSeconds: Double) -> LMRoundTelemetry {
+        var t = LMRoundTelemetry(backend: backend, model: model, modelRevision: revision,
+                                 promptTokens: usage?.promptTokens,
+                                 generatedTokens: usage?.completionTokens,
+                                 totalSeconds: totalSeconds)
+        if let timings {
+            if let n = timings.promptN, let cached = timings.cacheN {
+                t.promptTokens = n + cached
+                t.cachedTokens = cached
+            }
+            t.prefillSeconds = timings.promptMs.map { $0 / 1000 }
+            // Not streamed: the first token is ready when the prompt is read.
+            t.timeToFirstTokenSeconds = t.prefillSeconds
+            t.generatedTokens = timings.predictedN ?? t.generatedTokens
+            t.decodeTokensPerSecond = timings.predictedPerSecond
+                ?? zip2(timings.predictedN, timings.predictedMs).map { n, ms in
+                    ms > 0 ? Double(n) / (ms / 1000) : 0
+                }
+        }
+        return t
+    }
+}
+
+private func zip2<A, B>(_ a: A?, _ b: B?) -> (A, B)? {
+    guard let a, let b else { return nil }
+    return (a, b)
+}
+
+/// The revision a model directory was downloaded at, if recorded.
+func modelRevision(in directory: URL) -> String? {
+    // Absent for a model that did not come from ModelManager; not an error.
+    (try? String(contentsOf: directory.appendingPathComponent(".commit_sha"), encoding: .utf8))?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 public enum LMBackendError: Error, CustomStringConvertible {

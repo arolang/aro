@@ -183,6 +183,7 @@ public actor NativeMLXBackend: LMBackend {
 
     public func chat(request: LMChatRequest) async throws -> LMChatResponse.Choice.Message {
         guard let container else { throw LMBackendError.notStarted }
+        let started = Date()
 
         // The history as the template should see it, tool calls included
         // (GitLab #921). Built here, outside the model's isolation, because
@@ -213,6 +214,7 @@ public actor NativeMLXBackend: LMBackend {
                 toolDefinitions, preRendered: bridge?.toolsArePreRendered ?? false)
             let promptTokens = try context.tokenizer.applyChatTemplate(
                 messages: messages, tools: tools, additionalContext: nil)
+            let rendered = Date()
 
             // The window, enforced on the exact count (GitLab #941): the
             // answer gets what is left and not a token more, and a prompt
@@ -244,15 +246,27 @@ public actor NativeMLXBackend: LMBackend {
                 if let id = context.tokenizer.convertTokenToId(token) { stopTokens.insert(id) }
             }
             var generated: [Int] = []
+            var firstToken: Date?
             for token in iterator {
+                // The first token is where the prompt has been read: the
+                // iterator evaluates lazily, so this is the prefill's end.
+                if firstToken == nil { firstToken = Date() }
                 if Task.isCancelled { break }
                 if token == context.tokenizer.unknownTokenId || stopTokens.contains(token) { break }
                 generated.append(token)
             }
             Stream().synchronize()
+            let finished = Date()
             let text = context.tokenizer.decode(tokenIds: generated, skipSpecialTokens: false)
-            return GenerationOutcome(text: text, promptTokens: promptTokens.count,
-                                     generatedTokens: generated.count)
+            let first = firstToken ?? finished
+            let decodeSeconds = finished.timeIntervalSince(first)
+            return GenerationOutcome(
+                text: text, promptTokens: promptTokens.count,
+                generatedTokens: generated.count,
+                prefillSeconds: first.timeIntervalSince(rendered),
+                firstTokenSeconds: first.timeIntervalSince(started),
+                decodeTokensPerSecond: generated.count > 1 && decodeSeconds > 0
+                    ? Double(generated.count - 1) / decodeSeconds : nil)
         }
 
         let accumulated = outcome.text
@@ -276,6 +290,15 @@ public actor NativeMLXBackend: LMBackend {
         // (GitLab #870).
         lastUsage = LMUsage(promptTokens: outcome.promptTokens,
                             completionTokens: outcome.generatedTokens)
+        lastTelemetry = LMRoundTelemetry(
+            backend: name, model: modelIdentifier,
+            modelRevision: modelRevision(in: modelDirectory),
+            promptTokens: outcome.promptTokens, cachedTokens: 0,
+            prefillSeconds: outcome.prefillSeconds,
+            timeToFirstTokenSeconds: outcome.firstTokenSeconds,
+            generatedTokens: outcome.generatedTokens,
+            decodeTokensPerSecond: outcome.decodeTokensPerSecond,
+            totalSeconds: Date().timeIntervalSince(started))
         return LMChatResponse.Choice.Message(
             role: "assistant",
             content: cleanedText.isEmpty ? nil : cleanedText,
@@ -288,7 +311,14 @@ public actor NativeMLXBackend: LMBackend {
         let text: String
         let promptTokens: Int
         let generatedTokens: Int
+        let prefillSeconds: Double
+        let firstTokenSeconds: Double
+        let decodeTokensPerSecond: Double?
     }
+
+    private var lastTelemetry: LMRoundTelemetry?
+
+    public func telemetryOfLastChat() async -> LMRoundTelemetry? { lastTelemetry }
 
     private var lastUsage: LMUsage?
 

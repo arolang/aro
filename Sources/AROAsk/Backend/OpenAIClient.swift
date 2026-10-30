@@ -24,6 +24,13 @@ final class OpenAIClient: Sendable {
     /// falls back to its estimate.
     func chatWithUsage(_ request: LMChatRequest) async throws
         -> (message: LMChatResponse.Choice.Message, usage: LMUsage?) {
+        let r = try await chatWithTimings(request)
+        return (r.message, r.usage)
+    }
+
+    /// The message, the usage, and llama-server's timings (GitLab #942).
+    func chatWithTimings(_ request: LMChatRequest) async throws
+        -> (message: LMChatResponse.Choice.Message, usage: LMUsage?, timings: LMServerTimings?) {
         let url = endpoint.appendingPathComponent("v1/chat/completions")
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = "POST"
@@ -46,7 +53,7 @@ final class OpenAIClient: Sendable {
         guard let first = decoded.choices.first else {
             throw LMBackendError.invalidResponse("no choices in response")
         }
-        return (first.message, decoded.usage)
+        return (first.message, decoded.usage, decoded.timings)
     }
 
     /// How a request body is written.

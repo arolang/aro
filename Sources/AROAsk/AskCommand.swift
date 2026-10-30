@@ -66,8 +66,11 @@ public struct AskCommand: AsyncParsableCommand {
     @Flag(name: .long, help: "Read-only: the model is not given the tools that write files or run commands, so it explains the change instead of making it.")
     public var readOnly: Bool = false
 
-    @Flag(name: .long, help: "After the answer, print what the run cost and what the harness had to correct.")
+    @Flag(name: .long, help: "After the answer, print what the run cost — rounds, prompt and cached tokens, prefill, time to first token, decode tok/s — and what the harness had to correct.")
     public var stats: Bool = false
+
+    @Option(name: .long, help: "Append one JSON line per generation (tokens, prefill, TTFT, decode tok/s, backend, model revision) to this file. $ARO_ASK_TELEMETRY_LOG does the same.")
+    public var telemetryLog: String?
 
     @Option(name: .long, help: "Sampling temperature (default 0.2)")
     public var temperature: Double = 0.2
@@ -590,6 +593,9 @@ public struct AskCommand: AsyncParsableCommand {
             skipMCP: noMcp,
             readOnly: readOnly,
             focusFile: file.map {
+                URL(fileURLWithPath: $0, relativeTo: cwd).standardizedFileURL
+            },
+            telemetryLog: telemetryLog.map {
                 URL(fileURLWithPath: $0, relativeTo: cwd).standardizedFileURL
             }
         )

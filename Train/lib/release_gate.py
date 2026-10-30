@@ -196,6 +196,64 @@ def evaluate_first_turn(report, candidate, baseline=None, baseline_version=None)
     entry['verdict'] = verdict
     report.budgets['first_turn_tokens'] = entry
 
+
+# ── Latency per job (GitLab #942) ─────────────────────────────────────────────
+# Next to each pass rate, what it costs to get an answer: the median and p90 of
+# a prompt's wall time, per job (`job` where the benchmark has one, its `cat`
+# otherwise). A p90 that grew by more than LATENCY_GROWTH_TOLERANCE against the
+# previous release, on enough prompts to mean anything, refuses the release.
+LATENCY_GROWTH_TOLERANCE = 0.25
+MIN_LATENCY_N = 10
+
+
+def _percentile(values, q):
+    """Nearest-rank percentile of a non-empty list."""
+    ordered = sorted(values)
+    rank = max(1, math.ceil(q * len(ordered)))
+    return ordered[rank - 1]
+
+
+def latency_by_job(sweep, field='elapsed_s'):
+    """{job: {'n', 'median_s', 'p90_s'}} over the rows that recorded `field`."""
+    groups = {}
+    for row in (sweep or {}).get('results') or []:
+        value = row.get(field)
+        if not isinstance(value, (int, float)):
+            continue
+        job = row.get('job') or row.get('cat') or 'all'
+        groups.setdefault(job, []).append(float(value))
+    out = {}
+    for job, values in sorted(groups.items()):
+        ordered = sorted(values)
+        mid = len(ordered) // 2
+        median = ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+        out[job] = {'n': len(values), 'median_s': median, 'p90_s': _percentile(values, 0.9)}
+    return out
+
+
+def evaluate_latency(report, candidate, baseline=None, baseline_version=None):
+    """Record per-job latency on the report and add any breach."""
+    cand = latency_by_job(candidate)
+    base = latency_by_job(baseline) if baseline else {}
+    entries = {}
+    for job, c in cand.items():
+        entry = {'candidate': c, 'baseline': base.get(job), 'verdict': 'no baseline'}
+        b = base.get(job)
+        if b:
+            entry['verdict'] = 'not slower'
+            if (c['n'] >= MIN_LATENCY_N and b['n'] >= MIN_LATENCY_N
+                    and c['p90_s'] > b['p90_s'] * (1 + LATENCY_GROWTH_TOLERANCE)):
+                entry['verdict'] = 'SLOWER'
+                report.breaches.append(
+                    f'{job} p90 latency grew from {b["p90_s"]:.1f}s to {c["p90_s"]:.1f}s '
+                    f'against v{baseline_version or "?"} (more than '
+                    f'{LATENCY_GROWTH_TOLERANCE:.0%})')
+            elif c['p90_s'] > b['p90_s']:
+                entry['verdict'] = 'slower, within tolerance'
+        entries[job] = entry
+    if entries:
+        report.budgets['latency'] = entries
+
 # A metric may be worse than the previous release only when the paired test
 # cannot distinguish the two. This is the significance level of that test, not a
 # tolerance on the rate itself — there is deliberately no "it may drop by N
@@ -570,6 +628,7 @@ def evaluate(candidate, baseline=None, baseline_version=None,
         report.metrics[metric.name] = entry
 
     evaluate_first_turn(report, candidate, baseline, baseline_version)
+    evaluate_latency(report, candidate, baseline, baseline_version)
     return report
 
 
@@ -612,6 +671,9 @@ def history_entry(version, sweep, **extra):
     entry['benchmark'] = {
         'total': sweep.get('total') or len(sweep.get('results') or []),
         'with_code': sweep.get('with_code'),
+        # Budgets travel with the benchmark so the next release is compared
+        # against them (GitLab #937, #942).
+        'first_turn_tokens': sweep.get('first_turn_tokens'),
         'results': [
             {k: v for k, v in row.items() if k != 'reply'}
             for row in (sweep.get('results') or [])

@@ -89,13 +89,27 @@ public actor ModelManager {
         if let e = manifest.models.first(where: { $0.modelId == modelId }) {
             return e
         }
-        // Default entry for unknown models
+        // Default entry for unknown models. The window is the model's own
+        // `max_position_embeddings` when it is on disk, capped at 32k, and
+        // 4096 otherwise: now that every request is held to the window
+        // (GitLab #941), a guess smaller than the trained prompt would refuse
+        // every request to a model that could take it.
         return ModelEntry(
             modelId: modelId,
             primaryFile: "config.json",
             backend: "auto",
-            contextLength: 4096
+            contextLength: Self.declaredContextLength(in: modelDirectory(for: modelId)) ?? 4096
         )
+    }
+
+    /// `max_position_embeddings` from a model directory's config.json.
+    static func declaredContextLength(in dir: URL) -> Int? {
+        // No config, or one without the field, is simply "unknown".
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent("config.json")),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let n = json["max_position_embeddings"] as? Int, n > 0
+        else { return nil }
+        return min(n, 32_768)
     }
 
     public func modelDirectory(for modelId: String) -> URL {

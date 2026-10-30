@@ -34,6 +34,9 @@ public struct AskSessionConfig: Sendable {
     /// `list_dir` round-trip. Off by default — enabled by editor embedders
     /// (SOLARO); the plain CLI keeps its existing prompt shape.
     public var injectProjectContext: Bool
+    /// Append one JSON line per generation to this file (GitLab #942).
+    /// `$ARO_ASK_TELEMETRY_LOG` does the same when this is nil.
+    public var telemetryLog: URL?
 
     public init(
         workingDirectory: URL,
@@ -47,7 +50,8 @@ public struct AskSessionConfig: Sendable {
         readOnly: Bool = false,
         focusFile: URL? = nil,
         quiet: Bool = false,
-        injectProjectContext: Bool = false
+        injectProjectContext: Bool = false,
+        telemetryLog: URL? = nil
     ) {
         self.workingDirectory = workingDirectory
         self.model = model
@@ -61,6 +65,7 @@ public struct AskSessionConfig: Sendable {
         self.focusFile = focusFile
         self.quiet = quiet
         self.injectProjectContext = injectProjectContext
+        self.telemetryLog = telemetryLog
     }
 }
 
@@ -288,9 +293,46 @@ public actor AskSession {
         await tally.current()
     }
 
-    /// The tally as one line.
+    /// The tally as one line, and the latency totals as another (GitLab #942).
     public func statisticsSummary() async -> String {
-        await tally.summary()
+        await tally.summary() + "\n" + TelemetryTotals(rounds).summary
+    }
+
+    /// Every generation this session made, in order (GitLab #942).
+    public func telemetry() -> [LMRoundTelemetry] { rounds }
+
+    // MARK: - Measured generations (GitLab #942)
+
+    private var rounds: [LMRoundTelemetry] = []
+    private var currentRound = 0
+    private lazy var telemetryLog = TelemetryLog.fromEnvironment(override: config.telemetryLog)
+
+    /// `backend.chat`, with what it cost recorded.
+    ///
+    /// The backend's own measurement where it has one (MLX times prefill and
+    /// decode itself; llama-server reports its timings), wall time and the
+    /// usage counts otherwise.
+    private func measuredChat(_ backend: any LMBackend, _ request: LMChatRequest,
+                              kind: String) async throws -> LMChatResponse.Choice.Message {
+        let started = Date()
+        let reply = try await backend.chat(request: request)
+        let wall = Date().timeIntervalSince(started)
+        var row: LMRoundTelemetry
+        if let measured = await backend.telemetryOfLastChat() {
+            row = measured
+        } else {
+            let usage = await backend.usageOfLastChat()
+            row = LMRoundTelemetry(backend: backend.name, model: backend.modelIdentifier,
+                                   promptTokens: usage?.promptTokens,
+                                   generatedTokens: usage?.completionTokens,
+                                   totalSeconds: wall)
+        }
+        row.kind = kind
+        row.round = kind.hasPrefix("fix") || kind == "summary" ? nil : currentRound
+        row.totalSeconds = wall
+        rounds.append(row)
+        telemetryLog?.append(row)
+        return reply
     }
 
     /// Receive status + tool-activity events while `ask()` runs. Used by
@@ -576,6 +618,7 @@ public actor AskSession {
         let sessionFailureLimit = 20
 
         for round in 0..<config.maxToolCallRounds {
+            currentRound = round
             // Keep the conversation inside the window on EVERY round, not
             // once before the loop (GitLab #869). `compactIfNeeded` above
             // runs when the conversation is smallest; everything that
@@ -645,7 +688,7 @@ public actor AskSession {
             // is not enough the request is refused with a reason. It is never
             // sent without a ceiling.
             request = try await fitToWindow(request, context: &context)
-            var reply = try await backend.chat(request: request)
+            var reply = try await measuredChat(backend, request, kind: "answer")
 
             // What that request actually cost, from whoever counted it
             // (GitLab #870). The MLX backend counts exactly; an
@@ -715,7 +758,7 @@ public actor AskSession {
                     emitStatus("context window is full — not retrying")
                     break retries
                 }
-                let retryReply = try await backend.chat(request: retryRequest)
+                let retryReply = try await measuredChat(backend, retryRequest, kind: "retry:no-think")
                 if Self.isVerbose, let raw = retryReply.content, !raw.isEmpty {
                     FileHandle.standardError.write(Data(
                         "\n=== model raw output (retry) ===\n\(raw)\n=== end raw ===\n\n".utf8
@@ -777,7 +820,7 @@ public actor AskSession {
                     emitStatus("context window is full — not retrying")
                     break retries
                 }
-                let directiveReply = try await backend.chat(request: directiveRequest)
+                let directiveReply = try await measuredChat(backend, directiveRequest, kind: "retry:code-only")
                 if Self.isVerbose, let raw = directiveReply.content, !raw.isEmpty {
                     FileHandle.standardError.write(Data(
                         "\n=== model raw output (directive retry) ===\n\(raw)\n=== end raw ===\n\n".utf8
@@ -839,7 +882,7 @@ public actor AskSession {
                     emitStatus("context window is full — not retrying")
                     break retries
                 }
-                let nudgeReply = try await backend.chat(request: nudgeRequest)
+                let nudgeReply = try await measuredChat(backend, nudgeRequest, kind: "retry:tool-call-nudge")
                 if Self.isVerbose, let raw = nudgeReply.content, !raw.isEmpty {
                     FileHandle.standardError.write(Data(
                         "\n=== model raw output (tool-call nudge) ===\n\(raw)\n=== end raw ===\n\n".utf8
@@ -1405,7 +1448,7 @@ public actor AskSession {
                 emitStatus("context window is full — returning the last output unrepaired")
                 break
             }
-            let reply = try await backend.chat(request: request)
+            let reply = try await measuredChat(backend, request, kind: "repair")
             let repairStripped = stripThinking(reply.content ?? "").text
             // Never overwrite currentText with empty content — if the
             // repair model goes into think-stall (`<think></think>` and
@@ -1603,7 +1646,7 @@ public actor AskSession {
         )
 
         guard let sizedSummary = await sized(summaryRequest, requested: 1024) else { return }
-        let summaryReply = try await backend.chat(request: sizedSummary)
+        let summaryReply = try await measuredChat(backend, sizedSummary, kind: "summary")
         let summary = summaryReply.content ?? "(summary unavailable)"
 
         emitStatus("Context compacted: \(toSummarize.count) messages → summary")
@@ -1802,7 +1845,7 @@ public actor AskSession {
             )
 
             guard let fitted = await sized(request),
-                  let reply = try? await backend.chat(request: fitted),
+                  let reply = try? await measuredChat(backend, fitted, kind: "fix:handler"),
                   let handler = extractAroBlocks(reply.content ?? "").first?
                     .trimmingCharacters(in: .whitespacesAndNewlines),
                   !handler.isEmpty
@@ -1930,7 +1973,7 @@ public actor AskSession {
                         forCharacters: TokenBudget.characters(in: request)),
                     window: contextLength)
             }
-            let reply = try await backend.chat(request: fitted)
+            let reply = try await measuredChat(backend, fitted, kind: "fix")
             let output = reply.content ?? ""
 
             // Parse fixed files from output

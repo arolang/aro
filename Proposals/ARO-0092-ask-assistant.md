@@ -51,7 +51,8 @@ aro ask /docs ./MyApp
 | `--no-think` | Disable the model's thinking mode for this turn |
 | `--file <path>` | Treat this file as "the open file"; its content is injected into every request |
 | `--read-only` | Withhold the tools that write or execute; the model explains the change instead |
-| `--stats` | After the answer, print what the run cost and what the harness corrected (stderr) |
+| `--stats` | After the answer, print what the run cost and what the harness corrected (stderr) — §2.3 |
+| `--telemetry-log <file>` | Append one JSON line per generation to `<file>` (also `$ARO_ASK_TELEMETRY_LOG`) — §2.3 |
 | `--dump-request` | Print the first request the prompt would send — messages and tool schemas, as JSON — and exit without loading a model |
 | `--export-training <dir>` | Export `.context.repairs.jsonl` as training seeds (§5.1) |
 
@@ -102,6 +103,27 @@ summarised — and if it still does not fit the request is refused with the
 numbers and a suggestion to `/clean`. A request is never sent without a
 ceiling. The native MLX backend enforces the window itself on the exact token
 count; `llama-server` is started with it as `--ctx-size`.
+
+### 2.3 Telemetry
+
+Every generation is measured where it runs and recorded as a round:
+
+| Field | Meaning |
+|---|---|
+| `kind` | `answer`, `retry:no-think`, `retry:code-only`, `retry:tool-call-nudge`, `repair`, `summary`, `fix`, `fix:handler` |
+| `round` | Tool-call round within the turn, from 0 |
+| `backend`, `model`, `model_revision` | Who generated it; the revision is the commit the model was downloaded at |
+| `prompt_tokens`, `cached_tokens` | Prompt length, and how much of it came from a prompt cache |
+| `prefill_s`, `ttft_s` | Reading the prompt; request start to first generated token |
+| `ttfvt_s` | Request start to the first token a reader can see (§2.4) |
+| `generated_tokens`, `decode_tok_s` | Output length and decode speed |
+| `total_s` | Request start to reply |
+
+The native MLX backend measures all of them; llama-server's own `timings` fill
+them in for that backend; a remote endpoint gives what its `usage` says.
+`--stats` prints the totals; `--telemetry-log` appends the rows as JSON lines.
+The release gate records the median and p90 wall time per benchmark job next
+to the pass rates, and refuses a release whose p90 grew by more than 25 %.
 
 ### 2.2 The system prompt
 
