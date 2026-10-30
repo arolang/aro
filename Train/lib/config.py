@@ -360,10 +360,11 @@ _SHARED = {
     # The served context window (GitLab #925): `context_length` in the model
     # manifest aro ask ships, which seq_length.SERVED_CONTEXT_WINDOW mirrors
     # and test_seq_length checks against ModelManager.swift. A served first
-    # turn is ~5.7k tokens before the user types anything (prompt + tool
-    # catalogue + the template's tool schemas, GitLab #919), so 4096 held no
-    # served row at all; 8192 leaves ~2.4k for the answer, and nothing longer
-    # is ever served. The student is 8B, so every student stage passes
+    # turn is ~3.8k tokens before the user types anything (prompt + the
+    # template's schemas for the 16 core tools, GitLab #919/#937), and every
+    # tool round adds a call and a result: at 4096 a served agent row was cut
+    # after its first round. Nothing longer than 8192 is ever served, so
+    # nothing longer is trained. The student is 8B, so every student stage passes
     # --grad-checkpoint at this length. The teacher stages inherit the window
     # because they read the same rows (at 4096 every one would be cut before
     # its answer); they are default-off (TEACHER_IS_INFERENCE_ONLY) and their
@@ -524,6 +525,18 @@ HPARAMS = {
         'grad_accum':    8,
         'iters':         300,
     }),
+
+    # Speculative-decoding draft (GitLab #939, scripts/draft_model.py, optional
+    # and off by default): Qwen3-0.6B LoRA-tuned on the student's own mixture.
+    # The student's values, except the rate: a 0.6B base moves further per
+    # step than an 8B, so it takes the boosters' 1e-5, not the student's 2e-5.
+    'draft': dict(_SHARED, **{
+        'lora_layers':   16,
+        'learning_rate': 1e-5,
+        'batch_size':    4,     # 0.6B: four rows fit where the 8B fits one
+        'grad_accum':    4,     # effective 16, the student's
+        'iters':         1000,
+    }),
 }
 
 
@@ -550,6 +563,16 @@ def hparams_record(stage, **overrides):
     row['effective_batch'] = row.get('batch_size', 1) * row.get('grad_accum', 1)
     return row
 
+
+# The base of the speculative-decoding draft (HPARAMS['draft'], GitLab #939):
+# Qwen3-0.6B, because a draft must share the 8B student's tokenizer.
+DRAFT_BASE_MODEL_ID = 'mlx-community/Qwen3-0.6B-bf16'
+
+# How NB27 quantizes the release (GitLab #938). A name from
+# quantization.FORMATS; `ARO_RELEASE_QUANT` overrides it for one run. Stays
+# 6-bit gs32 until scripts/quant_study.py has measured the 8B student — the
+# study on a 0.6B toy is evidence about the harness, not about the student.
+RELEASE_QUANT = '6bit-gs32'
 
 FINETUNE_MODELS_DIR = MODELS_DIR / 'finetune'
 ITERATIVE_MODELS_DIR = MODELS_DIR / 'iterative'
@@ -1580,12 +1603,40 @@ _PROMPT_ROLE_GLOSS = [
     ('server',   'SERVICE   starts, stops and talks to services'),
 ]
 
-# The tool catalogue is NOT written here. It is the AVAILABLE TOOLS block
-# `aro ask` generates from its registry (ToolPromptCatalogue), exported to
-# data/served/ask_tools.json by Swift (GitLab #919). A hand-written list
-# trained the model on `edit_file(path, old, new)` while the registry takes
-# `old_string`/`new_string`, and `aro ask` appended its own generated block
-# after it, so every served prompt carried two tool lists that disagreed.
+# The tools `aro ask` registers, with the purpose the prompt gives each line.
+# The SIGNATURES are not written here: they come from the served tool schemas
+# (data/served/ask_tools.json, exported from `aro ask --dump-request`, GitLab
+# #919). The hand-written `edit_file(path, old, new)` trained the model on
+# arguments the registry calls `old_string`/`new_string`. A tool the export
+# does not have drops out of the prompt instead of being advertised.
+_PROMPT_TOOL_PURPOSES = [
+    (('read_file',),                          'read with line numbers'),
+    (('write_file',),                         'create or overwrite'),
+    (('edit_file',),                          'old_string must be unique'),
+    (('list_dir', 'grep'),                    'browse and search'),
+    (('search_project',),                     'semantic project search'),
+    (('aro_check',),                          'run after every write'),
+    (('aro_run', 'aro_build', 'aro_test'),    'run/compile/test'),
+    (('parse_aro', 'list_actions'),           'AST; the live action list'),
+    (('list_proposals', 'read_proposal'),     'language specifications'),
+    (('aro_knowledge',),                      'ask how ARO does something'),
+    (('create_plugin',),                      'scaffold a plugin'),
+    (('write_openapi', 'generate_docs'),      'contract and README'),
+    (('run_shell',),                          'last resort'),
+]
+
+
+def _prompt_tool_lines():
+    """The prompt's tool lines, each signature read off the served schema."""
+    import served_format
+    sigs = served_format.tool_signatures()
+    lines = []
+    for names, why in _PROMPT_TOOL_PURPOSES:
+        present = [sigs[n] for n in names if n in sigs]
+        if present:
+            sig = '  '.join(present)
+            lines.append('  ' + sig + ' ' * max(2, 53 - len(sig)) + why)
+    return '\n'.join(lines)
 
 
 def _prompt_wrap(items, indent='  ', width=78, sep='  '):
@@ -1686,19 +1737,56 @@ def _prompt_qualifier_reference(catalog=None):
     return _prompt_wrap([n + ',' for n in names]).rstrip(',')
 
 
-def build_system_prompt(kb=None, max_syntax_chars=None):
+# Whether the prompt carries the action and qualifier catalogues (GitLab #937).
+#
+# They are ~2.4 KB of every first turn — and every training row, where the
+# same prefix is prepended to an answer of a few hundred tokens. The catalogue
+# is trained on every row already, and `list_actions` / `aro_knowledge` cover
+# the long tail, so the question is whether the model still keeps to the
+# closed namespace without it. That is an experiment, not a default: set
+# ARO_PROMPT_CATALOGUES=0 for a training run, measure it with the functional
+# benchmark (unknown-verb and unknown-qualifier rates in `functional_eval`)
+# against a run with the catalogues, and only then change this default.
+#
+# The setting changes the trained prompt, so a run that flips it must also run
+# `scripts/sync_served_prompt.py` under the same setting before release — or
+# rely on the release bundle, which carries whatever prompt was trained.
+PROMPT_INCLUDES_CATALOGUES = os.environ.get('ARO_PROMPT_CATALOGUES', '1') != '0'
+
+# What the prompt says instead of the catalogues when they are left out.
+_PROMPT_CATALOGUE_POINTER = """ACTIONS AND COMPUTE QUALIFIERS are CLOSED sets. Use only verbs, prepositions and
+qualifiers you know ARO has; when unsure, call list_actions (every verb with its
+prepositions) or aro_knowledge rather than guess, and if nothing does what the
+user wants, say so and name the closest action. An unknown verb or qualifier is
+an error, not a value passed through."""
+
+
+def build_system_prompt(kb=None, max_syntax_chars=None, include_catalogues=None):
     """The system prompt shipped with the model and used in every training row.
 
     Generated from the action and qualifier catalogues plus the rules below,
     each stated once. `max_syntax_chars` is accepted and ignored: it used to
     truncate a pasted documentation scrape mid-word, and there is no longer a
-    scrape to truncate.
+    scrape to truncate. `include_catalogues` defaults to
+    PROMPT_INCLUDES_CATALOGUES (GitLab #937).
     """
     kb = kb if kb is not None else load_knowledge()
+    if include_catalogues is None:
+        include_catalogues = PROMPT_INCLUDES_CATALOGUES
     actions = _prompt_action_reference(kb=kb)
     qualifiers = _prompt_qualifier_reference()
-    import served_format
-    tools = served_format.load_export()['available_tools_block'] + '\n'
+    tools = _prompt_tool_lines()
+    if include_catalogues:
+        catalogues = f"""ACTIONS — Verb=aliases:prepositions, by data-flow role. Use only these verbs
+with only these prepositions; if nothing here does what the user wants, say so
+and name the closest action rather than invent one.
+{actions}
+
+COMPUTE QUALIFIERS — a CLOSED set. Never invent one: an unknown qualifier is an
+error, not a value passed through.
+{qualifiers}"""
+    else:
+        catalogues = _PROMPT_CATALOGUE_POINTER
 
     return f"""You are an expert ARO (Action Result Object) coding assistant.
 Every ARO statement is: Verb the <Result> preposition [the] <Object>.
@@ -1741,14 +1829,7 @@ ERRORS
 - Happy path only. No try/catch, no null checks, no error branches — the
   runtime reports a failure itself, in the words of the statement that failed.
 
-ACTIONS — Verb=aliases:prepositions, by data-flow role. Use only these verbs
-with only these prepositions; if nothing here does what the user wants, say so
-and name the closest action rather than invent one.
-{actions}
-
-COMPUTE QUALIFIERS — a CLOSED set. Never invent one: an unknown qualifier is an
-error, not a value passed through.
-{qualifiers}
+{catalogues}
 Plugin qualifiers are namespaced <value: handle.qualifier>; a chain `a|b` and a
 date offset like `-7d` are also valid in the qualifier slot.
 

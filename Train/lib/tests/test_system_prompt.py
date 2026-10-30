@@ -206,13 +206,7 @@ SHIPPED_BYTES = 14475
 
 class TestSize(unittest.TestCase):
     def test_it_is_far_smaller_than_the_prompt_that_shipped(self):
-        # Measured without the tool catalogue: that block is generated from
-        # the registry `aro ask` attaches (GitLab #919) and `aro ask` adds it
-        # to whatever prompt it is given, so its size is the registry's
-        # (GitLab #937), not this prompt's.
-        import served_format
-        block = served_format.load_export()['available_tools_block']
-        own = PROMPT.replace(block, '')
+        own = PROMPT
         self.assertLess(len(own), MAX_BYTES,
                         f'prompt grew to {len(own)} bytes')
         self.assertLess(len(own), SHIPPED_BYTES * 0.55,

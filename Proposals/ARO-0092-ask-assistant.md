@@ -50,6 +50,15 @@ aro ask /docs ./MyApp
 | `--verbose` | Print backend chatter and the raw output, `<think>` blocks included |
 | `--no-think` | Disable the model's thinking mode for this turn |
 | `--file <path>` | Treat this file as "the open file"; its content is injected into every request |
+| `--read-only` | Withhold the tools that write or execute; the model explains the change instead |
+| `--stats` | After the answer, print what the run cost and what the harness corrected (stderr) — §2.3 |
+| `--json` | One-shot, for machines: print the turn as one JSON object (§7) |
+| `--serve [--idle-timeout <s>]` | Keep the model loaded for one-shot invocations — §2.6 |
+| `--no-resident` | Load the model in-process even when a server is running — §2.6 |
+| `--no-stream` | Print the answer when it is finished instead of as it is generated — §2.5 |
+| `--telemetry-log <file>` | Append one JSON line per generation to `<file>` (also `$ARO_ASK_TELEMETRY_LOG`) — §2.3 |
+| `--dump-request` | Print the first request the prompt would send — messages and tool schemas, as JSON — and exit without loading a model |
+| `--export-training <dir>` | Export `.context.repairs.jsonl` as training seeds (§5.1) |
 
 In the REPL, `/file <path>` changes the focused file and `/clean` discards the
 conversation.
@@ -65,6 +74,119 @@ Inference is delegated to a local runner speaking an OpenAI-compatible
 
 The model is fetched on first run and cached. `aro ask` is not available on
 Windows (GitLab #701).
+
+Every backend renders the same prompt from the same conversation. The native
+MLX backend renders it in-process through the model's `chat_template.jinja`;
+the others send OpenAI JSON and the server renders it. So that the two agree
+byte for byte:
+
+- an assistant turn carries its `tool_calls`, with the arguments as the string
+  the model generated, and the template re-renders them as `<tool_call>`
+  blocks; tool results are `role: tool`;
+- tool schemas are serialised the way Python's `json.dumps(…, sort_keys=True,
+  ensure_ascii=False)` writes them, on MLX by the backend and on the wire by a
+  key-sorted encoder;
+- generation is read token by token, so a `<tool_call>` span always reaches the
+  call parser.
+
+`ChatTemplateParityTests` holds the MLX rendering of a multi-round conversation
+to a reference produced by jinja2.
+
+### 2.1 The context window
+
+The model manifest states the context window (8 192 tokens for
+`aro-coder-6bit`). Every request — the answer, each corrective retry, each
+self-repair attempt, the compaction summary, `/fix` — is sent with a
+`max_tokens` ceiling equal to what the window has left after the prompt, capped
+at 16 384. The prompt is priced as sent, tool schemas included: from the last
+exact count the backend reported, plus an estimate for what was added since.
+
+When less than 512 tokens would be left, the conversation is shrunk first —
+earlier tool results are elided down to their paths, then older turns are
+summarised — and if it still does not fit the request is refused with the
+numbers and a suggestion to `/clean`. A request is never sent without a
+ceiling. The native MLX backend enforces the window itself on the exact token
+count; `llama-server` is started with it as `--ctx-size`.
+
+### 2.2 The prompt cache
+
+The native MLX backend keeps the KV cache of its last generation together with
+the tokens it holds. A new prompt is fed to the model only from the first token
+where it differs from them: the next tool round reuses the previous round's
+prompt, and a new conversation reuses the system prompt and tools block. The
+transient OPEN PROJECT and OPEN FILE blocks are placed just before the latest
+user turn, after the stable history, so editing a file does not invalidate it.
+`ARO_ASK_NO_PROMPT_CACHE=1` disables the cache. `llama-server` is started with
+`--cache-reuse 256`. Telemetry reports the reused tokens as `cached_tokens`.
+
+### 2.3 Telemetry
+
+Every generation is measured where it runs and recorded as a round:
+
+| Field | Meaning |
+|---|---|
+| `kind` | `answer`, `retry:no-think`, `retry:code-only`, `retry:tool-call-nudge`, `repair`, `summary`, `fix`, `fix:handler` |
+| `round` | Tool-call round within the turn, from 0 |
+| `backend`, `model`, `model_revision` | Who generated it; the revision is the commit the model was downloaded at |
+| `prompt_tokens`, `cached_tokens` | Prompt length, and how much of it came from a prompt cache |
+| `prefill_s`, `ttft_s` | Reading the prompt; request start to first generated token |
+| `ttfvt_s` | Request start to the first token a reader can see (§2.5) |
+| `generated_tokens`, `decode_tok_s` | Output length and decode speed |
+| `total_s` | Request start to reply |
+
+The native MLX backend measures all of them; llama-server's own `timings` fill
+them in for that backend; a remote endpoint gives what its `usage` says.
+`--stats` prints the totals; `--telemetry-log` appends the rows as JSON lines.
+The release gate records the median and p90 wall time per benchmark job next
+to the pass rates, and refuses a release whose p90 grew by more than 25 %.
+
+### 2.4 The system prompt
+
+There is one system prompt: the one the model is trained on,
+`build_system_prompt()` in `Train/lib/config.py`, generated from the action and
+qualifier catalogues. It is resolved once per session, in this order:
+
+1. `$ARO_SYSTEM_PROMPT_FILE`;
+2. `aro_system_prompt.txt` in the working directory (a project override);
+3. `aro_system_prompt.txt` bundled in the model's own cache directory
+   (`~/.cache/aro/ask/<org>--<name>/`, or `$HF_HOME`), and then in a
+   HuggingFace hub snapshot — in both cases only when the `model_manifest.json`
+   beside it records the file's hash as `system_prompt_hash`;
+4. the training prompt compiled into the CLI (`TrainedSystemPrompt.swift`,
+   written from the generator by `Train/scripts/sync_served_prompt.py`).
+
+A release bundles the prompt and the manifest with the weights and is refused
+when the two disagree. The resolved prompt is sent byte for byte as the first
+message of every request, including `/fix` and a conversation resumed from an
+older `.context`; nothing is appended to it. The list of attached tools is the
+template's own tools block. A `--read-only` notice is a separate system message.
+
+### 2.5 Streaming
+
+When standard output is a terminal, the answer is printed as it is generated:
+the visible text of each answer and corrective retry, with `<think>` and
+`<tool_call>` spans held back (they are parsed and stripped from the finished
+text as before). The finished answer is not printed a second time unless a
+retry, a repair or the whitespace normalisation changed it. A pipe, `--json`
+and `--no-stream` get the finished answer only. Embedders receive the same text
+as `AskEvent.textDelta`. The native MLX backend streams; the OpenAI-compatible
+backends return whole replies. Telemetry records the time to the first visible
+token as `ttfvt_s`.
+
+### 2.6 The resident model
+
+`aro ask --serve` loads the model once and answers generation requests from
+one-shot `aro ask` invocations on a Unix socket beside the model cache
+(`serve-<org>--<name>.sock`, owner-only). A one-shot that finds a server for
+its model generates there instead of loading the model; tools, approvals,
+`.context` and MCP still run in the invocation, in its own directory. The
+server owns the backend and its prompt cache, so a new one-shot starts with
+the system prompt and tools block already prefilled. It serves one request at
+a time, exits after `--idle-timeout` seconds without one (900 by default),
+drops its prompt cache under memory pressure and exits when the pressure turns
+critical. It is opt-in — nothing runs unless it was started — and
+`--no-resident` (or `ARO_ASK_NO_RESIDENT=1`) loads in-process regardless. The
+REPL and embedders load the model themselves.
 
 ## 3. Tools
 
@@ -83,7 +205,25 @@ free-form shell:
 what it wrote before claiming it works, and the checker's diagnostics go back
 into the conversation.
 
-Additional tools may come from MCP servers, unless `--no-mcp` is given.
+Additional tools may come from MCP servers, unless `--no-mcp` is given. The
+built-in `aro mcp` bridge contributes only what the registry lacks
+(`aro_mcp_aro_graph_diff`, `aro_mcp_aro_plugins`, `aro_mcp_aro_examples`,
+`aro_mcp_aro_qualifiers`); its check, run, test, compile, parse, actions and
+syntax tools duplicate built-ins and are not attached.
+
+Each request is given the tools it can use. Most are always attached; the few
+whose use a request has to name — `create_plugin` (a plugin), `write_openapi`
+(a contract, an API, a route), `generate_docs` (a README or docs), and the
+bridged graph-diff, plugin, example and qualifier listings — are attached once
+any user turn of the conversation names their subject, and stay attached for
+the rest of it. `--read-only` additionally withholds every tool that writes or
+executes, and says so.
+
+Every tool schema is part of the first turn, so this is a cost the user pays
+before saying anything. The release gate records `first_turn_tokens` — the
+first request of `aro ask --dump-request "write a feature set that greets a
+user"`, rendered by the model's tokenizer — refuses a release whose prefix
+grew, and reports it against a budget of 3 000 tokens.
 
 ## 4. Approval
 
@@ -108,6 +248,31 @@ contain whatever was in the files the model read.
 Project files are indexed for retrieval (`Sources/AROAsk/Retrieval`), so the
 model can search the project by meaning rather than only by `grep`.
 
+### 5.1 Self-repair and the repair log
+
+When a final answer contains a complete ARO program (a fenced ```aro block with
+a feature-set header) and `aro check` rejects it, the assistant feeds the
+diagnostic back and asks for a corrected program, up to three times at rising
+temperature, within a 90-second budget. The conversation keeps only the final
+answer.
+
+Every repair that ends in code `aro check` accepts appends one line to
+`.context.repairs.jsonl` in the working directory:
+
+| Field | Content |
+|---|---|
+| `broken_output` | The answer the user was first given — the one `aro check` rejected |
+| `error_prompt` | The diagnostic that rejected it |
+| `fixed_output` | The answer that passed |
+| `attempts` | How many repair generations it took (1 when the first worked) |
+| `timestamp` | ISO-8601 |
+
+A repair that gives up writes nothing: it has no fixed side. `/fix` writes the
+same record, with the files as the user had them on the broken side. Nothing in
+the file leaves the directory unless `aro ask --export-training <dir>` is run,
+which re-validates each pair, anonymises it and labels it with its diagnostic
+class.
+
 ## 6. Relationship to the training pipeline
 
 The model is fine-tuned on this repository's own corpus — the proposals, the
@@ -117,7 +282,44 @@ parser rejects teaches it to the assistant too. `Scripts/check-doc-examples.py`
 exists for that reason (GitLab #834), and grading the pipeline on `aro check`
 rather than on text similarity follows from the same argument.
 
-## 7. Out of scope
+## 7. Machine interface: `aro ask --json`
+
+`aro ask --json "<prompt>"` runs one turn without streaming, without prompts
+(the model must already be installed) and with nothing on stdout but one JSON
+object; a failed turn is the object's `error` and a non-zero exit. It is the
+interface the self-improving training loop drives (GitLab #946).
+
+| Key | Content |
+|---|---|
+| `schema` | `1` |
+| `id` | Echoed from a `--batch` request line |
+| `prompt`, `model`, `backend` | What was asked, of which model, on which backend |
+| `system_prompt` | `{source, sha256, hash}`: where the prompt came from (§2.4), its SHA-256 and the 16-digit release hash |
+| `reply` | The final answer, as `aro ask` prints it; `null` on failure |
+| `first_answer` | The answer before self-repair — equal to `reply` when none ran |
+| `messages` | The turn from the user's request to the first final answer: assistant turns with `tool_calls`, `tool` results, the harness's corrective nudges |
+| `trajectory` | Each dispatched tool call: `{round, tool, arguments (object), ok, result}` |
+| `tool_calls` | The same calls as dispatched: `round`, `id`, `name`, `arguments` (the string the model wrote), `output`, `failed` |
+| `repairs` | Each self-repair attempt: `{attempt, diagnostic, reply}`; empty when none ran |
+| `self_repair` | `null`, or `{original, original_error, attempts: [{error, reply}], succeeded}` |
+| `rendered_trajectory` | The conversation as the chat template renders it, system prompt and tools block included, when the backend renders prompts itself (native MLX); otherwise `null` |
+| `events` | The status lines the harness emitted |
+| `telemetry` | `{backend, prompt_tokens, completion_tokens, turns, seconds, rounds, totals}` — `rounds` are the per-generation rows of §2.3 |
+| `tally` | Retries, repairs, forced calls and the rest of the session tally |
+| `error` | Why the turn failed, or `null` |
+
+`aro ask --json --batch` reads one request per stdin line —
+`{"prompt": "…", "cwd": "/path", "fresh": true, "id": …}`, every key but
+`prompt` optional — and prints one record per line, flushing after each, with
+the model loaded once for the whole batch. Each request runs in a session of
+its own in its `cwd` (the current directory by default), with its own tools and
+`.context`; `fresh: true` deletes that `.context` first. A line that is not a
+request is answered with a record that carries only `error`.
+
+Repair turns are never part of `messages`: a first answer that failed `aro
+check` and the repaired one are two samples, not one.
+
+## 8. Out of scope
 
 - Cloud models. `$ARO_ASK_ENDPOINT` will point at whatever you give it, but
   nothing ships configured to send a project anywhere.

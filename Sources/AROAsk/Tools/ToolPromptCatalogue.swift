@@ -153,6 +153,11 @@ public enum ToolPromptCatalogue {
         return lines.joined(separator: "\n")
     }
 
+    /// Whether a prompt has the section `substituted` rewrites.
+    public static func hasSection(_ prompt: String) -> Bool {
+        prompt.components(separatedBy: "\n").contains { $0.hasPrefix(sectionHeader) }
+    }
+
     /// The system prompt with its tool section replaced by the generated one.
     ///
     /// When the prompt has no such section — a user's own

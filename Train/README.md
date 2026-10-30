@@ -478,6 +478,35 @@ That last command is the guard against the benchmark rotting: every task ships
 a reference solution, and a benchmark whose own answers stop passing is
 measuring itself rather than the model.
 
+#### The release suite, the served path and the release formats
+
+- **Release suite** (GitLab #932): `generated.benchmark.json` beside the core
+  tasks holds 250 tasks for each of `write`, `fix`, `question` and `tools`,
+  built and verified by `data/eval/functional/authoring/build.py` (`--check`
+  re-verifies the digest). 250 is what the gate's paired McNemar needs to see
+  a 5-point move per job (`eval_stats.mcnemar_required_n`). The directory is
+  `.never-mine`. `load_tasks(suite='release')` reads it; the default stays the
+  26 core tasks.
+- **Served path** (GitLab #931): `lib/served_eval.py` grades a model by running
+  each task through the real `aro ask` in a throwaway project — its prompt,
+  tools, repair loop and backend. NB27's promotion criterion is that score
+  (`served_*_pass_rate`), NB26 checks the published model against it. Without
+  `aro ask --json` in the binary it falls back, loudly, to in-process
+  generation and records nothing as served.
+  `python3 Train/lib/served_eval.py <model dir> --suite core --limit 5`
+- **Quantization** (GitLab #938): `config.RELEASE_QUANT` (6-bit gs32) names the
+  shipped format, `ARO_RELEASE_QUANT` overrides it. To choose on evidence, run
+  on the student (GPU, hours):
+  `python3 Train/scripts/quant_study.py --source Train/output/models/conversation/fused --kv-bits 8,4`
+  — size, speed, perplexity and per-job McNemar against bf16 for each format,
+  recorded to `experiments.db`, with a recommendation.
+- **GGUF** (GitLab #940): NB27 converts the fused model to Q6_K / Q4_K_M and
+  publishes `ARO-Lang/aro-coder-gguf`, which `aro ask` uses where MLX is not
+  available (`lib/gguf_export.py`; tools provisioned under `output/tools/`).
+- **Draft model** (GitLab #939, optional): `python3 Train/scripts/draft_model.py
+  --target Train/output/release/aro-coder-6bit` trains a Qwen3-0.6B draft and
+  measures acceptance and speed-up; `aro ask --draft-model <dir>` uses one.
+
 #### The human-rated slice
 
 A hundred answers per release, read by a person against four yes/no axes —

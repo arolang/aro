@@ -324,6 +324,10 @@ final class AICoPilotProcess {
             // Successful read-only calls stay quiet — the ▶ line
             // already shows what ran; dumping every result would
             // swamp the chat.
+        case .textDelta:
+            // The co-pilot's sessions do not stream (`streamOutput` is
+            // off); the chat shows the finished answer.
+            break
         }
     }
 

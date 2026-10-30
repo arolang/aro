@@ -1,13 +1,12 @@
 """Training sequence length, set from what `aro ask` serves (GitLab #925).
 
-`max_seq_len` was 4096. A served first turn is longer than that on its own:
-the shipped prompt, the generated tool catalogue and the template's tool
-schemas come to ~5.7k tokens before the user has typed anything (measured
-with the student's tokenizer; `served_first_turn_tokens`), and every tool
-round adds a call and its result on top. So every row rendered the way it is
-served (GitLab #919) was longer than the window, and mlx_lm truncates
-silently: under `--mask-prompt` a truncated row keeps a prefix of its answer
-or none of it.
+A served first turn — the shipped prompt and the template's schemas for the
+attached tools — is ~3.8k tokens before the user has typed anything
+(measured with the student's tokenizer; `served_first_turn_tokens`), and
+every tool round adds a call and its result on top, up to 25 rounds. At a
+4096 window, a served agent row (GitLab #919) is cut after its first round,
+and mlx_lm truncates silently: under `--mask-prompt` a truncated row keeps a
+prefix of its answer or none of it.
 
 The window is now the served context window — `context_length` in the model
 manifest `aro ask` ships (`Sources/AROAsk/ModelManager.swift`, 8192). That is

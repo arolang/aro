@@ -24,6 +24,13 @@ final class OpenAIClient: Sendable {
     /// falls back to its estimate.
     func chatWithUsage(_ request: LMChatRequest) async throws
         -> (message: LMChatResponse.Choice.Message, usage: LMUsage?) {
+        let r = try await chatWithTimings(request)
+        return (r.message, r.usage)
+    }
+
+    /// The message, the usage, and llama-server's timings (GitLab #942).
+    func chatWithTimings(_ request: LMChatRequest) async throws
+        -> (message: LMChatResponse.Choice.Message, usage: LMUsage?, timings: LMServerTimings?) {
         let url = endpoint.appendingPathComponent("v1/chat/completions")
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = "POST"
@@ -32,9 +39,7 @@ final class OpenAIClient: Sendable {
             urlRequest.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        urlRequest.httpBody = try encoder.encode(request)
+        urlRequest.httpBody = try Self.encoder().encode(request)
 
         let (data, response) = try await session.data(for: urlRequest)
         guard let http = response as? HTTPURLResponse else {
@@ -48,7 +53,21 @@ final class OpenAIClient: Sendable {
         guard let first = decoded.choices.first else {
             throw LMBackendError.invalidResponse("no choices in response")
         }
-        return (first.message, decoded.usage)
+        return (first.message, decoded.usage, decoded.timings)
+    }
+
+    /// How a request body is written.
+    ///
+    /// Keys sorted (GitLab #921): Swift dictionaries have no order, so an
+    /// unsorted encoder hands the server's template a tool schema whose keys
+    /// come in a different order on every request. The template renders the
+    /// schema near the start of the prompt, so that difference costs the
+    /// server's prompt cache everything after it — and sorted is also the
+    /// order the MLX backend and the training renderer use.
+    static func encoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
+        return encoder
     }
 
     func chat(_ request: LMChatRequest) async throws -> LMChatResponse.Choice.Message {

@@ -16,19 +16,16 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-REPO = Path("/Users/kris/Projects/ARO/ARO-Lang")
-sys.path.insert(0, str(REPO / "Train" / "script"))
+TRAIN = HERE.parents[3]          # eval_derived, corpus, data, Train
+sys.path.insert(0, str(TRAIN / "lib"))
 import config  # noqa: E402
 
-OUT = REPO / "Train" / "eval_derived" / "conversations.jsonl"
+OUT = HERE.parent / "conversations.jsonl"
 
-try:
-    SYSTEM = config.build_system_prompt()
-except Exception:
-    SYSTEM = ("You are an expert ARO developer. ARO is a DSL where every statement is "
-              "`Verb the <Result> preposition [the] <Object>.` inside a feature set "
-              "`(Name: Business Activity) { … }` that ends in Return or Throw. Emit only "
-              "valid ARO in ```aro fenced blocks.")
+# The prompt the model is trained on and served (GitLab #920). No fallback: a
+# generator that quietly substitutes another prompt is how these rows came to
+# carry the pre-#808 one.
+SYSTEM = config.build_system_prompt({})
 
 
 def cap(s):

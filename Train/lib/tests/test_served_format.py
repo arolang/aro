@@ -1,41 +1,32 @@
 """Training rows render to the bytes `aro ask` serves (GitLab #919).
 
-The served side is exported by Swift: `data/served/ask_tools.json` (tool
-schemas, each as swift-jinja's `tojson` prints it, and the generated
-AVAILABLE TOOLS block) and `golden_render.txt` — a fixed round-2
-conversation rendered by swift-jinja from the committed Qwen3 template
-(`Tests/AROAskTests/ServedFormatExportTests.swift`). The test here renders
-the same conversation the way mlx_lm's trainer renders a row and requires
-the same bytes.
+The served side is exported from the CLI: `data/served/ask_tools.json` comes
+from `aro ask --dump-request` and `ToolScope.namedByRequest`
+(`scripts/export_served_tools.py`). The byte-level contract is the one
+`Tests/AROAskTests/ChatTemplateParityTests` holds the Swift renderer to:
+`Fixtures/qwen3_parity_expected.txt`. The trainer must render the same
+conversation to the same bytes.
 """
 
 import json
+import shutil
 import unittest
 from pathlib import Path
 
 import config
+import export_served_tools as est
 import paths
 import served_format as sf
 
-NB = Path(__file__).resolve().parents[2] / 'notebooks'
+ROOT = Path(__file__).resolve().parents[3]
+NB = ROOT / 'Train' / 'notebooks'
+FIXTURES = ROOT / 'Tests' / 'AROAskTests' / 'Fixtures'
 EXPORT = sf.load_export()
-# Any cached Qwen3 tokenizer will do: the family shares one template and one
-# vocabulary, so the 0.6B stands in for the 8B student without a download.
 QWEN3_SNAPSHOT = Path(config.local_model_path('mlx-community/Qwen3-0.6B-4bit'))
 
-GOLDEN_PROMPT = """You are a test prompt.
-
-AVAILABLE TOOLS (stale):
-  read_file(path)
-
-ANSWERING
-- Be brief."""
-
-# The conversation ServedFormatExportTests.goldenConversation renders, in the
-# shapes the training data actually arrives in: NB12's inline call with no
-# newlines and its "Tool result (x):" user turn.
-GOLDEN_ROWS = [
-    {'role': 'system', 'content': GOLDEN_PROMPT},
+# NB12's shapes: the inline call with no newlines, the "Tool result (x):" turn.
+ROWS = [
+    {'role': 'system', 'content': 'You are a test prompt.'},
     {'role': 'user', 'content': "Fix main.aro — it says “Expected '>'”."},
     {'role': 'assistant', 'content': 'Let me check it.\n<tool_call>{"name": "aro_check", '
                                      '"arguments": {"path": "./App/main.aro"}}</tool_call>'},
@@ -49,20 +40,22 @@ def cells(name):
     return '\n'.join(''.join(c['source']) for c in nb['cells'] if c['cell_type'] == 'code')
 
 
+def _aro():
+    return est.resolve_aro()
+
+
 class TestExport(unittest.TestCase):
 
-    def test_export_is_the_served_registry(self):
+    def test_export_shape(self):
         names = sf.tool_names()
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual(names, sorted(names), 'registry order is by name')
-        for builtin in ('aro_check', 'edit_file', 'read_file', 'write_file', 'aro_knowledge'):
-            self.assertIn(builtin, names)
+        self.assertLessEqual(set(EXPORT['core']), set(names))
+        for core in ('aro_check', 'edit_file', 'read_file', 'write_file'):
+            self.assertIn(core, EXPORT['core'])
 
-    def test_tojson_lines_are_what_swift_prints(self):
-        self.assertEqual(len(EXPORT['tools_json']), len(EXPORT['tools']))
-        for tool, line in zip(EXPORT['tools'], EXPORT['tools_json']):
-            with self.subTest(tool=tool['function']['name']):
-                self.assertEqual(sf.swift_tojson(tool), line)
+    def test_relevance_table_is_the_swift_one(self):
+        self.assertEqual(EXPORT['named_by_request'], est.named_by_request())
 
     def test_edit_file_arguments_are_the_registry_names(self):
         edit = next(t for t in EXPORT['tools'] if t['function']['name'] == 'edit_file')
@@ -74,107 +67,121 @@ class TestExport(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / 'x.json'
-            p.write_text(json.dumps(dict(EXPORT, export_version=99)))
+            p.write_text(json.dumps(dict(EXPORT, export_version=1)))
             with self.assertRaises(sf.ServedFormatError):
                 sf.load_export(p)
 
+    @unittest.skipUnless(_aro(), 'no `aro` binary available')
+    def test_export_matches_what_the_cli_serves(self):
+        self.assertEqual(est.main(['--check']), 0)
 
-class TestGolden(unittest.TestCase):
-    """Python renders the conversation Swift rendered: same bytes."""
 
-    def test_training_render_equals_the_swift_golden(self):
-        golden = (paths.SERVED_DIR / 'golden_render.txt').read_text()
-        rendered = sf.render_text(sf.render_served(GOLDEN_ROWS), add_generation_prompt=True)
-        self.assertEqual(rendered, golden)
+class TestRelevance(unittest.TestCase):
+    """ToolScope.relevant, applied to a row's user turns."""
 
-    def test_passing_tools_to_the_trainer_would_not_match(self):
-        """Why the section is pre-rendered: transformers' tojson is not swift-jinja's."""
-        msgs = sf.render_served(GOLDEN_ROWS)
-        plain = dict(msgs[0], content=sf.substitute_tool_section(
-            GOLDEN_PROMPT, EXPORT['available_tools_block']))
-        via_tools = sf.render_text([plain] + msgs[1:], add_generation_prompt=True,
-                                   tools=EXPORT['tools'])
-        golden = (paths.SERVED_DIR / 'golden_render.txt').read_text()
-        self.assertNotEqual(via_tools, golden)
-        # ... and the ONLY difference is the per-tool JSON lines.
-        for tool, line in zip(EXPORT['tools'], EXPORT['tools_json']):
-            via_tools = via_tools.replace(json.dumps(tool, ensure_ascii=False), line, 1)
-        self.assertEqual(via_tools, golden)
+    def names(self, turns):
+        return [t['function']['name'] for t in sf.tools_for(turns)]
 
-    def test_first_turn_is_a_prefix_of_round_two(self):
-        msgs = sf.render_served(GOLDEN_ROWS)
-        first = sf.render_text(msgs[:2], add_generation_prompt=True)
-        golden = (paths.SERVED_DIR / 'golden_render.txt').read_text()
-        self.assertTrue(golden.startswith(first))
+    def test_a_plain_request_gets_the_core(self):
+        self.assertEqual(self.names(['Write a hello world app.']), EXPORT['core'])
+
+    def test_naming_a_subject_attaches_its_tool_for_the_rest_of_the_conversation(self):
+        self.assertIn('generate_docs', self.names(['Write the README.']))
+        later = self.names(['Write the README.', 'Now fix main.aro.'])
+        self.assertIn('generate_docs', later)
+        self.assertEqual(later, sorted(later))
+
+
+class TestParityWithTheSwiftRenderer(unittest.TestCase):
+
+    def test_template_is_the_one_the_cli_is_tested_against(self):
+        self.assertEqual(sf.template_source(),
+                         (FIXTURES / 'qwen3_chat_template.jinja').read_text())
+
+    def test_trainer_renders_the_parity_conversation_byte_for_byte(self):
+        """The conversation of make_parity_fixture.py, through this module."""
+        tools = [json.loads(json.dumps(t, sort_keys=True)) for t in [
+            {'type': 'function', 'function': {
+                'name': 'read_file',
+                'description': 'Read a file — with line numbers.\nUse offset for long files.',
+                'parameters': {'type': 'object', 'properties': {
+                    'path': {'type': 'string', 'description': 'Workspace-relative path'},
+                    'offset': {'type': 'integer', 'minimum': 1}},
+                    'required': ['path']}}},
+            {'type': 'function', 'function': {
+                'name': 'aro_check', 'description': 'Check ARO code.',
+                'parameters': {'type': 'object', 'properties': {'path': {'type': 'string'}},
+                               'required': ['path']}}},
+        ]]
+        msgs = sf.render_served([
+            {'role': 'system', 'content': 'You are a test assistant.'},
+            {'role': 'user', 'content': 'Fix main.aro'},
+            {'role': 'assistant', 'content': 'Let me read the file.', 'tool_calls': [
+                {'id': 'call_0', 'type': 'function',
+                 'function': {'name': 'read_file', 'arguments': '{"path": "main.aro"}'}}]},
+            {'role': 'tool', 'tool_call_id': 'call_0', 'content': '1\t(Demo: Example) {'},
+        ], tools=tools)
+        expected = (FIXTURES / 'qwen3_parity_expected.txt').read_text()
+        self.assertEqual(sf.render_text(msgs, add_generation_prompt=True), expected)
+
+    def test_prebaked_equals_passing_sorted_tools_to_the_template(self):
+        msgs = sf.render_served(ROWS)
+        tools = sf.tools_for([m['content'] for m in msgs if m['role'] == 'user'])
+        plain = [dict(msgs[0], content='You are a test prompt.')] + msgs[1:]
+        sorted_tools = [json.loads(json.dumps(t, sort_keys=True)) for t in tools]
+        self.assertEqual(sf.render_text(msgs, add_generation_prompt=True),
+                         sf.render_text(plain, add_generation_prompt=True, tools=sorted_tools))
 
 
 class TestRenderServed(unittest.TestCase):
 
     def test_inline_call_becomes_tool_calls_and_result_becomes_role_tool(self):
-        msgs = sf.render_served(GOLDEN_ROWS)
+        msgs = sf.render_served(ROWS)
         self.assertEqual([m['role'] for m in msgs], ['system', 'user', 'assistant', 'tool'])
         self.assertEqual(msgs[2]['content'], 'Let me check it.')
         self.assertEqual(msgs[2]['tool_calls'][0]['function'],
                          {'name': 'aro_check', 'arguments': '{"path": "./App/main.aro"}'})
         self.assertTrue(msgs[3]['content'].startswith('main.aro:3:38'))
+        self.assertTrue(sf.has_served_tools_section(msgs[0]['content']))
 
     def test_render_is_idempotent(self):
-        once = sf.render_served(GOLDEN_ROWS)
+        once = sf.render_served(ROWS)
         self.assertEqual(sf.render_served(once), once)
-
-    def test_system_prompt_override_and_insertion(self):
-        rows = [{'role': 'user', 'content': 'hi'}, {'role': 'assistant', 'content': 'yo'}]
-        msgs = sf.render_served(rows, system_prompt='P')
-        self.assertEqual(msgs[0]['role'], 'system')
-        self.assertTrue(msgs[0]['content'].startswith('P\n\nAVAILABLE TOOLS'))
-        self.assertTrue(sf.has_served_tools_section(msgs[0]['content']))
 
     def test_malformed_call_is_left_in_the_text(self):
         prose, calls = sf.split_tool_calls('x <tool_call>{not json}</tool_call>')
         self.assertEqual(calls, [])
         self.assertIn('<tool_call>', prose)
 
-    def test_openai_shaped_calls_get_canonical_arguments(self):
-        msgs = sf.render_served([{'role': 'assistant', 'content': '', 'tool_calls': [
-            {'function': {'name': 'grep', 'arguments': '{"pattern":"x","path":"/a"}'}}]}],
-            system_prompt='P')
-        self.assertEqual(msgs[1]['tool_calls'][0]['function']['arguments'],
-                         '{"path": "/a", "pattern": "x"}')
-
-    def test_substitution_matches_swift_semantics(self):
-        block = EXPORT['available_tools_block']
-        appended = sf.substitute_tool_section('No section.', block)
-        self.assertEqual(appended, 'No section.\n\n' + block + '\n')
-        replaced = sf.substitute_tool_section(GOLDEN_PROMPT, block)
-        self.assertNotIn('(stale)', replaced)
-        self.assertIn('\n\nANSWERING', replaced)
-        self.assertEqual(sf.substitute_tool_section(replaced, block), replaced)
-
     def test_expand_assistant_turns(self):
-        msgs = sf.render_served(GOLDEN_ROWS + [{'role': 'assistant', 'content': 'Fixed.'}])
+        msgs = sf.render_served(ROWS + [{'role': 'assistant', 'content': 'Fixed.'}])
         turns = sf.expand_assistant_turns(msgs)
         self.assertEqual(len(turns), 2)
-        self.assertTrue(all(t[-1]['role'] == 'assistant' for t in turns))
         self.assertEqual(turns[-1], msgs)
 
     def test_has_tool_calls(self):
-        self.assertTrue(sf.has_tool_calls({'messages': sf.render_served(GOLDEN_ROWS)}))
+        self.assertTrue(sf.has_tool_calls({'messages': sf.render_served(ROWS)}))
         self.assertFalse(sf.has_tool_calls({'messages': [{'role': 'assistant', 'content': 'x'}]}))
 
 
 class TestPromptContract(unittest.TestCase):
 
-    def test_the_shipped_prompt_carries_the_generated_catalogue(self):
+    def test_prompt_signatures_come_from_the_served_schemas(self):
         prompt = config.build_system_prompt({})
-        self.assertIn(EXPORT['available_tools_block'], prompt)
+        self.assertIn(sf.tool_signatures()['edit_file'], prompt)
+        self.assertIn('edit_file(new_string, old_string, path)', prompt)
         self.assertNotIn('edit_file(path, old, new)', prompt)
-        # aro ask's substitution leaves it unchanged: one list, never two.
-        self.assertEqual(sf.substitute_tool_section(prompt, EXPORT['available_tools_block']),
-                         prompt)
 
     def test_training_prompt_is_the_served_system_turn(self):
         self.assertEqual(config.training_system_prompt({}),
                          sf.served_system_content(config.build_system_prompt({})))
+
+    def test_the_cli_serves_the_prompt_the_export_saw(self):
+        import hashlib
+        self.assertEqual(hashlib.sha256(config.build_system_prompt({}).encode()).hexdigest()[:16],
+                         EXPORT['system_prompt_sha16'],
+                         'build_system_prompt changed since the export: run '
+                         'sync_served_prompt.py, rebuild aro, export_served_tools.py')
 
 
 class TestWiring(unittest.TestCase):
@@ -200,9 +207,8 @@ class TestRealTokenizer(unittest.TestCase):
     def test_apply_chat_template_matches(self):
         from transformers import AutoTokenizer
         tok = AutoTokenizer.from_pretrained(str(QWEN3_SNAPSHOT))
-        self.assertEqual(tok.chat_template, sf.template_source(),
-                         'the committed template is the student family\'s template')
-        msgs = sf.render_served(GOLDEN_ROWS + [{'role': 'assistant', 'content': 'Fixed.'}])
+        self.assertEqual(tok.chat_template, sf.template_source())
+        msgs = sf.render_served(ROWS + [{'role': 'assistant', 'content': 'Fixed.'}])
         self.assertEqual(tok.apply_chat_template(msgs, tokenize=False), sf.render_text(msgs))
 
 

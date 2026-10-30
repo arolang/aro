@@ -92,6 +92,32 @@ public actor MCPClientBridge {
         }
     }
 
+    /// `aro mcp` tools and the built-in each one duplicates (GitLab #937).
+    ///
+    /// `aro mcp` serves agents that have no other way to reach the
+    /// toolchain; `aro ask` has its own registry. Bridging both put
+    /// `aro_mcp_aro_check` beside `aro_check` and five more pairs like it.
+    /// What remains bridged — the graph diff, the plugin and example
+    /// listings, the qualifier list — has no built-in counterpart.
+    static let duplicatesOfBuiltIns: [String: String] = [
+        "aro_mcp_aro_check": "aro_check",
+        "aro_mcp_aro_run": "aro_run",
+        "aro_mcp_aro_test": "aro_test",
+        "aro_mcp_aro_compile": "aro_build",
+        "aro_mcp_aro_parse": "parse_aro",
+        "aro_mcp_aro_actions": "list_actions",
+        "aro_mcp_aro_syntax": "aro_knowledge",
+    ]
+
+    /// Bridged tools minus those a registered built-in already provides.
+    static func withoutDuplicates(_ tools: [AskToolDescriptor],
+                                  of builtIns: Set<String>) -> [AskToolDescriptor] {
+        tools.filter { tool in
+            guard let twin = duplicatesOfBuiltIns[tool.name] else { return true }
+            return !builtIns.contains(twin)
+        }
+    }
+
     private func callTool(name: String, arguments: JSONValue) async throws -> String {
         let argsData = try JSONEncoder().encode(arguments)
         let argsObj = try JSONSerialization.jsonObject(with: argsData)

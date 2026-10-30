@@ -37,7 +37,7 @@ class TestWindow(unittest.TestCase):
             from transformers import AutoTokenizer
             tok = AutoTokenizer.from_pretrained(str(QWEN3))
         first = sl.served_first_turn_tokens(sl.token_counter(tok))
-        self.assertGreater(first, 4096, 'the reason 4096 could not stay')
+        self.assertGreater(first, 2048, 'a served first turn is not short')
         self.assertLessEqual(first + sl.MIN_ANSWER_TOKENS, sl.SERVED_CONTEXT_WINDOW)
 
 
