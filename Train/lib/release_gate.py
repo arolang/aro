@@ -122,7 +122,8 @@ def mcnemar_p(b, c):
 
 class Metric:
     def __init__(self, name, flag, higher_is_better, denominator='all',
-                 floor=None, ceiling=None, required=True):
+                 floor=None, ceiling=None, required=True, job=None,
+                 gating=True):
         self.name = name
         self.flag = flag
         self.higher_is_better = higher_is_better
@@ -130,6 +131,12 @@ class Metric:
         self.floor = floor
         self.ceiling = ceiling
         self.required = required
+        # Only rows of this `aro ask` job (write/fix/question/tools) count, so
+        # one flag yields a rate per job (GitLab #932).
+        self.job = job
+        # A metric that is measured and reported but never refuses: the
+        # model-path functional score next to the served one (GitLab #931).
+        self.gating = gating
 
     def __repr__(self):  # pragma: no cover - debugging aid
         return f'<Metric {self.name}>'
@@ -149,6 +156,20 @@ METRICS = [
     Metric('tool_leak_rate',        'tool_leak',           False, 'all',       ceiling=0.02),
     Metric('url_contam_rate',       'url_contam',          False, 'all',       ceiling=0.05),
 ]
+
+# The served path (GitLab #931): the functional benchmark run through
+# `aro ask` itself (`served_eval`), overall and per job. These are the
+# promotion criterion — the score of the system users run — and like the two
+# metrics above they are `required=False` only until a release has recorded
+# them; after that, a candidate without them is refused for dropping a metric.
+# `model_pass` is the same benchmark through in-process generation, kept so the
+# train/serve gap is visible, and never a reason to refuse on its own.
+SERVED_JOBS = ('write', 'fix', 'question', 'tools')
+METRICS += [Metric('served_pass_rate', 'served_pass', True, 'all', required=False)]
+METRICS += [Metric(f'served_{job}_pass_rate', 'served_pass', True, 'all',
+                   required=False, job=job) for job in SERVED_JOBS]
+METRICS += [Metric('model_pass_rate', 'model_pass', True, 'all',
+                   required=False, gating=False)]
 
 METRICS_BY_NAME = {m.name: m for m in METRICS}
 
@@ -203,6 +224,8 @@ def _defined(row, metric):
     if metric.denominator not in ('all', 'has_code', 'graded', 'tool_task'):
         raise ValueError(f'unknown denominator {metric.denominator!r}')
     if _raw(row, metric.flag) is None:
+        return False
+    if metric.job is not None and row.get('job', 'write') != metric.job:
         return False
     if metric.denominator == 'has_code':
         return bool(row.get('has_code'))
@@ -441,6 +464,10 @@ def evaluate(candidate, baseline=None, baseline_version=None,
 
     for metric in metrics:
         entry = {}
+        # A non-gating metric reports what would have been a breach
+        # under `notes` and never refuses (GitLab #931).
+        breaches = (report.breaches if metric.gating
+                    else entry.setdefault('notes', []))
         cand_rate = rate(candidate, metric)
         base_rate = rate(baseline, metric) if baseline is not None else None
         entry['candidate'] = cand_rate
@@ -448,7 +475,7 @@ def evaluate(candidate, baseline=None, baseline_version=None,
 
         # A metric the previous release measured and this one does not.
         if base_rate is not None and cand_rate is None:
-            report.breaches.append(
+            breaches.append(
                 f'{metric.name} is missing from the candidate sweep but v'
                 f'{baseline_version or "?"} recorded {base_rate:.1%} — a metric '
                 'may not be dropped to pass the gate')
@@ -458,7 +485,7 @@ def evaluate(candidate, baseline=None, baseline_version=None,
 
         if cand_rate is None:
             if metric.required and baseline is None:
-                report.breaches.append(
+                breaches.append(
                     f'{metric.name} was not measured; the gate cannot certify a '
                     'model on metrics it does not have')
                 entry['verdict'] = 'missing'
@@ -480,7 +507,7 @@ def evaluate(candidate, baseline=None, baseline_version=None,
                 if p < alpha:
                     verdict = 'REGRESSION'
                     delta = abs(cand_rate - base_rate)
-                    report.breaches.append(
+                    breaches.append(
                         f'{metric.name} regressed against v{baseline_version or "?"}: '
                         f'{base_rate:.1%} → {cand_rate:.1%} ({delta:.1%} worse); '
                         f'{b} prompts got worse and {c} got better on the same '
@@ -498,7 +525,7 @@ def evaluate(candidate, baseline=None, baseline_version=None,
                     # point estimate sits outside the candidate's interval.
                     if hi < base_good:
                         verdict = 'REGRESSION'
-                        report.breaches.append(
+                        breaches.append(
                             f'{metric.name} regressed against v{baseline_version or "?"}: '
                             f'{base_rate:.1%} → {cand_rate:.1%}, and the whole 95% '
                             f'interval for the candidate ({lo:.1%}–{hi:.1%}) lies '
@@ -510,12 +537,12 @@ def evaluate(candidate, baseline=None, baseline_version=None,
 
         # ── Absolute floors, demoted to a collapse net ────────────────────────
         if metric.floor is not None and cand_rate < metric.floor:
-            report.breaches.append(
+            breaches.append(
                 f'{metric.name} {cand_rate:.1%} is below the absolute floor '
                 f'{metric.floor:.0%}')
             verdict = 'FLOOR' if verdict != 'REGRESSION' else verdict
         if metric.ceiling is not None and cand_rate > metric.ceiling:
-            report.breaches.append(
+            breaches.append(
                 f'{metric.name} {cand_rate:.1%} is above the absolute ceiling '
                 f'{metric.ceiling:.0%}')
             verdict = 'CEILING' if verdict != 'REGRESSION' else verdict
