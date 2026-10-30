@@ -168,13 +168,14 @@ public actor AskSession {
         async let vectorReady: Void = vectorStore.load()
         async let mcpReady: Void = (config.skipMCP ? () : startMCPBridges())
         async let resolvedEntry = modelManager.entry(for: config.model)
-        async let resolvedDir = modelManager.modelDirectory(for: config.model)
+        // The file for THIS platform's format: config.json for MLX, the .gguf
+        // for llama-server, which cannot open a config.json (GitLab #940).
+        async let resolvedFile = modelManager.primaryFileURL(for: config.model)
 
         try await vectorReady
         await mcpReady
         let entry = try await resolvedEntry
-        let dir = await resolvedDir
-        let modelFile = dir.appendingPathComponent(entry.primaryFile)
+        let modelFile = await resolvedFile
         let selected = try await BackendFactory.detect(
             modelIdentifier: config.model,
             modelPath: modelFile

@@ -41,8 +41,18 @@ public struct AskCommand: AsyncParsableCommand {
 
             BACKEND SELECTION (automatic):
               1. $ARO_ASK_ENDPOINT  (OpenAI-compatible URL)
-              2. llama-server       (GGUF via llama.cpp)
-              3. mlx_lm.server     (Apple Silicon via mlx-lm)
+              2. native MLX         (Apple Silicon, in-process, safetensors)
+              3. llama-server       (GGUF via llama.cpp; Linux, or ARO_ASK_FORMAT=gguf;
+                                     downloaded on first use if not on PATH)
+              4. mlx_lm.server      (macOS, Python mlx-lm)
+            The weights follow the backend: MLX safetensors from the model's
+            repo, or its GGUF build (ARO-Lang/aro-coder-gguf) for llama-server.
+
+            SPECULATIVE DECODING (opt-in):
+              aro ask --draft-model ~/models/aro-draft-4bit "…"
+            A small model with the same tokenizer proposes tokens and the
+            main model verifies them; the answer is unchanged, only faster.
+            An MLX directory for the native backend, a .gguf for llama-server.
 
             The conversation is persisted to .context (YAML) in the current
             working directory. Use /clean to start fresh.
@@ -81,6 +91,9 @@ public struct AskCommand: AsyncParsableCommand {
     @Option(name: .long, help: "File to focus on: its current content is injected into every request so the model treats it as \"the open file\". In the REPL, change it with /file <path>.")
     public var file: String?
 
+    @Option(name: .long, help: "Opt-in speculative decoding: a small draft model sharing the main model's tokenizer (an MLX directory, or a .gguf for llama-server). Same answers, faster decoding. Sets ARO_ASK_DRAFT_MODEL.")
+    public var draftModel: String?
+
     @Option(name: .long, help: "Export this session's repair log as training seeds into DIR, then exit. Re-validates every repair against this build, strips paths and usernames, and labels each one with the diagnostic it fixed.")
     public var exportTraining: String?
 
@@ -92,6 +105,9 @@ public struct AskCommand: AsyncParsableCommand {
         // whether to surface model-load and runner output. The flag is
         // just sugar for setting it.
         if verbose { setenv("ARO_ASK_VERBOSE", "1", 1) }
+        // The backends read the draft from the environment, like the
+        // verbose switch, so every provider sees one setting (GitLab #939).
+        if let draftModel { setenv("ARO_ASK_DRAFT_MODEL", draftModel, 1) }
 
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
 
@@ -237,10 +253,11 @@ public struct AskCommand: AsyncParsableCommand {
         case "/model":
             let manager = try ModelManager()
             let entry = try await manager.entry(for: model)
-            let dir = await manager.modelDirectory(for: model)
+            let file = await manager.primaryFileURL(for: model)
             let installed = await manager.isInstalled(model)
             print("\(Style.bold)model:\(Style.reset)     \(model)")
-            print("\(Style.bold)path:\(Style.reset)      \(dir.path)")
+            print("\(Style.bold)format:\(Style.reset)    \(manager.format.rawValue)")
+            print("\(Style.bold)path:\(Style.reset)      \(file.path)")
             print("\(Style.bold)backend:\(Style.reset)   \(entry.backend)")
             print("\(Style.bold)context:\(Style.reset)   \(entry.contextLength ?? 0)")
             print("\(Style.bold)installed:\(Style.reset) \(installed ? Style.green + "yes" : Style.red + "no")\(Style.reset)")

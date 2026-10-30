@@ -155,17 +155,23 @@ public enum LlamaServerProvisioner {
             binary = try extractTarGz(archivePath, to: tempDir)
         }
 
-        // Move to cache
-        if FileManager.default.fileExists(atPath: cachedBinary.path) {
-            try FileManager.default.removeItem(at: cachedBinary)
+        // Move to cache — the whole directory, not the binary alone: current
+        // releases link llama-server against libllama/libggml* shipped beside
+        // it (rpath $ORIGIN / @loader_path), so a lone copy cannot start.
+        // `bin/llama-server` is a link into that directory (GitLab #940).
+        let fm = FileManager.default
+        let installDir = cacheDir.appendingPathComponent("llama.cpp")
+        if fm.fileExists(atPath: installDir.path) {
+            try fm.removeItem(at: installDir)
         }
-        try FileManager.default.copyItem(at: binary, to: cachedBinary)
-
-        // Make executable
-        try FileManager.default.setAttributes(
-            [.posixPermissions: 0o755],
-            ofItemAtPath: cachedBinary.path
-        )
+        try fm.copyItem(at: binary.deletingLastPathComponent(), to: installDir)
+        let installed = installDir.appendingPathComponent(binary.lastPathComponent)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: installed.path)
+        if (try? fm.destinationOfSymbolicLink(atPath: cachedBinary.path)) != nil
+            || fm.fileExists(atPath: cachedBinary.path) {
+            try fm.removeItem(at: cachedBinary)
+        }
+        try fm.createSymbolicLink(at: cachedBinary, withDestinationURL: installed)
 
         // Verify it runs
         let result = try? ProcessRunner.runAndCapture(
@@ -181,61 +187,82 @@ public enum LlamaServerProvisioner {
 
     // MARK: - Release resolution
 
-    private struct ReleaseAsset {
+    struct ReleaseAsset: Equatable {
         let name: String
         let url: URL
         let size: Int64
     }
 
+    /// Recent releases, newest first. Not `/releases/latest`: llama.cpp's
+    /// "latest" is a source-only tag (v0.8.0, one asset) while the binaries
+    /// ship on the `bNNNNN` builds, so "latest" never had a llama-server to
+    /// offer (GitLab #940).
     private static func resolveAsset() async throws -> ReleaseAsset {
-        // Fetch latest release from GitHub API
-        let apiURL = URL(string: "https://api.github.com/repos/ggerganov/llama.cpp/releases/latest")!
+        let apiURL = URL(string: "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15")!
         var request = URLRequest(url: apiURL)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 30
 
         let (data, _) = try await URLSession.shared.data(for: request)
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let assets = json["assets"] as? [[String: Any]] else {
+        guard let releases = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             throw LMBackendError.downloadFailed("Could not parse GitHub releases API")
         }
-
-        // Find the right asset for this platform
-        let pattern = assetPattern()
-        guard let asset = assets.first(where: { ($0["name"] as? String ?? "").contains(pattern) }),
-              let name = asset["name"] as? String,
-              let urlStr = asset["browser_download_url"] as? String,
-              let url = URL(string: urlStr) else {
+        let patterns = assetPatterns()
+        guard let asset = selectAsset(releases: releases, patterns: patterns) else {
             throw LMBackendError.downloadFailed(
-                "No llama-server release found matching '\(pattern)'. "
-                + "Install manually: https://github.com/ggerganov/llama.cpp/releases"
+                "No llama-server release found matching \(patterns). "
+                + "Install manually: https://github.com/ggml-org/llama.cpp/releases"
             )
         }
-
-        let size = (asset["size"] as? Int64) ?? 0
-        return ReleaseAsset(name: name, url: url, size: size)
+        return asset
     }
 
-    /// Return the asset filename pattern for the current platform.
-    private static func assetPattern() -> String {
+    /// The first asset, in release order, whose name carries the most
+    /// preferred pattern any release offers. Runtime-only bundles
+    /// (`cudart-…`) and the UI tarball are not llama-server.
+    static func selectAsset(releases: [[String: Any]], patterns: [String]) -> ReleaseAsset? {
+        for release in releases {
+            let assets = release["assets"] as? [[String: Any]] ?? []
+            for pattern in patterns {
+                for asset in assets {
+                    guard let name = asset["name"] as? String,
+                          name.hasPrefix("llama-"),
+                          name.contains("-bin-\(pattern)"),
+                          name.hasSuffix(".tar.gz") || name.hasSuffix(".zip"),
+                          let urlStr = asset["browser_download_url"] as? String,
+                          let url = URL(string: urlStr) else { continue }
+                    let size = (asset["size"] as? Int64)
+                        ?? (asset["size"] as? Int).map(Int64.init) ?? 0
+                    return ReleaseAsset(name: name, url: url, size: size)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Asset-name patterns for this platform, most preferred first. Linux
+    /// builds are published as `ubuntu-*`; the CUDA ones carry the toolkit
+    /// version (`ubuntu-cuda-12.8-x64`), so they are matched by prefix and
+    /// architecture rather than by an exact name.
+    static func assetPatterns(hasCUDA: Bool = ProcessRunner.which("nvidia-smi") != nil) -> [String] {
         #if os(macOS)
         #if arch(arm64)
-        return "macos-arm64"
+        return ["macos-arm64"]
         #else
-        return "macos-x64"
+        return ["macos-x64"]
         #endif
-        #elseif os(Linux)
+        #else
         #if arch(arm64)
-        return "linux-arm64"
+        let arch = "arm64"
         #else
-        // Prefer CUDA build if nvidia-smi is available
-        if ProcessRunner.which("nvidia-smi") != nil {
-            return "linux-x64-cuda"
-        }
-        return "linux-x64"
+        let arch = "x64"
         #endif
-        #else
-        return "linux-x64"
+        var out: [String] = []
+        if hasCUDA {
+            out += ["ubuntu-cuda-13.4-\(arch)", "ubuntu-cuda-12.8-\(arch)"]
+        }
+        out += ["ubuntu-\(arch)", "linux-\(arch)"]
+        return out
         #endif
     }
 
