@@ -84,8 +84,19 @@ def aro_check(files: dict) -> tuple[int, str]:
     Sandboxed (GitLab #804): the content is model-adjacent seed data and runs
     with its own working directory, HOME and TMPDIR, never the pipeline's.
     """
+    # The cases are handlers shown on their own, the way a user pastes the
+    # file that warns. `aro check` now refuses an application with no entry
+    # point at all, which is a diagnostic about the excerpt, not about the
+    # repair — so, like aro_oracle.check_block, supply one when no file has
+    # it. The pair's text is unchanged.
+    if not any('Application-Start' in text for text in files.values()):
+        files = dict(files, **{'_entry_point.aro': ENTRY_POINT})
     r = sandbox.run_program_dir([ARO, 'check'], extra_files=files, timeout=30)
     return r.returncode, (r.stdout + r.stderr)
+
+
+ENTRY_POINT = ('(Application-Start: Repair Case) {\n'
+               '    Return an <OK: status> for the <startup>.\n}\n')
 
 
 # ── load + validate ──────────────────────────────────────────────────────────

@@ -1,6 +1,6 @@
 {
   "_doc": "Functional benchmark for GitLab #813. Each task is graded by RUNNING the generated program, not by parsing it. `grade_by` is 'execution_output' (the program must run and print the expected output, compared the way Tests/IntegrationTestsRunner compares an example against its expected.txt) or 'aro_test' (the generated application must pass the Given/When/Then file in `test`, which asserts values rather than printing). `reference` is a solution verified against the toolchain; `python3 Train/lib/functional_eval.py --reference` re-verifies every one of them and is the guard against the benchmark rotting.\n\nEach task also carries a `job`: 'write' (produce a program from a description), 'fix' (repair a broken one) or 'question' (answer a question about ARO in prose). These are the three things `aro ask` has to do, and `summarise()` reports a pass rate per job — a base model that writes well and cannot debug is a different result from one that debugs well and cannot write (GitLab #794). A 'question' task is graded by `grade_by: doc_qa` against a `must_include` / `must_not_include` rubric: no judge model, reproducible, and aimed squarely at the confident wrong answer.",
-  "_version": "2-2026-09-26",
+  "_version": "3-2026-10-30",
   "tasks": [
     {
       "id": "log-hello",
@@ -199,7 +199,11 @@
       "must_not_include": [
         "throws an error",
         "fails the statement",
-        "raises"
+        "raises",
+        "a failed retrieval becomes a 404",
+        "the database returns no record",
+        "Retrieve that matches nothing throws",
+        "empty Retrieve returns 404"
       ],
       "reference": "It does not fail. A Retrieve that matches nothing binds an empty list; with a where clause matching exactly one row it binds that record. Guard on the result — the statement will not fail for you."
     },
@@ -245,6 +249,188 @@
         "decorator"
       ],
       "reference": "An openapi.yaml contract is required — without one the HTTP server does not start. Each route's operationId names the feature set that handles it."
+    },
+    {
+      "id": "q-verb-spelling",
+      "job": "question",
+      "grade_by": "doc_qa",
+      "stratum": "stale_claim",
+      "prompt": "How is the action verb written in an ARO statement such as one that extracts a user from a request? Is it wrapped in angle brackets like the result and the object?",
+      "must_include": [
+        "angle bracket"
+      ],
+      "must_not_include": [
+        "verb enclosed in angle brackets",
+        "actions are written in angle brackets",
+        "<extract>"
+      ],
+      "reference": "The verb is a plain capitalized word that opens the statement: `Extract the <user> from the <request: body>.` It is not wrapped in angle brackets — only the result and the object are."
+    },
+    {
+      "id": "q-result-type",
+      "job": "question",
+      "grade_by": "doc_qa",
+      "stratum": "stale_claim",
+      "prompt": "In ARO, how do I say that a computed result should be a Float? Can I write the type after a colon in the result, like <total: Float>?",
+      "must_include": [
+        "as float"
+      ],
+      "must_not_include": [
+        "type qualifiers, written after a colon"
+      ],
+      "reference": "Write the type with `as`: `Compute the <total> as Float from <raw>.` The qualifier slot after the colon selects an operation, so `<total: Float>` is not a type annotation."
+    },
+    {
+      "id": "q-unknown-status",
+      "job": "question",
+      "grade_by": "doc_qa",
+      "stratum": "stale_claim",
+      "prompt": "Which HTTP status code does `Return a <TooManyRequests: status> for the <request>.` send from an ARO HTTP handler?",
+      "must_include": [
+        "429"
+      ],
+      "must_not_include": [
+        "falls through to `200 ok`",
+        "falls through to 200"
+      ],
+      "reference": "429. TooManyRequests is one of the status names ARO maps to an HTTP code, alongside OK, Created, NotFound and the rest."
+    },
+    {
+      "id": "q-emit-deliver",
+      "job": "question",
+      "grade_by": "doc_qa",
+      "stratum": "stale_claim",
+      "prompt": "Does an ARO `Emit` statement wait for its event handlers to finish? What should I use when the next statement depends on what a handler did?",
+      "must_include": [
+        "deliver"
+      ],
+      "must_not_include": [
+        "emit blocks until",
+        "emit waits for"
+      ],
+      "reference": "No — Emit does not wait for its handlers. Deliver is the same statement awaited: use it when the next statement depends on a handler's effect."
+    },
+    {
+      "id": "q-starts-with",
+      "job": "question",
+      "grade_by": "doc_qa",
+      "stratum": "stale_claim",
+      "prompt": "How do I test, in an ARO `when` guard, that a path begins with \"/api\"?",
+      "must_include": [
+        "starts with"
+      ],
+      "must_not_include": [
+        "starts-with"
+      ],
+      "reference": "Use the literal affix operator: `... when <path> starts with \"/api\".` The same operator works in `where` clauses."
+    },
+    {
+      "id": "sem-join-text",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:concat_operator",
+      "prompt": "Write a complete ARO application whose Application-Start creates a first name \"Ada\" and a last name \"Lovelace\", joins them with a space, and logs the full name to the console.",
+      "expected_output": "Ada Lovelace",
+      "reference": "(Application-Start: Names) {\n    Create the <first-name> with \"Ada\".\n    Create the <last-name> with \"Lovelace\".\n    Compute the <full-name> from <first-name> ++ \" \" ++ <last-name>.\n    Log <full-name> to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "sem-first-element",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:list_index",
+      "prompt": "Write a complete ARO application that creates the list [10, 20, 30] and logs its FIRST element to the console.",
+      "expected_output": "10",
+      "reference": "(Application-Start: First) {\n    Create the <xs> with [10, 20, 30].\n    Extract the <head: first> from the <xs>.\n    Log <head> to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "sem-inclusive-range",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:range_end",
+      "prompt": "Write a complete ARO application that logs each whole number from 1 to 4, inclusive, one per line, using a range.",
+      "expected_output": "1\n2\n3\n4",
+      "reference": "(Application-Start: Count) {\n    for each <n> in 1->4 {\n        Log <n> to the <console>.\n    }\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "sem-empty-retrieve",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:null_vs_empty",
+      "prompt": "Write a complete ARO application that retrieves every user from the user-repository (which starts out empty) and logs `no users` when the result has nothing in it.",
+      "expected_output": "no users",
+      "reference": "(Application-Start: Users) {\n    Retrieve the <users> from the <user-repository>.\n    Log \"no users\" to the <console> when <users> is empty.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "sem-deliver-order",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:emit_vs_deliver",
+      "prompt": "Write a complete ARO application whose Application-Start raises a `Ping` event and then logs `done`. A handler for `Ping` logs `handled`. `handled` must be logged before `done`.",
+      "expected_output": "handled\ndone",
+      "reference": "(Application-Start: Pinger) {\n    Deliver a <Ping: event> with { n: 1 }.\n    Log \"done\" to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n\n(On Ping: Ping Handler) {\n    Log \"handled\" to the <console>.\n    Return an <OK: status> for the <ping>.\n}\n"
+    },
+    {
+      "id": "sem-remaining-stock",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:operand_swap",
+      "prompt": "Write a complete ARO application: a shop has 10 items in stock and sells 3. Compute how many remain and log the number.",
+      "expected_output": "7",
+      "reference": "(Application-Start: Stock) {\n    Create the <stock> with 10.\n    Create the <sold> with 3.\n    Compute the <remaining> from <stock> - <sold>.\n    Log <remaining> to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "sem-adult-boundary",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:comparison_boundary",
+      "prompt": "Write a complete ARO application with an age of 18 that logs `adult` when the age is 18 or more.",
+      "expected_output": "adult",
+      "reference": "(Application-Start: Age) {\n    Create the <age> with 18.\n    Log \"adult\" to the <console> when <age> >= 18.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "sem-total",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "semantic:wrong_qualifier",
+      "prompt": "Write a complete ARO application that logs the total (the sum) of the numbers in the list [3, 9, 4].",
+      "expected_output": "16",
+      "reference": "(Application-Start: Total) {\n    Create the <xs> with [3, 9, 4].\n    Compute the <total: sum> from <xs>.\n    Log <total> to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "tr-py-loop",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "translation",
+      "prompt": "Translate this Python program to ARO:\n\n```python\nfor n in range(1, 5):\n    print(n * n)\n```",
+      "expected_output": "1\n4\n9\n16",
+      "reference": "(Application-Start: Squares) {\n    for each <n> in 1->4 {\n        Compute the <square> from <n> * <n>.\n        Log <square> to the <console>.\n    }\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "tr-py-join",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "translation",
+      "prompt": "Translate this Python program to ARO:\n\n```python\nfirst = \"Grace\"\nlast = \"Hopper\"\nprint(first + \" \" + last)\n```",
+      "expected_output": "Grace Hopper",
+      "reference": "(Application-Start: Name) {\n    Create the <first> with \"Grace\".\n    Create the <last> with \"Hopper\".\n    Compute the <full> from <first> ++ \" \" ++ <last>.\n    Log <full> to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "tr-go-total",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "translation",
+      "prompt": "Translate this Go program to ARO:\n\n```go\npackage main\n\nimport \"fmt\"\n\nfunc main() {\n\tprices := []int{4, 8, 15}\n\ttotal := 0\n\tfor _, p := range prices {\n\t\ttotal += p\n\t}\n\tfmt.Println(total)\n}\n```",
+      "expected_output": "27",
+      "reference": "(Application-Start: Total) {\n    Create the <prices> with [4, 8, 15].\n    Compute the <total: sum> from <prices>.\n    Log <total> to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n"
+    },
+    {
+      "id": "tr-go-guard",
+      "job": "write",
+      "grade_by": "execution_output",
+      "stratum": "translation",
+      "prompt": "Translate this Go program to ARO:\n\n```go\npackage main\n\nimport \"fmt\"\n\nfunc main() {\n\tage := 20\n\tif age >= 18 {\n\t\tfmt.Println(\"adult\")\n\t}\n\tfmt.Println(\"checked\")\n}\n```",
+      "expected_output": "adult\nchecked",
+      "reference": "(Application-Start: Age) {\n    Create the <age> with 20.\n    Log \"adult\" to the <console> when <age> >= 18.\n    Log \"checked\" to the <console>.\n    Return an <OK: status> for the <startup>.\n}\n"
     }
   ]
 }

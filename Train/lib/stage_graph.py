@@ -69,6 +69,11 @@ _CATALOGS = ('train:lib/aro_action_catalog.json',
 _GATE = ('aro',) + _CATALOGS
 _KB = 'work:02_knowledge/knowledge.json'
 _EXAMPLES = 'repo:Examples'
+# What lib/stale_prose.py judges a documentation passage by (GitLab #928):
+# the known-stale passages, the doc examples known to fail, and the catalogs
+# for when there is no binary to ask.
+_STALE = ('train:data/corpus/stale_passages.json',
+          'repo:Scripts/doc-examples-baseline.txt')
 
 
 def _io(inputs=(), outputs=(), resume=(), **kw):
@@ -91,13 +96,14 @@ STAGES = {
         outputs=('work:02_knowledge/manifest.json',)),
     '04_knowledge_extraction': _io(
         inputs=('work:02_knowledge/manifest.json',
-                'repo:Sources/ARORuntime/Actions', _EXAMPLES, 'aro'),
+                'repo:Sources/ARORuntime/Actions', _EXAMPLES, 'aro',
+                *_STALE, *_CATALOGS),
         outputs=(_KB,)),
     '05_material_seeding': _io(
         inputs=('train:data/corpus/material', 'pairs:<', *_GATE),
         outputs=('pairs:03_material', 'pairs:03_material_runner')),
     '06_llm_knowledge_extraction': _io(
-        inputs=(_KB, 'app:', 'repo:Book', 'pairs:<', *_GATE),
+        inputs=(_KB, 'app:', 'repo:Book', 'pairs:<', *_GATE, *_STALE),
         outputs=('pairs:NB04',)),
     '07_warmstart_finetune': _io(
         inputs=(_KB, 'pairs:<', *_GATE),
@@ -111,7 +117,8 @@ STAGES = {
         outputs=('work:05_exec_pairs/exec_pairs.jsonl', 'pairs:NB07'),
         resume=('work:05_exec_pairs/exec_pairs.jsonl',)),
     '10_book_qa_pairs': _io(
-        inputs=('repo:Book', 'repo:Proposals', _KB, 'pairs:<', *_GATE),
+        inputs=('repo:Book', 'repo:Proposals', _KB, 'pairs:<', *_GATE,
+                *_STALE),
         outputs=('pairs:NB08',)),
     '11_synthetic_data_generation': _io(
         inputs=(_KB, 'pairs:<', _EXAMPLES, 'app:', *_GATE),
@@ -149,6 +156,37 @@ STAGES = {
     '16_eval_derived_merge': _io(
         inputs=('train:data/corpus/eval_derived', 'pairs:<', *_GATE),
         outputs=('pairs:NB15b',)),
+    # Script stages that write training data (GitLab #797); see Train/README.md.
+    '28_diagnostic_repairs': _io(
+        inputs=('train:data/corpus/seeds/28_repairs', 'pairs:<', *_GATE),
+        outputs=('pairs:NB28_repairs',)),
+    '30_fim_pairs': _io(
+        inputs=(_EXAMPLES, 'app:', 'pairs:<', *_GATE),
+        outputs=('pairs:NB30_fim',)),
+    # Ground-truth applications, tests and plugin scaffolds; the teacher
+    # writes the tests for examples that have none (its prompts need the KB's
+    # system prompt).
+    '36_full_application_pairs': _io(
+        inputs=(_EXAMPLES, _KB, 'pairs:<', *_GATE),
+        outputs=('pairs:NB36_apps', 'pairs:NB36_tests?', 'pairs:NB36_plugins')),
+    # Python/Go written by the teacher, kept on identical output (GitLab #929).
+    # Optional output: without a model (or `go`) it may legitimately add none.
+    '39_translation_pairs': _io(
+        inputs=('train:data/corpus/material/curated.jsonl', _EXAMPLES,
+                'pairs:<', *_GATE),
+        outputs=('pairs:NB39_translation?',)),
+    '38_ask_feedback_pairs': _io(
+        inputs=('train:data/corpus/seeds/ask_feedback', 'pairs:<', *_GATE),
+        outputs=('pairs:NB38_ask?', 'work:preference/ask_feedback_pairs.jsonl?')),
+    # Preference pairs for the student (GitLab #799, #927). Rewritten whole
+    # on every run; the schema is in scripts/35_preference_pairs.py and the
+    # paths in lib/paths.py (PREFERENCE_DIR). Its sources are every earlier
+    # pair, the curated material, and the Examples run against expected.txt.
+    '35_preference_pairs': _io(
+        inputs=('train:data/corpus/material/curated.jsonl', _EXAMPLES,
+                'pairs:<', *_GATE),
+        outputs=('work:preference/semantic_pairs.jsonl',
+                 'work:preference/repair_pairs.jsonl')),
     '17_dataset_assembly': _io(
         inputs=('work:04_validated/valid_samples.jsonl',
                 'work:04_validated/all_samples.jsonl', 'pairs:*', _KB,

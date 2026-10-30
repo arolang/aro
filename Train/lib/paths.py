@@ -102,6 +102,12 @@ MODELS_DIR        = OUTPUT_DIR / 'models'
 RELEASE_DIR       = OUTPUT_DIR / 'release'
 FIX_PAIRS_DIR     = WORK_DIR / 'fix_pairs'       # fix_training_data.py output
 GIT_PAIRS_DIR     = WORK_DIR / 'git_pairs'       # git_*_pairs.jsonl
+# Preference (DPO) pairs for the student: one JSONL file per producing stage,
+# every row {prompt, chosen, rejected, reason, reason_class, origin, oracle,
+# kind, source, aro_version, …} — see scripts/35_preference_pairs.py.
+PREFERENCE_DIR    = WORK_DIR / 'preference'
+SEMANTIC_PAIRS_FILE = PREFERENCE_DIR / 'semantic_pairs.jsonl'   # GitLab #927
+REPAIR_PAIRS_FILE   = PREFERENCE_DIR / 'repair_pairs.jsonl'     # GitLab #799
 
 
 def charts_dir(day=None) -> Path:
