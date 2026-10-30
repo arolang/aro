@@ -217,6 +217,8 @@ public actor NativeMLXBackend: LMBackend {
         container = nil
     }
 
+    public func dropCaches() async { dropPromptCache() }
+
     public func chat(request: LMChatRequest) async throws -> LMChatResponse.Choice.Message {
         try await chat(request: request, onText: nil)
     }

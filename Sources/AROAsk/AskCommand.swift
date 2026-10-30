@@ -72,6 +72,15 @@ public struct AskCommand: AsyncParsableCommand {
     @Flag(name: .long, help: "One-shot, for machines: print the turn as one JSON object — reply, first answer, messages, tool calls, self-repair attempts, rendered trajectory, per-round telemetry — instead of text. Implies --no-stream; status lines go into the object.")
     public var json: Bool = false
 
+    @Flag(name: .long, help: "Keep the model loaded and answer one-shot `aro ask` invocations from it over a local socket, until idle for --idle-timeout seconds.")
+    public var serve: Bool = false
+
+    @Option(name: .long, help: "With --serve: seconds without a request before the server unloads the model and exits (default 900).")
+    public var idleTimeout: Double = 900
+
+    @Flag(name: .long, help: "Load the model in this process even when an `aro ask --serve` for it is running.")
+    public var noResident: Bool = false
+
     @Flag(name: .long, help: "Do not stream the answer as it is generated; print it when it is finished.")
     public var noStream: Bool = false
 
@@ -120,6 +129,11 @@ public struct AskCommand: AsyncParsableCommand {
             return
         }
 
+        if serve {
+            try await runServe()
+            return
+        }
+
         let firstWord = prompt.first ?? ""
 
         // Slash commands that run offline
@@ -139,8 +153,10 @@ public struct AskCommand: AsyncParsableCommand {
             return
         }
 
-        // One-shot prompt
-        let session = AskSession(config: sessionConfig(cwd: cwd))
+        // One-shot prompt — from a resident model when one is up (GitLab #936).
+        var oneShot = sessionConfig(cwd: cwd)
+        oneShot.useResidentModel = !noResident
+        let session = AskSession(config: oneShot)
         let manager = try ModelManager()
         try await ensureModel(manager: manager)
         try await session.prepare(modelManager: manager)
@@ -166,6 +182,7 @@ public struct AskCommand: AsyncParsableCommand {
         var config = sessionConfig(cwd: cwd)
         config.quiet = true
         config.streamOutput = false
+        config.useResidentModel = !noResident
         let session = AskSession(config: config)
         let events = EventCollector()
         await session.setEventSink { event in
@@ -187,6 +204,34 @@ public struct AskCommand: AsyncParsableCommand {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         print(String(decoding: try encoder.encode(record), as: UTF8.self))
         if record.error != nil { throw ExitCode.failure }
+    }
+
+    // MARK: - Resident model (GitLab #936)
+
+    /// `aro ask --serve`: load the model once and answer generation requests
+    /// from one-shot invocations until idle.
+    private func runServe() async throws {
+        let manager = try ModelManager()
+        try await ensureModel(manager: manager)
+        let entry = try await manager.entry(for: model)
+        let dir = await manager.modelDirectory(for: model)
+        let backend = try await BackendFactory.detect(
+            modelIdentifier: model, modelPath: dir.appendingPathComponent(entry.primaryFile))
+        await backend.setContextWindow(entry.contextLength ?? 8192)
+        try await backend.start()
+        let server = ResidentServer(backend: backend, model: model, idleTimeout: idleTimeout)
+        // The server blocks on its socket; give it a thread of its own rather
+        // than one of the concurrency pool's.
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            Thread.detachNewThread {
+                cont.resume(with: Result {
+                    try server.run { line in
+                        FileHandle.standardError.write(Data("[aro ask --serve] \(line)\n".utf8))
+                    }
+                })
+            }
+        }
+        await backend.stop()
     }
 
     // MARK: - Request dump (#920, #937)

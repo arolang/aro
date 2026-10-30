@@ -299,9 +299,15 @@ public protocol LMBackend: Sendable {
     /// backend that renders it itself (GitLab #946). nil from the others:
     /// a server renders its prompt where the client cannot see it.
     func renderedPrompt(for request: LMChatRequest, addGenerationPrompt: Bool) async -> String?
+
+    /// Release what can be rebuilt — a prompt cache — under memory pressure
+    /// (GitLab #936).
+    func dropCaches() async
 }
 
 public extension LMBackend {
+    func dropCaches() async {}
+
     func renderedPrompt(for request: LMChatRequest, addGenerationPrompt: Bool) async -> String? {
         nil
     }

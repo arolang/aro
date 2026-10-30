@@ -93,6 +93,9 @@ aro ask --json "write a greeter"   # One turn as one JSON object: reply,
 aro ask --stats "…"      # + rounds, prompt/cached tokens, prefill, TTFT,
                          # decode tok/s on stderr; --telemetry-log FILE
                          # appends the per-round rows as JSONL (GitLab #942)
+aro ask --serve          # Keep the model resident; one-shot `aro ask`
+                         # invocations generate on it over a local socket
+                         # (idle timeout 900 s; --no-resident opts out, #936)
 aro ask --dump-request "write a greeter"
                          # The first request, as JSON, without loading a
                          # model: the exact system prompt and tool schemas

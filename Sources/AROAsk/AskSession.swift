@@ -39,6 +39,10 @@ public struct AskSessionConfig: Sendable {
     /// The CLI turns it on for a terminal; embedders get the same text as
     /// `AskEvent.textDelta`.
     public var streamOutput: Bool = false
+    /// Generate on a running `aro ask --serve` for this model when there is
+    /// one (GitLab #936). The CLI sets it for one-shots unless
+    /// `--no-resident`; the REPL and embedders load the model themselves.
+    public var useResidentModel: Bool = false
     /// Append one JSON line per generation to this file (GitLab #942).
     /// `$ARO_ASK_TELEMETRY_LOG` does the same when this is nil.
     public var telemetryLog: URL?
@@ -200,10 +204,18 @@ public actor AskSession {
         let entry = try await resolvedEntry
         let dir = await resolvedDir
         let modelFile = dir.appendingPathComponent(entry.primaryFile)
-        let selected = try await BackendFactory.detect(
-            modelIdentifier: config.model,
-            modelPath: modelFile
-        )
+        // A resident server already holds this model (GitLab #936): generate
+        // there instead of loading it again. Everything else stays here.
+        let selected: any LMBackend
+        if config.useResidentModel, let resident = ResidentModel.connect(model: config.model) {
+            selected = resident
+            if !config.quiet { TerminalUI.printStatus("using the resident model server") }
+        } else {
+            selected = try await BackendFactory.detect(
+                modelIdentifier: config.model,
+                modelPath: modelFile
+            )
+        }
         self.contextLength = entry.contextLength ?? 8192
         await selected.setContextWindow(contextLength)
         try await selected.start()

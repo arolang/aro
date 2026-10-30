@@ -53,6 +53,8 @@ aro ask /docs ./MyApp
 | `--read-only` | Withhold the tools that write or execute; the model explains the change instead |
 | `--stats` | After the answer, print what the run cost and what the harness corrected (stderr) — §2.3 |
 | `--json` | One-shot, for machines: print the turn as one JSON object (§7) |
+| `--serve [--idle-timeout <s>]` | Keep the model loaded for one-shot invocations — §2.6 |
+| `--no-resident` | Load the model in-process even when a server is running — §2.6 |
 | `--no-stream` | Print the answer when it is finished instead of as it is generated — §2.5 |
 | `--telemetry-log <file>` | Append one JSON line per generation to `<file>` (also `$ARO_ASK_TELEMETRY_LOG`) — §2.3 |
 | `--dump-request` | Print the first request the prompt would send — messages and tool schemas, as JSON — and exit without loading a model |
@@ -170,6 +172,21 @@ and `--no-stream` get the finished answer only. Embedders receive the same text
 as `AskEvent.textDelta`. The native MLX backend streams; the OpenAI-compatible
 backends return whole replies. Telemetry records the time to the first visible
 token as `ttfvt_s`.
+
+### 2.6 The resident model
+
+`aro ask --serve` loads the model once and answers generation requests from
+one-shot `aro ask` invocations on a Unix socket beside the model cache
+(`serve-<org>--<name>.sock`, owner-only). A one-shot that finds a server for
+its model generates there instead of loading the model; tools, approvals,
+`.context` and MCP still run in the invocation, in its own directory. The
+server owns the backend and its prompt cache, so a new one-shot starts with
+the system prompt and tools block already prefilled. It serves one request at
+a time, exits after `--idle-timeout` seconds without one (900 by default),
+drops its prompt cache under memory pressure and exits when the pressure turns
+critical. It is opt-in — nothing runs unless it was started — and
+`--no-resident` (or `ARO_ASK_NO_RESIDENT=1`) loads in-process regardless. The
+REPL and embedders load the model themselves.
 
 ## 3. Tools
 
