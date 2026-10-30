@@ -336,18 +336,24 @@ def select_within_caps(samples, caps=None, default_cap=None):
 #   * A value nobody has measured is recorded as unmeasured rather than
 #     dressed up. The sweep in NB18 is the only stage that measures anything,
 #     and its results now land in experiments.db.
-#   * lora_rank is 8 everywhere. NB18's 150-iteration sweep spans rank 4, 8 and
-#     16 and picks 8. The two stages that looked like rank 16 (warm start,
+#   * lora_rank is 8 for the teacher stages and the boosters. NB18's
+#     150-iteration sweep spans rank 4, 8 and 16 and picks 8 — for the 30B
+#     teacher's style tuning. The student's row is the exception, with its
+#     reason (GitLab #924). The two stages that looked like rank 16 (warm start,
 #     distillation) never set a rank at all — they pass only --num-layers and
 #     inherit mlx-lm's default, which is 8. The "rank 16" in the warm-start
 #     chart title was a label, never a setting.
 #
-HPARAMS_VERSION = 'v3-2026-10-30'   # v2: mask_prompt (#922); v3: served window 8192 (#925)
+HPARAMS_VERSION = 'v4-2026-10-30'   # v2 mask_prompt (#922); v3 window 8192 (#925); v4 student capacity (#924)
 
 _SHARED = {
     'lora_rank':     8,       # see note above — measured, not inherited
     'lora_dropout':  0.0,     # unchanged from every stage; no stage has varied it
-    'lora_scale':    20.0,    # ditto
+    'lora_scale':    20.0,    # ditto — mlx_lm's multiplier on the update
+                              # (alpha/rank in PEFT terms)
+    'lora_keys':     None,    # modules adapted inside a block; None = every
+                              # linear (attention + MLP), mlx_lm's default
+    'fine_tune_type': 'lora', # 'lora' | 'dora' | 'full' (GitLab #924)
     'weight_decay':  0.01,    # AdamW; added in #416 against memorisation
     # The served context window (GitLab #925): `context_length` in the model
     # manifest aro ask ships, which seq_length.SERVED_CONTEXT_WINDOW mirrors
@@ -440,11 +446,33 @@ HPARAMS = {
 
     # Distillation into the 8B student (22). Higher LR than the teacher stages
     # because the student is smaller, dense, and starts from base.
+    #
+    # Capacity (GitLab #924). Rank 8 on 16 of 36 blocks is a style-transfer
+    # budget (~9.7M parameters); ARO is a new language — new syntax, a closed
+    # vocabulary of 75 actions and 47 qualifiers, semantics that contradict
+    # the base model's priors — and the 2026-08 rounds show the signature of
+    # too little: best_val_loss ~0.25 while syntax_pass_rate stayed 0.30-0.70,
+    # an adapter that fits the text without generalising the rules. So:
+    #   * every block (-1) and every linear in it (lora_keys None = attention
+    #     AND MLP): new vocabulary and new rules are learned in the MLPs at
+    #     least as much as in attention, and LoRA on attention alone is the
+    #     setting where it trails full fine-tuning most on new-domain code
+    #     (Biderman et al., "LoRA Learns Less and Forgets Less", 2024);
+    #   * rank 64: ~175M trainable parameters (~2% of 8B), still a LoRA's
+    #     memory footprint on a 128 GB machine, 18x the old budget;
+    #   * scale 7.07 = 20 * sqrt(8/64): mlx_lm's `scale` multiplies the
+    #     update, and at a fixed scale a higher rank takes larger steps
+    #     (rsLoRA, Kalajdzievski 2023, scale ∝ 1/sqrt(rank)). Holding
+    #     scale*sqrt(rank) at the rank-8 value keeps the learning rate below,
+    #     which was tuned at rank 8, meaningful.
+    # scripts/capacity_sweep.py measures rank 8/32/64, attention-only vs all
+    # modules, 16 vs all blocks and a full fine-tune on the functional
+    # benchmark; replace these with the cheapest setting it cannot tell from
+    # the best.
     'student': dict(_SHARED, **{
-        'lora_layers':   16,    # raised from 8 by the round-2 audit, which
-                                # reported it closing the 30B→8B gap. The one
-                                # layer-count change in the pipeline with a
-                                # recorded result behind it.
+        'lora_layers':   -1,
+        'lora_rank':     64,
+        'lora_scale':    7.07,
         'learning_rate': 2e-5,
         'batch_size':    1,
         'grad_accum':    16,

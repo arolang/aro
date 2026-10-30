@@ -397,6 +397,13 @@ def run_is_usable(metrics, warmup=DEFAULT_WARMUP_ITERS):
 
 _TRAIN_LOSS_RE = re.compile(r'Iter\s+(\d+):\s+Train loss\s+([-\w.]+)', re.IGNORECASE)
 _VAL_LOSS_RE = re.compile(r'Iter\s+(\d+):\s+Val loss\s+([-\w.]+)', re.IGNORECASE)
+# mlx_lm >= 0.31 prints a rich table instead of "Iter N: ..." lines:
+#   "     3    val 1.792    5.79s"  and  "     3    1.211 ▼      4    0.2k".
+# The installed 0.32.2 prints ONLY this form, so a parser that knows the old
+# one finds no loss at all (measured on the smoke run for GitLab #924).
+_UI_VAL_RE = re.compile(r'^\s*(\d+)\s+val\s+([-\w.]+)\s')
+_UI_TRAIN_RE = re.compile(r'^\s*(\d+)\s+([-+\w.]+)\s+[▼▲]\s')
+_ANSI_RE = re.compile(r'\x1b\[[0-9;]*m')
 
 
 def _loss(text):
@@ -407,15 +414,16 @@ def _loss(text):
 
 
 def parse_lora_log(lines):
-    """Train/val loss series from `mlx_lm lora` output lines."""
+    """Train/val loss series from `mlx_lm lora` output lines (either format)."""
     out = {'train_iters': [], 'train_losses': [], 'val_iters': [], 'val_losses': []}
     for line in lines:
-        m = _VAL_LOSS_RE.search(line)
+        line = _ANSI_RE.sub('', line)
+        m = _VAL_LOSS_RE.search(line) or _UI_VAL_RE.search(line)
         if m:
             out['val_iters'].append(int(m.group(1)))
             out['val_losses'].append(_loss(m.group(2)))
             continue
-        m = _TRAIN_LOSS_RE.search(line)
+        m = _TRAIN_LOSS_RE.search(line) or _UI_TRAIN_RE.search(line)
         if m:
             out['train_iters'].append(int(m.group(1)))
             out['train_losses'].append(_loss(m.group(2)))

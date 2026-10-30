@@ -89,12 +89,18 @@ class TestWiring(unittest.TestCase):
         self.assertIn('served_first_turn_tokens', src)
 
     def test_training_commands_pass_the_window_and_checkpoint(self):
+        # Every student-path command is built by student_training.lora_command
+        # (GitLab #924), which carries both; the builder is tested itself.
+        import student_training
+        cmd = student_training.lora_command(
+            model='m', data='d', adapter_path='a', hp=config.hparams('student'),
+            iters=1, config_path='c')
+        self.assertEqual(cmd[cmd.index('--max-seq-length') + 1], str(sl.SERVED_CONTEXT_WINDOW))
+        self.assertIn('--grad-checkpoint', cmd)
         for name in ('22_distillation.ipynb', '23_material_finetune.ipynb',
                      '24_thinking_finetune.ipynb', '25_conversation_finetune.ipynb'):
             with self.subTest(notebook=name):
-                cmd = [c for c in cells(name) if "'lora'" in c or '"lora"' in c][0]
-                self.assertIn('--max-seq-length', cmd)
-                self.assertIn('--grad-checkpoint', cmd)
+                self.assertIn('student_training.lora_command(', '\n'.join(cells(name)))
 
     def test_nb22_counts_with_the_student_not_the_teacher(self):
         src = '\n'.join(cells('22_distillation.ipynb'))

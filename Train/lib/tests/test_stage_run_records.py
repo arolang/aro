@@ -48,6 +48,22 @@ class TestParseAndRecord(unittest.TestCase):
         self.assertEqual(losses['val_losses'], [2.5, 1.2, 1.4])
         self.assertEqual(losses['train_iters'], [10, 50])
 
+    def test_parse_the_rich_table_mlx_lm_0_32_prints(self):
+        # Captured from the installed mlx_lm 0.32.2 on the #924 smoke run.
+        ui = ['  \x1b[38;5;244m   1\x1b[0m    \x1b[1;35mval\x1b[0m \x1b[1m2.364\x1b[0m    '
+              '\x1b[38;5;244m5.16s\x1b[0m\n',
+              '  \x1b[38;5;244m   1\x1b[0m    \x1b[1;32m2.086 ▼\x1b[0m    \x1b[1m    4\x1b[0m'
+              '    \x1b[38;5;244m  0.1k\x1b[0m\n',
+              '  \x1b[38;5;244m   3\x1b[0m    \x1b[1;35mval\x1b[0m \x1b[1m1.792\x1b[0m    '
+              '\x1b[38;5;244m5.79s\x1b[0m\n',
+              '  \x1b[38;5;244m   3\x1b[0m    \x1b[1;33m2.211 ▲\x1b[0m    \x1b[1m    4\x1b[0m'
+              '    \x1b[38;5;244m  0.2k\x1b[0m\n',
+              '  \x1b[1;32msave\x1b[0m  \x1b[38;5;244m0000003_adapters.safetensors\x1b[0m\n']
+        losses = tu.parse_lora_log(ui)
+        self.assertEqual(losses['val_iters'], [1, 3])
+        self.assertEqual(losses['val_losses'], [2.364, 1.792])
+        self.assertEqual(losses['train_losses'], [2.086, 2.211])
+
     def test_run_lora_streams_and_parses(self):
         run = tu.run_lora(['mlx_lm'], echo=False,
                           runner=lambda *a, **k: _FakeProc(LOG, 0))
@@ -104,8 +120,7 @@ class TestStagesWriteTheRecord(unittest.TestCase):
         for name in ('22_distillation.ipynb', '23_material_finetune.ipynb',
                      '24_thinking_finetune.ipynb', '25_conversation_finetune.ipynb'):
             with self.subTest(notebook=name):
-                train_cell = [c for c in cells(name)
-                              if "'mlx_lm', 'lora'" in c or '"mlx_lm", "lora"' in c]
+                train_cell = [c for c in cells(name) if 'student_training.lora_command(' in c]
                 self.assertEqual(len(train_cell), 1)
                 src = train_cell[0]
                 self.assertIn('run_lora(cmd)', src)

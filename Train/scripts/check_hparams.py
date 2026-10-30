@@ -6,7 +6,7 @@ heterogeneous-task gradient noise" and 4 in another "for NaN robustness", on
 the same model — and nothing made the disagreement visible. config.HPARAMS is
 now the one table; this check is what keeps it the one table.
 
-Three things are checked per training notebook:
+Four things are checked:
 
   * every constant the stage uses is read from `HP[...]`, not written as a
     literal;
@@ -15,7 +15,11 @@ Three things are checked per training notebook:
     effectively as an assignment does, and is easier to miss;
   * every `mlx_lm lora` call passes `--mask-prompt`, and every HPARAMS row
     says mask_prompt=True (GitLab #922) — the boosters that produced the
-    shipped model trained on the system prompt for want of the flag.
+    shipped model trained on the system prompt for want of the flag;
+  * every row's capacity knobs (rank, blocks, scale, target modules,
+    fine-tune type) are well-formed, and the student-path stages build their
+    command through student_training.lora_command, the one place those
+    knobs reach mlx_lm (GitLab #924).
 
     python3 Train/scripts/check_hparams.py          # exit 1 on any finding
     python3 Train/scripts/check_hparams.py --list   # print the table instead
@@ -156,6 +160,17 @@ def check_mask_prompt(nb_path: Path):
     return findings
 
 
+FINE_TUNE_TYPES = ('lora', 'dora', 'full')
+
+# The student-path stages build their command with
+# student_training.lora_command, which is what carries rank, scale, target
+# modules, block count and fine-tune type from the table (GitLab #924). A
+# hand-built `mlx_lm lora` argv in one of them passes none of those and
+# trains at mlx_lm's defaults, whatever HPARAMS says.
+STUDENT_PATH_NOTEBOOKS = ('22_distillation.ipynb', '23_material_finetune.ipynb',
+                          '24_thinking_finetune.ipynb', '25_conversation_finetune.ipynb')
+
+
 def check_table(hparams=None):
     """Rows of the table itself that no notebook can be blamed for."""
     hparams = hparams if hparams is not None else config.HPARAMS
@@ -164,6 +179,38 @@ def check_table(hparams=None):
         if row.get('mask_prompt') is not True:
             findings.append(f'HPARAMS[{stage!r}]: mask_prompt is '
                             f'{row.get("mask_prompt")!r}, not True (GitLab #922)')
+        # Capacity (GitLab #924): every knob the builder reads, well-formed.
+        if row.get('fine_tune_type', 'lora') not in FINE_TUNE_TYPES:
+            findings.append(f'HPARAMS[{stage!r}]: fine_tune_type '
+                            f'{row.get("fine_tune_type")!r} is not one of {FINE_TUNE_TYPES}')
+        rank, layers, scale = row.get('lora_rank'), row.get('lora_layers'), row.get('lora_scale')
+        if not (isinstance(rank, int) and rank > 0):
+            findings.append(f'HPARAMS[{stage!r}]: lora_rank {rank!r} is not a positive int')
+        if not (isinstance(layers, int) and (layers == -1 or layers > 0)):
+            findings.append(f'HPARAMS[{stage!r}]: lora_layers {layers!r} is neither -1 (all) '
+                            f'nor a positive int')
+        if not (isinstance(scale, (int, float)) and scale > 0):
+            findings.append(f'HPARAMS[{stage!r}]: lora_scale {scale!r} is not positive')
+        keys = row.get('lora_keys')
+        if keys is not None and not (isinstance(keys, (list, tuple))
+                                     and all(isinstance(k, str) for k in keys)):
+            findings.append(f'HPARAMS[{stage!r}]: lora_keys {keys!r} is neither None '
+                            f'nor a list of module paths')
+    return findings
+
+
+def check_builder(nb_path: Path):
+    """A student-path notebook builds its command with lora_command (#924)."""
+    nb = json.loads(nb_path.read_text())
+    src = '\n'.join(''.join(c.get('source', [])) for c in nb.get('cells', [])
+                    if c.get('cell_type') == 'code')
+    findings = []
+    if 'student_training.lora_command(' not in src:
+        findings.append(f'{nb_path.name}: does not build its training command with '
+                        f'student_training.lora_command — rank, scale, modules and '
+                        f'fine-tune type would not come from HPARAMS (GitLab #924)')
+    if _LORA_CALL.search(src):
+        findings.append(f'{nb_path.name}: builds an mlx_lm lora argv by hand (GitLab #924)')
     return findings
 
 
@@ -181,6 +228,8 @@ def check_all(script_dir: Path = NOTEBOOKS_DIR, stages=None, hparams=None):
     # stage trains a model too.
     for path in sorted(script_dir.glob('*.ipynb')):
         findings.extend(check_mask_prompt(path))
+        if path.name in STUDENT_PATH_NOTEBOOKS:
+            findings.extend(check_builder(path))
     return findings
 
 
