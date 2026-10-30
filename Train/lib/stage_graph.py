@@ -115,7 +115,7 @@ STAGES = {
         outputs=('pairs:NB08',)),
     '11_synthetic_data_generation': _io(
         inputs=(_KB, 'pairs:<', _EXAMPLES, 'app:', *_GATE),
-        outputs=('work:03_raw_generated/samples.jsonl',),
+        outputs=('work:03_raw_generated/samples.jsonl', 'work:GEN_TODO.md?'),
         resume=('work:03_raw_generated/samples.jsonl',
                 'work:03_raw_generated/repair_rejects.jsonl')),
     '12_function_calling': _io(
