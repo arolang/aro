@@ -480,6 +480,20 @@ HPARAMS = {
         'grad_accum':    16,
     }),
 
+    # Optional preference pass on the fused student (22), run only when an
+    # execution-graded pairs file exists (STUDENT_PREFERENCE_FILE; GitLab
+    # #927). The same small-data settings as the teacher's 'preference' row —
+    # its pairs are curated and few, and scripts/preference_loss.py keeps an
+    # SFT anchor beside the ranking term. Unmeasured on the student.
+    'student_preference': dict(_SHARED, **{
+        'lora_layers':   16,
+        'learning_rate': 5e-6,
+        'batch_size':    1,
+        'grad_accum':    8,
+        'iters':         200,
+        'beta':          0.3,
+    }),
+
     # Booster 1 — curated Material/ on top of the student (23).
     'material': dict(_SHARED, **{
         'lora_layers':   8,     # a few hundred curated pairs; 16 layers on that
@@ -666,6 +680,14 @@ STUDENT_MIXTURE = {
 # Held out of every slice before mixing and scored on the fused student: the
 # former boosters become evaluation strata instead of training stages.
 STUDENT_STRATA_SIZES = {'material': 40, 'thinking': 120, 'conversation': 6}
+
+# Preference pairs for the student's optional preference pass (NB22): the
+# execution-graded semantic pairs the data stages write (GitLab #927), or any
+# file in the same {prompt, chosen, rejected} shape. Absent → the pass is a
+# no-op and the SFT student ships.
+STUDENT_PREFERENCE_FILE = Path(os.environ.get(
+    'ARO_TRAIN_STUDENT_PREFERENCES',
+    str(paths.WORK_DIR / 'preference' / 'semantic_pairs.jsonl')))
 
 
 def refuse_teacher_training(stage):

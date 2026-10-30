@@ -99,6 +99,87 @@ def lora_command(*, model, data, adapter_path, hp, iters, config_path,
     return cmd
 
 
+# ── Optional preference pass on the student ──────────────────────────────────
+# §5 of docs/aro-llm-finetuning.md: SFT, then preference training on the
+# verifier — pairs whose rejected side is the same program with one thing
+# wrong, including check-passing semantic mistakes graded by execution
+# (GitLab #927, produced by the data stages). NB22 runs this pass when such a
+# file exists and is a no-op otherwise. scripts/preference_loss.py is the
+# trainer (mlx_lm has no DPO); this turns a pairs file into its input format,
+# rendered the way `aro ask` serves the prompt (GitLab #919).
+
+def _as_messages(value, role):
+    if isinstance(value, list):
+        return [dict(m) for m in value if isinstance(m, dict)]
+    return [{'role': role, 'content': str(value or '')}]
+
+
+def _completion_text(value):
+    """An answer as the template renders a final assistant turn: the think
+    block (empty unless the answer reasons), then the answer — the shape SFT
+    trained, so the preference pass does not teach a second one."""
+    msgs = _as_messages(value, 'assistant')
+    content = msgs[-1].get('content', '') if msgs else ''
+    import thinking_control
+    reasoning, answer = thinking_control.split_trace(content)
+    return f'<think>\n{reasoning.strip()}\n</think>\n\n' + answer.lstrip('\n')
+
+
+def load_preference_pairs(path, system_prompt, export=None):
+    """Pairs for scripts/preference_loss.py from a JSONL of preference pairs.
+
+    Accepts each row as {prompt, chosen, rejected} with the prompt either a
+    string (the user turn) or a message list, and each answer either a string
+    or a one-message list. Rows missing a side, or whose two sides are
+    identical, are skipped. Other keys (reason, origin, grade) travel along.
+    """
+    import json
+    import served_format
+    pairs = []
+    path = Path(path)
+    if not path.exists():
+        return pairs
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not row.get('prompt') or row.get('chosen') is None or row.get('rejected') is None:
+            continue
+        chosen, rejected = _completion_text(row['chosen']), _completion_text(row['rejected'])
+        if chosen == rejected:
+            continue
+        prompt = served_format.render_served(_as_messages(row['prompt'], 'user'),
+                                             system_prompt=system_prompt, export=export)
+        extra = {k: v for k, v in row.items() if k not in ('prompt', 'chosen', 'rejected')}
+        pairs.append(dict(extra, prompt=prompt,
+                          chosen=[{'role': 'assistant', 'content': chosen}],
+                          rejected=[{'role': 'assistant', 'content': rejected}]))
+    return pairs
+
+
+def preference_command(*, model, data, adapter_path, hp, iters, python=None,
+                       script=None):
+    """argv for scripts/preference_loss.py on the student, from one HPARAMS row."""
+    script = script or (Path(__file__).resolve().parents[1] / 'scripts' / 'preference_loss.py')
+    return [python or sys.executable, str(script),
+            '--model', str(model), '--data', str(data),
+            '--adapter-path', str(adapter_path),
+            '--iters', str(int(iters)),
+            '--batch-size', str(int(hp['batch_size'])),
+            '--grad-accumulation-steps', str(int(hp.get('grad_accum', 1))),
+            '--num-layers', str(int(hp['lora_layers'])),
+            '--lora-rank', str(int(hp['lora_rank'])),
+            '--lora-scale', str(float(hp['lora_scale'])),
+            '--lora-dropout', str(float(hp.get('lora_dropout', 0.0))),
+            '--learning-rate', str(hp['learning_rate']),
+            '--weight-decay', str(float(hp.get('weight_decay', 0.0))),
+            '--beta', str(float(hp['beta'])),
+            '--max-seq-length', str(int(hp['max_seq_len']))]
+
+
 def trainable_parameters(hp, n_layers, hidden, intermediate, kv_dim):
     """Adapter parameter count for a Qwen3-style block stack — for the
     comment that justifies a rank, and for the sweep's records."""
