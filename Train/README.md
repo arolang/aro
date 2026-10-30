@@ -621,8 +621,9 @@ python3 Train/lib/experiment_db.py --export --release <release>
 Step 4 needs an Apple Silicon machine with enough unified memory for the 30B
 MoE teacher and takes GPU-days; steps 1–3 and 5 run anywhere and are what make
 step 4 repeatable rather than merely repeated. Re-running `01_init` now refuses
-to wipe a populated `output/work/` or `output/models/` unless you set `ARO_TRAIN_FRESH=1`, so
-resuming with `Train/training.sh --from NN` is the safe default.
+to wipe a populated `output/work/` or `output/models/` unless you set `ARO_TRAIN_FRESH=1`;
+under the meta pipeline's stage cache it wipes nothing and every later stage
+decides from its completion record whether to rerun (see "Reruns" below).
 
 Comparing two runs is then a diff of two directories under `Train/logs/runs/`.
 
@@ -650,6 +651,82 @@ growth for `ARO_TRAIN_STALL_TIMEOUT` seconds (default 1800) and the stage is
 killed and reported as `stalled`. A six-hour training run printing loss lines
 is never touched. Hard wall-clock caps remain available per stage in
 `MAX_RUNTIME_OVERRIDES`, and are empty by default.
+
+### Reruns: only what changed
+
+A stage that succeeds leaves a completion record in
+`output/work/.stage_state/<stage>.json`. On the next run the meta notebook
+compares it with the stage as it is now and reports `⏭️ cached` — without
+running it — when all of these are unchanged and the stage's outputs are
+still there:
+
+- its code (code cells only), every `lib/`/`scripts/` module it imports, and
+  the part of `config.py` it actually uses — an `HPARAMS` edit does not rerun
+  a generation stage that never reads it;
+- the values of those config names (a resolved model id, and the snapshot
+  revision of a Hub model in the local cache) and the `ARO_*` environment the
+  code reads;
+- its declared inputs, by content (`lib/stage_graph.py`): repository
+  directories, upstream artefacts, the rows earlier stages wrote to
+  `knowledge_pairs.jsonl`, and `aro` itself where the stage checks code.
+
+Invalidation travels through data, not through run order: a stage reruns when
+something it reads changed. An upstream stage that reran and reproduced its
+output (the generation cache, `output/work/gen_cache`, makes that the usual
+case) leaves everything after it cached.
+
+| Flag | Meaning |
+|------|---------|
+| `--force 11,15` | run these stages even when cached |
+| `--no-cache` | run every stage and generate every LLM call afresh |
+| `--fresh` | forget every record; `01_init` wipes every stage directory |
+| `--exact NN` | run stage NN, cached or not, and nothing else |
+
+`13_external_repo_training` clones from GitHub, which no local digest can see;
+`--force 13` fetches upstream again. `26_post_release_validation` always runs —
+it validates what is on the Hub, which can change from elsewhere.
+
+### The generation cache
+
+Every model call a stage makes through `lib/gen_cache.py` — which is what
+`config.load_model()` and `config.ensure_mlx_lm()` hand out — is stored in
+`output/work/gen_cache/generations.sqlite` under `sha256(model + revision +
+adapter digest, prompt token ids, max_tokens, sampling params, n)` and
+committed as soon as it returns; `n` counts repeats of the identical sampled
+call, so best-of-N still gets N samples and a rerun replays the same N. A
+rerun therefore generates only what changed, and a killed stage loses the call
+it was inside. `aro check` verdicts are cached alongside, keyed by the binary's
+content: a rebuilt `aro` re-validates everything and regenerates nothing.
+`--no-cache` (`ARO_TRAIN_GEN_CACHE=off`) generates afresh and records the
+result. `01_init --fresh` leaves the cache alone — it is content-addressed, so
+nothing in it can be stale.
+
+Independent prompts go through mlx_lm's continuous batching:
+`gen_cache.generate_many()` for a list, `gen_cache.prefetch()` ahead of a loop
+that asks one prompt at a time (NB11's exploration does this), so the loop's
+logic is untouched and finds its answers cached. `ARO_TRAIN_GEN_BATCH` sets
+the batch (default 8; 1 turns batching off).
+
+### Data ablations on a proxy model
+
+A data change needs a yes or no, not a release. `training.sh --proxy` trains
+a small dense model of the same tokenizer family (default
+`mlx-community/Qwen3-0.6B-4bit`) with fixed hyper-parameters on a fixed-size,
+content-ranked sample of a dataset variant, scores it on the functional
+benchmark, and records the pass rate in `experiments.db` (notebook `proxy`)
+next to the dataset hash and the hyper-parameter hash:
+
+```bash
+Train/training.sh --proxy --data Train/output/work/05_dataset --label baseline --baseline
+Train/training.sh --proxy --data /tmp/variant --label no-dedup
+Train/training.sh --proxy --compare          # recorded runs, comparable groups together
+```
+
+The sample keeps every row of the baseline's draw that a variant still has,
+so two runs differ by the data change rather than by the draw. Which
+questions the proxy may answer is itself a measurement: check that a few past
+changes rank the same way on the proxy as on the 8B student before relying on
+it for that kind of change.
 
 ### Dry runs and smoke tests
 
