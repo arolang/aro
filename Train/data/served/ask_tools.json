@@ -1,0 +1,758 @@
+{
+  "available_tools_block" : "AVAILABLE TOOLS (name(arguments) — purpose):\n  Files:\n    edit_file(new_string, old_string, path)      Perform an exact string replacement in a file\n      old_string must appear exactly once in the file, or the edit is refused.\n    grep(pattern, glob?, path?)                  Search for a regex pattern across files in a directory\n      Capped at 200 matches — narrow with glob rather than expecting the rest.\n    list_dir(path?)                              List the contents of a directory\n    read_file(path, limit?, offset?)             Read a file and return its contents with line numbers\n    write_file(content, path)                    Create or overwrite a file with the given content\n  Project:\n    search_project(query, k?)                    Semantic search over the indexed project files\n      Semantic, not literal. Use grep when you know the exact string.\n  ARO toolchain:\n    aro_build(path)                              Compile an ARO application to a native binary with `aro build`\n    aro_check(path)                              Run `aro check` on a file or directory to validate ARO syntax without executing\n    aro_run(path, args?)                         Run an ARO application with `aro run`\n    aro_test(path)                               Run `aro test` on an ARO application directory and return test results\n    parse_aro(path)                              Parse a .aro file and return the AST as structured text. Useful for inspecting syntax without running.\n  Language reference:\n    aro_knowledge(question)                      Ask how ARO does something (knowledge base)\n      The bundled language reference — cheaper than reading a proposal.\n    list_actions()                               List all available ARO actions with their verbs, roles, and valid prepositions\n      The live set — prefer it over recalling a verb.\n    list_proposals()                             List all ARO language proposals with their number and title\n    read_proposal(number)                        Read the full text of a specific ARO language proposal by number (e\n  Scaffolding and generation:\n    create_plugin(handle, language, name, actions?, qualifiers?) Scaffold a new ARO plugin directory with plugin\n    generate_docs(path, output_path?)            Generate markdown documentation for an ARO application by reading its source files\n    write_openapi(paths, title, output_path?, version?) Generate an openapi\n  Shell:\n    run_shell(command, timeout?)                 Execute a shell command in the working directory\n      Last resort: prefer a dedicated tool wherever one exists.\n  Other:\n    aro_mcp_aro_actions(directory?, role?)       [MCP] List all available ARO actions with their roles, verbs, and valid prepositions\n    aro_mcp_aro_check(code?, directory?)         [MCP] Check ARO code for syntax errors\n    aro_mcp_aro_compile(directory, optimize?)    [MCP] Compile an ARO application to a native binary using aro build\n    aro_mcp_aro_examples(category?)              [MCP] List available ARO example applications with descriptions\n    aro_mcp_aro_graph_diff(range, all?, directory?, timeout?) [MCP] Compare the feature-set graph between two git revisions: which feature sets, statements and wires (events, Application\n    aro_mcp_aro_parse(code)                      [MCP] Parse ARO code and return the Abstract Syntax Tree (AST) as JSON\n    aro_mcp_aro_plugins(directory?, verbose?)    [MCP] List the plugins an ARO application has installed, with the actions and qualifiers each one provides\n    aro_mcp_aro_qualifiers(directory?, namespace?) [MCP] List all available ARO qualifiers (built-in and plugin-supplied)\n    aro_mcp_aro_run(directory, args?, timeout?)  [MCP] Run an ARO application from a directory\n    aro_mcp_aro_syntax(topic?)                   [MCP] Get ARO syntax reference with examples for common patterns\n    aro_mcp_aro_test(directory, filter?, timeout?, verbose?) [MCP] Run an ARO application's colocated tests (ARO-0015)\n\n  Before answering, every turn that changes or writes code must have called: aro_check.",
+  "export_version" : 1,
+  "generated_by" : "ARO_REGENERATE_SERVED_FORMAT=1 [ARO_BIN=…] swift test --build-system native --filter ServedFormatExportTests",
+  "mcp_bridged" : [
+    "aro_mcp_aro_actions",
+    "aro_mcp_aro_check",
+    "aro_mcp_aro_compile",
+    "aro_mcp_aro_examples",
+    "aro_mcp_aro_graph_diff",
+    "aro_mcp_aro_parse",
+    "aro_mcp_aro_plugins",
+    "aro_mcp_aro_qualifiers",
+    "aro_mcp_aro_run",
+    "aro_mcp_aro_syntax",
+    "aro_mcp_aro_test"
+  ],
+  "source" : "AskSession.prepareRegistryOnly + ToolScope.apply(readOnly: false)",
+  "tools" : [
+    {
+      "function" : {
+        "description" : "Compile an ARO application to a native binary with `aro build`. Returns compiler output.",
+        "name" : "aro_build",
+        "parameters" : {
+          "properties" : {
+            "path" : {
+              "description" : "Path to the ARO application directory to compile to a native binary",
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "path"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "Run `aro check` on a file or directory to validate ARO syntax without executing.",
+        "name" : "aro_check",
+        "parameters" : {
+          "properties" : {
+            "path" : {
+              "description" : "Path to a .aro file or application directory to check",
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "path"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "Ask how ARO does something (knowledge base). Use BEFORE fixing a diagnostic or writing unfamiliar syntax: covers event handlers, unused variables, Compute qualifiers, statement shape, iteration, immutability, cross-file visibility, error philosophy.",
+        "name" : "aro_knowledge",
+        "parameters" : {
+          "properties" : {
+            "question" : {
+              "description" : "The question, e.g. \"how do I fix an unhandled event warning?\"",
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "question"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "[MCP] List all available ARO actions with their roles, verbs, and valid prepositions. Pass 'directory' to also include plugin actions discovered under that workspace's Plugins/ folder.",
+        "name" : "aro_mcp_aro_actions",
+        "parameters" : {
+          "properties" : {
+            "directory" : {
+              "description" : "Workspace directory whose `Plugins/` folder should be loaded so plugin-supplied actions appear in the list (optional). When omitted, only built-ins are listed.",
+              "type" : "string"
+            },
+            "role" : {
+              "description" : "Filter by action role: request, own, response, export, server (optional)",
+              "type" : "string"
+            }
+          },
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "[MCP] Check ARO code for syntax errors. Returns diagnostics if any errors are found.",
+        "name" : "aro_mcp_aro_check",
+        "parameters" : {
+          "properties" : {
+            "code" : {
+              "description" : "ARO source code to check",
+              "type" : "string"
+            },
+            "directory" : {
+              "description" : "Path to directory containing .aro files",
+              "type" : "string"
+            }
+          },
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "[MCP] Compile an ARO application to a native binary using aro build. Returns the output path or error.",
+        "name" : "aro_mcp_aro_compile",
+        "parameters" : {
+          "properties" : {
+            "directory" : {
+              "description" : "Path to directory containing the ARO application to compile",
+              "type" : "string"
+            },
+            "optimize" : {
+              "description" : "Enable compiler optimizations (default: false)",
+              "type" : "boolean"
+            }
+          },
+          "required" : [
+            "directory"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "[MCP] List available ARO example applications with descriptions.",
+        "name" : "aro_mcp_aro_examples",
+        "parameters" : {
+          "properties" : {
+            "category" : {
+              "description" : "Filter by category: core, http, events, files, plugins, data, sockets, templates (optional)",
+              "type" : "string"
+            }
+          },
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "[MCP] Compare the feature-set graph between two git revisions: which feature sets, statements and wires (events, Application.<Name> calls, repository observers) a change added, removed or altered. Derived statically with the runtime's own matching rules.",
+        "name" : "aro_mcp_aro_graph_diff",
+        "parameters" : {
+          "properties" : {
+            "all" : {
+              "description" : "List untouched feature sets too",
+              "type" : "boolean"
+            },
+            "directory" : {
+              "description" : "Project directory (default: current)",
+              "type" : "string"
+            },
+            "range" : {
+              "description" : "Git revision range such as 'main..my-branch', or a single revision to compare the working tree against",
+              "type" : "string"
+            },
+            "timeout" : {
+              "description" : "Seconds to allow (default 60)",
+              "type" : "integer"
+            }
+          },
+          "required" : [
+            "range"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "[MCP] Parse ARO code and return the Abstract Syntax Tree (AST) as JSON.",
+        "name" : "aro_mcp_aro_parse",
+        "parameters" : {
+          "properties" : {
+            "code" : {
+              "description" : "ARO source code to parse",
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "code"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "[MCP] List the plugins an ARO application has installed, with the actions and qualifiers each one provides.",
+        "name" : "aro_mcp_aro_plugins",
+        "parameters" : {
+          "properties" : {
+            "directory" : {
+              "description" : "Application directory (default: current)",
+              "type" : "string"
+            },
+            "verbose" : {
+              "description" : "Show each plugin's actions, qualifiers and manifest details",
+              "type" : "boolean"
+            }
+          },
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "[MCP] List all available ARO qualifiers (built-in and plugin-supplied). Pass 'directory' to load workspace plugins and surface their namespaced qualifiers.",
+        "name" : "aro_mcp_aro_qualifiers",
+        "parameters" : {
+          "properties" : {
+            "directory" : {
+              "description" : "Workspace directory whose `Plugins/` folder should be loaded (optional).",
+              "type" : "string"
+            },
+            "namespace" : {
+              "description" : "Filter to a single namespace (e.g. 'collections'). Empty string returns built-ins only. Optional.",
+              "type" : "string"
+            }
+          },
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "[MCP] Run an ARO application from a directory. Returns the output or error.",
+        "name" : "aro_mcp_aro_run",
+        "parameters" : {
+          "properties" : {
+            "args" : {
+              "description" : "Optional command-line arguments to pass to the application",
+              "items" : {
+                "type" : "string"
+              },
+              "type" : "array"
+            },
+            "directory" : {
+              "description" : "Path to directory containing the ARO application",
+              "type" : "string"
+            },
+            "timeout" : {
+              "description" : "Timeout in seconds (default: 30)",
+              "type" : "number"
+            }
+          },
+          "required" : [
+            "directory"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "[MCP] Get ARO syntax reference with examples for common patterns.",
+        "name" : "aro_mcp_aro_syntax",
+        "parameters" : {
+          "properties" : {
+            "topic" : {
+              "description" : "Specific topic: feature-set, action, statement, http-api, event, repository, control-flow, plugins, state-machine, testing (optional, returns overview if not specified)",
+              "type" : "string"
+            }
+          },
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "[MCP] Run an ARO application's colocated tests (ARO-0015). Returns the test report, or the failures if any test fails.",
+        "name" : "aro_mcp_aro_test",
+        "parameters" : {
+          "properties" : {
+            "directory" : {
+              "description" : "Path to the ARO application directory",
+              "type" : "string"
+            },
+            "filter" : {
+              "description" : "Run only tests whose name matches this pattern",
+              "type" : "string"
+            },
+            "timeout" : {
+              "description" : "Seconds to allow (default 60)",
+              "type" : "integer"
+            },
+            "verbose" : {
+              "description" : "Report every test, not only the failures",
+              "type" : "boolean"
+            }
+          },
+          "required" : [
+            "directory"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "Run an ARO application with `aro run`. Returns stdout/stderr. Times out after 30 seconds.",
+        "name" : "aro_run",
+        "parameters" : {
+          "properties" : {
+            "args" : {
+              "description" : "Additional arguments to pass to aro run (optional)",
+              "items" : {
+                "type" : "string"
+              },
+              "type" : "array"
+            },
+            "path" : {
+              "description" : "Path to the ARO application directory to run",
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "path"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "Run `aro test` on an ARO application directory and return test results.",
+        "name" : "aro_test",
+        "parameters" : {
+          "properties" : {
+            "path" : {
+              "description" : "Path to the ARO application directory to test",
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "path"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "Scaffold a new ARO plugin directory with plugin.yaml and source template.",
+        "name" : "create_plugin",
+        "parameters" : {
+          "properties" : {
+            "actions" : {
+              "description" : "Action names the plugin provides",
+              "items" : {
+                "type" : "string"
+              },
+              "type" : "array"
+            },
+            "handle" : {
+              "description" : "PascalCase namespace handle (e.g. 'MyPlugin')",
+              "type" : "string"
+            },
+            "language" : {
+              "description" : "Plugin implementation language",
+              "enum" : [
+                "swift",
+                "c",
+                "rust",
+                "python"
+              ],
+              "type" : "string"
+            },
+            "name" : {
+              "description" : "Plugin name (kebab-case, e.g. 'my-plugin')",
+              "type" : "string"
+            },
+            "qualifiers" : {
+              "description" : "Qualifier names the plugin provides (optional)",
+              "items" : {
+                "type" : "string"
+              },
+              "type" : "array"
+            }
+          },
+          "required" : [
+            "name",
+            "language",
+            "handle"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "Perform an exact string replacement in a file. The old_string must appear exactly once in the file; the call fails if it is not found or appears more than once.",
+        "name" : "edit_file",
+        "parameters" : {
+          "properties" : {
+            "new_string" : {
+              "description" : "The replacement text",
+              "type" : "string"
+            },
+            "old_string" : {
+              "description" : "The exact text to find and replace (must be unique in the file)",
+              "type" : "string"
+            },
+            "path" : {
+              "description" : "File path (relative to working directory or absolute)",
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "path",
+            "old_string",
+            "new_string"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "Generate markdown documentation for an ARO application by reading its source files.",
+        "name" : "generate_docs",
+        "parameters" : {
+          "properties" : {
+            "output_path" : {
+              "description" : "Output markdown file path (default: README.md)",
+              "type" : "string"
+            },
+            "path" : {
+              "description" : "Path to the .aro file or application directory to document",
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "path"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "Search for a regex pattern across files in a directory. Returns matching lines with file paths and line numbers, capped at 200 matches.",
+        "name" : "grep",
+        "parameters" : {
+          "properties" : {
+            "glob" : {
+              "description" : "Glob pattern to filter files (e.g. '*.swift', '*.aro')",
+              "type" : "string"
+            },
+            "path" : {
+              "description" : "File or directory to search in (relative to working directory or absolute). Defaults to '.'",
+              "type" : "string"
+            },
+            "pattern" : {
+              "description" : "Regular expression pattern to search for",
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "pattern"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "List all available ARO actions with their verbs, roles, and valid prepositions.",
+        "name" : "list_actions",
+        "parameters" : {
+          "properties" : {
+
+          },
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "List the contents of a directory. Directories are marked with a trailing /.",
+        "name" : "list_dir",
+        "parameters" : {
+          "properties" : {
+            "path" : {
+              "description" : "Directory path (relative to working directory or absolute). Defaults to '.'",
+              "type" : "string"
+            }
+          },
+          "required" : [
+
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "List all ARO language proposals with their number and title.",
+        "name" : "list_proposals",
+        "parameters" : {
+          "properties" : {
+
+          },
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "Parse a .aro file and return the AST as structured text. Useful for inspecting syntax without running.",
+        "name" : "parse_aro",
+        "parameters" : {
+          "properties" : {
+            "path" : {
+              "description" : "Path to a .aro file to parse and return the AST for",
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "path"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "Read a file and return its contents with line numbers. Supports optional offset and limit to read a specific range of lines.",
+        "name" : "read_file",
+        "parameters" : {
+          "properties" : {
+            "limit" : {
+              "description" : "Maximum number of lines to return. Defaults to all remaining lines.",
+              "type" : "integer"
+            },
+            "offset" : {
+              "description" : "Line number to start reading from (1-based). Defaults to 1.",
+              "type" : "integer"
+            },
+            "path" : {
+              "description" : "File path (relative to working directory or absolute)",
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "path"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "Read the full text of a specific ARO language proposal by number (e.g. \"0001\" or \"ARO-0001\").",
+        "name" : "read_proposal",
+        "parameters" : {
+          "properties" : {
+            "number" : {
+              "description" : "Proposal number, e.g. \"0001\" or \"ARO-0001\"",
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "number"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "Execute a shell command in the working directory. Returns exit code, stdout, and stderr.",
+        "name" : "run_shell",
+        "parameters" : {
+          "properties" : {
+            "command" : {
+              "description" : "The shell command to execute",
+              "type" : "string"
+            },
+            "timeout" : {
+              "description" : "Timeout in seconds (default 60)",
+              "type" : "integer"
+            }
+          },
+          "required" : [
+            "command"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "Semantic search over the indexed project files. Run /index first.",
+        "name" : "search_project",
+        "parameters" : {
+          "properties" : {
+            "k" : {
+              "description" : "Number of results (default 5)",
+              "type" : "integer"
+            },
+            "query" : {
+              "description" : "Search query",
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "query"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "Create or overwrite a file with the given content.",
+        "name" : "write_file",
+        "parameters" : {
+          "properties" : {
+            "content" : {
+              "description" : "The content to write to the file",
+              "type" : "string"
+            },
+            "path" : {
+              "description" : "File path (relative to working directory or absolute)",
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "path",
+            "content"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    },
+    {
+      "function" : {
+        "description" : "Generate an openapi.yaml contract file for an ARO HTTP application.",
+        "name" : "write_openapi",
+        "parameters" : {
+          "properties" : {
+            "output_path" : {
+              "description" : "Output file path (default: openapi.yaml)",
+              "type" : "string"
+            },
+            "paths" : {
+              "description" : "Array of route definitions",
+              "items" : {
+                "properties" : {
+                  "method" : {
+                    "type" : "string"
+                  },
+                  "operationId" : {
+                    "type" : "string"
+                  },
+                  "path" : {
+                    "type" : "string"
+                  },
+                  "summary" : {
+                    "type" : "string"
+                  }
+                },
+                "type" : "object"
+              },
+              "type" : "array"
+            },
+            "title" : {
+              "description" : "API title",
+              "type" : "string"
+            },
+            "version" : {
+              "description" : "API version (default: 1.0.0)",
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "title",
+            "paths"
+          ],
+          "type" : "object"
+        }
+      },
+      "type" : "function"
+    }
+  ],
+  "tools_json" : [
+    "{\"function\":{\"description\":\"Compile an ARO application to a native binary with `aro build`. Returns compiler output.\",\"name\":\"aro_build\",\"parameters\":{\"properties\":{\"path\":{\"description\":\"Path to the ARO application directory to compile to a native binary\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"Run `aro check` on a file or directory to validate ARO syntax without executing.\",\"name\":\"aro_check\",\"parameters\":{\"properties\":{\"path\":{\"description\":\"Path to a .aro file or application directory to check\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"Ask how ARO does something (knowledge base). Use BEFORE fixing a diagnostic or writing unfamiliar syntax: covers event handlers, unused variables, Compute qualifiers, statement shape, iteration, immutability, cross-file visibility, error philosophy.\",\"name\":\"aro_knowledge\",\"parameters\":{\"properties\":{\"question\":{\"description\":\"The question, e.g. \\\"how do I fix an unhandled event warning?\\\"\",\"type\":\"string\"}},\"required\":[\"question\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"[MCP] List all available ARO actions with their roles, verbs, and valid prepositions. Pass 'directory' to also include plugin actions discovered under that workspace's Plugins\\/ folder.\",\"name\":\"aro_mcp_aro_actions\",\"parameters\":{\"properties\":{\"directory\":{\"description\":\"Workspace directory whose `Plugins\\/` folder should be loaded so plugin-supplied actions appear in the list (optional). When omitted, only built-ins are listed.\",\"type\":\"string\"},\"role\":{\"description\":\"Filter by action role: request, own, response, export, server (optional)\",\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"[MCP] Check ARO code for syntax errors. Returns diagnostics if any errors are found.\",\"name\":\"aro_mcp_aro_check\",\"parameters\":{\"properties\":{\"code\":{\"description\":\"ARO source code to check\",\"type\":\"string\"},\"directory\":{\"description\":\"Path to directory containing .aro files\",\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"[MCP] Compile an ARO application to a native binary using aro build. Returns the output path or error.\",\"name\":\"aro_mcp_aro_compile\",\"parameters\":{\"properties\":{\"directory\":{\"description\":\"Path to directory containing the ARO application to compile\",\"type\":\"string\"},\"optimize\":{\"description\":\"Enable compiler optimizations (default: false)\",\"type\":\"boolean\"}},\"required\":[\"directory\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"[MCP] List available ARO example applications with descriptions.\",\"name\":\"aro_mcp_aro_examples\",\"parameters\":{\"properties\":{\"category\":{\"description\":\"Filter by category: core, http, events, files, plugins, data, sockets, templates (optional)\",\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"[MCP] Compare the feature-set graph between two git revisions: which feature sets, statements and wires (events, Application.<Name> calls, repository observers) a change added, removed or altered. Derived statically with the runtime's own matching rules.\",\"name\":\"aro_mcp_aro_graph_diff\",\"parameters\":{\"properties\":{\"all\":{\"description\":\"List untouched feature sets too\",\"type\":\"boolean\"},\"directory\":{\"description\":\"Project directory (default: current)\",\"type\":\"string\"},\"range\":{\"description\":\"Git revision range such as 'main..my-branch', or a single revision to compare the working tree against\",\"type\":\"string\"},\"timeout\":{\"description\":\"Seconds to allow (default 60)\",\"type\":\"integer\"}},\"required\":[\"range\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"[MCP] Parse ARO code and return the Abstract Syntax Tree (AST) as JSON.\",\"name\":\"aro_mcp_aro_parse\",\"parameters\":{\"properties\":{\"code\":{\"description\":\"ARO source code to parse\",\"type\":\"string\"}},\"required\":[\"code\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"[MCP] List the plugins an ARO application has installed, with the actions and qualifiers each one provides.\",\"name\":\"aro_mcp_aro_plugins\",\"parameters\":{\"properties\":{\"directory\":{\"description\":\"Application directory (default: current)\",\"type\":\"string\"},\"verbose\":{\"description\":\"Show each plugin's actions, qualifiers and manifest details\",\"type\":\"boolean\"}},\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"[MCP] List all available ARO qualifiers (built-in and plugin-supplied). Pass 'directory' to load workspace plugins and surface their namespaced qualifiers.\",\"name\":\"aro_mcp_aro_qualifiers\",\"parameters\":{\"properties\":{\"directory\":{\"description\":\"Workspace directory whose `Plugins\\/` folder should be loaded (optional).\",\"type\":\"string\"},\"namespace\":{\"description\":\"Filter to a single namespace (e.g. 'collections'). Empty string returns built-ins only. Optional.\",\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"[MCP] Run an ARO application from a directory. Returns the output or error.\",\"name\":\"aro_mcp_aro_run\",\"parameters\":{\"properties\":{\"args\":{\"description\":\"Optional command-line arguments to pass to the application\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"directory\":{\"description\":\"Path to directory containing the ARO application\",\"type\":\"string\"},\"timeout\":{\"description\":\"Timeout in seconds (default: 30)\",\"type\":\"number\"}},\"required\":[\"directory\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"[MCP] Get ARO syntax reference with examples for common patterns.\",\"name\":\"aro_mcp_aro_syntax\",\"parameters\":{\"properties\":{\"topic\":{\"description\":\"Specific topic: feature-set, action, statement, http-api, event, repository, control-flow, plugins, state-machine, testing (optional, returns overview if not specified)\",\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"[MCP] Run an ARO application's colocated tests (ARO-0015). Returns the test report, or the failures if any test fails.\",\"name\":\"aro_mcp_aro_test\",\"parameters\":{\"properties\":{\"directory\":{\"description\":\"Path to the ARO application directory\",\"type\":\"string\"},\"filter\":{\"description\":\"Run only tests whose name matches this pattern\",\"type\":\"string\"},\"timeout\":{\"description\":\"Seconds to allow (default 60)\",\"type\":\"integer\"},\"verbose\":{\"description\":\"Report every test, not only the failures\",\"type\":\"boolean\"}},\"required\":[\"directory\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"Run an ARO application with `aro run`. Returns stdout\\/stderr. Times out after 30 seconds.\",\"name\":\"aro_run\",\"parameters\":{\"properties\":{\"args\":{\"description\":\"Additional arguments to pass to aro run (optional)\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"path\":{\"description\":\"Path to the ARO application directory to run\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"Run `aro test` on an ARO application directory and return test results.\",\"name\":\"aro_test\",\"parameters\":{\"properties\":{\"path\":{\"description\":\"Path to the ARO application directory to test\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"Scaffold a new ARO plugin directory with plugin.yaml and source template.\",\"name\":\"create_plugin\",\"parameters\":{\"properties\":{\"actions\":{\"description\":\"Action names the plugin provides\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"handle\":{\"description\":\"PascalCase namespace handle (e.g. 'MyPlugin')\",\"type\":\"string\"},\"language\":{\"description\":\"Plugin implementation language\",\"enum\":[\"swift\",\"c\",\"rust\",\"python\"],\"type\":\"string\"},\"name\":{\"description\":\"Plugin name (kebab-case, e.g. 'my-plugin')\",\"type\":\"string\"},\"qualifiers\":{\"description\":\"Qualifier names the plugin provides (optional)\",\"items\":{\"type\":\"string\"},\"type\":\"array\"}},\"required\":[\"name\",\"language\",\"handle\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"Perform an exact string replacement in a file. The old_string must appear exactly once in the file; the call fails if it is not found or appears more than once.\",\"name\":\"edit_file\",\"parameters\":{\"properties\":{\"new_string\":{\"description\":\"The replacement text\",\"type\":\"string\"},\"old_string\":{\"description\":\"The exact text to find and replace (must be unique in the file)\",\"type\":\"string\"},\"path\":{\"description\":\"File path (relative to working directory or absolute)\",\"type\":\"string\"}},\"required\":[\"path\",\"old_string\",\"new_string\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"Generate markdown documentation for an ARO application by reading its source files.\",\"name\":\"generate_docs\",\"parameters\":{\"properties\":{\"output_path\":{\"description\":\"Output markdown file path (default: README.md)\",\"type\":\"string\"},\"path\":{\"description\":\"Path to the .aro file or application directory to document\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"Search for a regex pattern across files in a directory. Returns matching lines with file paths and line numbers, capped at 200 matches.\",\"name\":\"grep\",\"parameters\":{\"properties\":{\"glob\":{\"description\":\"Glob pattern to filter files (e.g. '*.swift', '*.aro')\",\"type\":\"string\"},\"path\":{\"description\":\"File or directory to search in (relative to working directory or absolute). Defaults to '.'\",\"type\":\"string\"},\"pattern\":{\"description\":\"Regular expression pattern to search for\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"List all available ARO actions with their verbs, roles, and valid prepositions.\",\"name\":\"list_actions\",\"parameters\":{\"properties\":{},\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"List the contents of a directory. Directories are marked with a trailing \\/.\",\"name\":\"list_dir\",\"parameters\":{\"properties\":{\"path\":{\"description\":\"Directory path (relative to working directory or absolute). Defaults to '.'\",\"type\":\"string\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"List all ARO language proposals with their number and title.\",\"name\":\"list_proposals\",\"parameters\":{\"properties\":{},\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"Parse a .aro file and return the AST as structured text. Useful for inspecting syntax without running.\",\"name\":\"parse_aro\",\"parameters\":{\"properties\":{\"path\":{\"description\":\"Path to a .aro file to parse and return the AST for\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"Read a file and return its contents with line numbers. Supports optional offset and limit to read a specific range of lines.\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"limit\":{\"description\":\"Maximum number of lines to return. Defaults to all remaining lines.\",\"type\":\"integer\"},\"offset\":{\"description\":\"Line number to start reading from (1-based). Defaults to 1.\",\"type\":\"integer\"},\"path\":{\"description\":\"File path (relative to working directory or absolute)\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"Read the full text of a specific ARO language proposal by number (e.g. \\\"0001\\\" or \\\"ARO-0001\\\").\",\"name\":\"read_proposal\",\"parameters\":{\"properties\":{\"number\":{\"description\":\"Proposal number, e.g. \\\"0001\\\" or \\\"ARO-0001\\\"\",\"type\":\"string\"}},\"required\":[\"number\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"Execute a shell command in the working directory. Returns exit code, stdout, and stderr.\",\"name\":\"run_shell\",\"parameters\":{\"properties\":{\"command\":{\"description\":\"The shell command to execute\",\"type\":\"string\"},\"timeout\":{\"description\":\"Timeout in seconds (default 60)\",\"type\":\"integer\"}},\"required\":[\"command\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"Semantic search over the indexed project files. Run \\/index first.\",\"name\":\"search_project\",\"parameters\":{\"properties\":{\"k\":{\"description\":\"Number of results (default 5)\",\"type\":\"integer\"},\"query\":{\"description\":\"Search query\",\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"Create or overwrite a file with the given content.\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"description\":\"The content to write to the file\",\"type\":\"string\"},\"path\":{\"description\":\"File path (relative to working directory or absolute)\",\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"}},\"type\":\"function\"}",
+    "{\"function\":{\"description\":\"Generate an openapi.yaml contract file for an ARO HTTP application.\",\"name\":\"write_openapi\",\"parameters\":{\"properties\":{\"output_path\":{\"description\":\"Output file path (default: openapi.yaml)\",\"type\":\"string\"},\"paths\":{\"description\":\"Array of route definitions\",\"items\":{\"properties\":{\"method\":{\"type\":\"string\"},\"operationId\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"}},\"type\":\"object\"},\"type\":\"array\"},\"title\":{\"description\":\"API title\",\"type\":\"string\"},\"version\":{\"description\":\"API version (default: 1.0.0)\",\"type\":\"string\"}},\"required\":[\"title\",\"paths\"],\"type\":\"object\"}},\"type\":\"function\"}"
+  ]
+}

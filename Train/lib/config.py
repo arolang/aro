@@ -1474,24 +1474,12 @@ _PROMPT_ROLE_GLOSS = [
     ('server',   'SERVICE   starts, stops and talks to services'),
 ]
 
-# The tools `aro ask` registers. Kept here rather than scraped because the
-# prompt has to name them exactly; `aro_knowledge` was registered by the CLI and
-# missing from the prompt, so the model was never told it existed.
-_PROMPT_TOOLS = [
-    ('read_file(path, offset?, limit?)',            'read with line numbers'),
-    ('write_file(path, content)',                   'create or overwrite'),
-    ('edit_file(path, old, new)',                   'old must be unique'),
-    ('list_dir(path?)  grep(pattern, path?, glob?)', 'browse and search'),
-    ('search_project(query, k?)',                   'semantic project search'),
-    ('aro_check(path)',                             'run after every write'),
-    ('aro_run(path, args?)  aro_build(path)  aro_test(path)', 'run/compile/test'),
-    ('parse_aro(path)  list_actions()',             'AST; the live action list'),
-    ('list_proposals()  read_proposal(number)',     'language specifications'),
-    ('aro_knowledge(question)',                     'ask how ARO does something'),
-    ('create_plugin(name, language, handle)',       'scaffold a plugin'),
-    ('write_openapi(...)  generate_docs(path)',     'contract and README'),
-    ('run_shell(command)',                          'last resort'),
-]
+# The tool catalogue is NOT written here. It is the AVAILABLE TOOLS block
+# `aro ask` generates from its registry (ToolPromptCatalogue), exported to
+# data/served/ask_tools.json by Swift (GitLab #919). A hand-written list
+# trained the model on `edit_file(path, old, new)` while the registry takes
+# `old_string`/`new_string`, and `aro ask` appended its own generated block
+# after it, so every served prompt carried two tool lists that disagreed.
 
 
 def _prompt_wrap(items, indent='  ', width=78, sep='  '):
@@ -1603,7 +1591,8 @@ def build_system_prompt(kb=None, max_syntax_chars=None):
     kb = kb if kb is not None else load_knowledge()
     actions = _prompt_action_reference(kb=kb)
     qualifiers = _prompt_qualifier_reference()
-    tools = '\n'.join(f'  {sig:<53}{why}' for sig, why in _PROMPT_TOOLS)
+    import served_format
+    tools = served_format.load_export()['available_tools_block'] + '\n'
 
     return f"""You are an expert ARO (Action Result Object) coding assistant.
 Every ARO statement is: Verb the <Result> preposition [the] <Object>.
@@ -1674,7 +1663,9 @@ activity is `UserCreated Handler`, which reads <event: user>.
 
 TOOLS
 A tool runs ONLY when emitted through the JSON protocol, one call per tool:
-<tool_call>{{"name": "aro_check", "arguments": {{"path": "/path/to/App"}}}}</tool_call>
+<tool_call>
+{{"name": "aro_check", "arguments": {{"path": "/path/to/App"}}}}
+</tool_call>
 Printing a tool as a shell command, or in a code fence, runs nothing — it shows
 the user a command that never executed. Never prefix a tool name with
 `aro_mcp_`, `mcp_` or `functions.`.
@@ -1704,8 +1695,15 @@ ANSWERING
 # the full one, so the model was fine-tuned on two different contracts and
 # served under a third.
 def training_system_prompt(kb=None):
-    """The system message for a training row. Identical to what is served."""
-    return build_system_prompt(kb)
+    """The system message for a training row: byte for byte what is served.
+
+    `build_system_prompt` is the file that ships with the model. `aro ask`
+    substitutes its tool catalogue into it and the chat template appends the
+    tool schemas; `served_format.served_system_content` does both from the
+    Swift export (GitLab #919).
+    """
+    import served_format
+    return served_format.served_system_content(build_system_prompt(kb))
 
 
 # ── Notebook pair tracking ───────────────────────────────────────────────────

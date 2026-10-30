@@ -13,6 +13,7 @@ var cliKernelDependency: [Target.Dependency] = []
 var compilerLLVMDependency: [Target.Dependency] = []
 var mlxDependencies: [Package.Dependency] = []
 var askMLXTargetDependencies: [Target.Dependency] = []
+var askMLXTestDependencies: [Target.Dependency] = []
 
 #if os(Windows)
 // Windows-specific dependencies
@@ -180,11 +181,18 @@ mlxDependencies = [
     // 1.3.0+ avoids a Swift 6.2.1 SIL OwnershipModelEliminator crash that
     // 0.1.8 triggered while compiling Tokenizers' LeavesWithCommonPrefixIterator.
     .package(url: "https://github.com/huggingface/swift-transformers.git", from: "1.3.0"),
+    // Already resolved through swift-transformers; named here so AROAskTests
+    // can render the chat template with the engine the served path uses
+    // (GitLab #919, ServedFormatExportTests).
+    .package(url: "https://github.com/huggingface/swift-jinja.git", from: "2.3.0"),
 ]
 askMLXTargetDependencies = [
     .product(name: "MLXLLM", package: "mlx-swift-lm"),
     .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
     .product(name: "Transformers", package: "swift-transformers"),
+]
+askMLXTestDependencies = [
+    .product(name: "Jinja", package: "swift-jinja"),
 ]
 #endif
 
@@ -489,7 +497,7 @@ let package = Package(
             // decoding (#357).
             .testTarget(
                 name: "AROAskTests",
-                dependencies: ["AROAsk"],
+                dependencies: ["AROAsk"] + askMLXTestDependencies,
                 path: "Tests/AROAskTests"
             ),
         ])
