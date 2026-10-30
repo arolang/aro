@@ -103,8 +103,9 @@ struct TokenBudgetTests {
     func measuredCountIsPreferred() async {
         let budget = TokenBudget(window: 32768)
         let msgs = messages(chars: 4000)
-        // The estimate says ~1000 tokens; the backend says the truth is 30000.
-        await budget.observe(usage: LMUsage(promptTokens: 30_000), promptCharacters: 120_000)
+        // The estimate says ~1000 tokens; the backend says the truth is 30000
+        // (template framing and tool schemas the characters do not show).
+        await budget.observe(usage: LMUsage(promptTokens: 30_000), promptCharacters: 4004)
         let allowance = await budget.outputAllowance(for: msgs, requested: 8192)
         #expect(allowance != nil && allowance! < 8192)
     }

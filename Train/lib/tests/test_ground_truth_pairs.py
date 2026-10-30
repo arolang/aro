@@ -151,11 +151,11 @@ def test_data_script_stages_run_before_assembly():
     positions = [src.index(f"'{name}'") for name in order]
     assert positions == sorted(positions)
     for manual in ('29_multimodel_doc_qa', '31_failure_dpo', '33_git_diff_pairs',
-                   '34_thinking_pairs', '37_best_of_n_rft'):
+                   '37_best_of_n_rft'):
         assert f"'{manual}'" not in src, f'{manual} is documented as manual'
     readme = (TRAIN / 'README.md').read_text()
     for manual in ('29_multimodel_doc_qa', '31_failure_dpo', '33_git_diff_pairs',
-                   '34_thinking_pairs', '37_best_of_n_rft'):
+                   '37_best_of_n_rft'):
         assert f'`{manual}.py` —' in readme, f'README must say why {manual} is manual'
 
 

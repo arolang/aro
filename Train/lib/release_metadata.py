@@ -301,6 +301,55 @@ def catalog_drift(manifest, running_catalog_hash):
             'compiles.')
 
 
+# ── The prompt bundle (GitLab #920) ──────────────────────────────────────────
+# A release ships the prompt it was trained on inside the model directory, and
+# the manifest beside it records that prompt's hash. `aro ask` reads the bundled
+# prompt only when the hash agrees (ContextStore.verifiedBundledPrompt) and
+# otherwise serves the training prompt compiled into the CLI — so a bundle the
+# manifest does not vouch for is not a prompt anyone is served, and a release
+# that uploads one is refused here instead.
+
+PROMPT_FILE = 'aro_system_prompt.txt'
+MANIFEST_FILE = 'model_manifest.json'
+
+
+def write_bundle(model_dir, *, system_prompt, manifest):
+    """Write the prompt and the manifest that vouches for it into `model_dir`."""
+    model_dir = Path(model_dir)
+    (model_dir / PROMPT_FILE).write_text(system_prompt, encoding='utf-8')
+    (model_dir / MANIFEST_FILE).write_text(json.dumps(manifest, indent=2), encoding='utf-8')
+
+
+def verify_bundle(model_dir, expected_prompt=None):
+    """Problems with a model directory's prompt bundle; empty when it is sound.
+
+    Sound means: the prompt file and the manifest are both there, the
+    manifest's `system_prompt_hash` is the file's hash, and — when
+    `expected_prompt` is given — the file is that prompt.
+    """
+    model_dir = Path(model_dir)
+    problems = []
+    prompt_path, manifest_path = model_dir / PROMPT_FILE, model_dir / MANIFEST_FILE
+    if not prompt_path.exists():
+        problems.append(f'{PROMPT_FILE} is missing from {model_dir}')
+    if not manifest_path.exists():
+        problems.append(f'{MANIFEST_FILE} is missing from {model_dir}')
+    if problems:
+        return problems
+    prompt = prompt_path.read_text(encoding='utf-8')
+    try:
+        recorded = json.loads(manifest_path.read_text()).get('system_prompt_hash')
+    except (ValueError, AttributeError):
+        return [f'{MANIFEST_FILE} in {model_dir} is not a JSON object']
+    if recorded != system_prompt_hash(prompt):
+        problems.append(f'{PROMPT_FILE} hashes to {system_prompt_hash(prompt)} but the '
+                        f'manifest records {recorded}: aro ask would not serve it')
+    if expected_prompt is not None and prompt != expected_prompt:
+        problems.append(f'{PROMPT_FILE} is not the prompt this release was trained on '
+                        f'({system_prompt_hash(prompt)} != {system_prompt_hash(expected_prompt)})')
+    return problems
+
+
 def _main(argv=None):  # pragma: no cover - a convenience for humans
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])

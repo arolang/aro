@@ -12,15 +12,117 @@ import Crypto
 /// Metadata for a model entry in the bundled manifest.
 public struct ModelEntry: Codable, Sendable {
     public var modelId: String
+    /// The file an MLX backend is pointed at (its directory is what loads).
     public var primaryFile: String
     public var backend: String
     public var contextLength: Int?
+    /// Where the llama.cpp build of this model lives (GitLab #940). MLX
+    /// safetensors and a GGUF are different artefacts, published to
+    /// different repos so a Mac never downloads the GGUF and Linux never
+    /// downloads the safetensors.
+    public var gguf: GGUFArtifact?
 
     enum CodingKeys: String, CodingKey {
         case modelId = "model_id"
         case primaryFile = "primary_file"
         case backend
         case contextLength = "context_length"
+        case gguf
+    }
+
+    public init(modelId: String, primaryFile: String, backend: String,
+                contextLength: Int?, gguf: GGUFArtifact? = nil) {
+        self.modelId = modelId
+        self.primaryFile = primaryFile
+        self.backend = backend
+        self.contextLength = contextLength
+        self.gguf = gguf
+    }
+}
+
+/// The GGUF build of a model: which repo, and which of its files.
+public struct GGUFArtifact: Codable, Sendable, Equatable {
+    public var modelId: String
+    public var file: String
+
+    enum CodingKeys: String, CodingKey {
+        case modelId = "model_id"
+        case file
+    }
+
+    public init(modelId: String, file: String) {
+        self.modelId = modelId
+        self.file = file
+    }
+}
+
+/// Which weights format this process can run.
+///
+/// `mlx` wherever the native MLX backend is compiled in (Apple Silicon);
+/// `gguf` everywhere else, because the only local runner there is
+/// llama-server, and llama-server loads a `.gguf` file — never a
+/// `config.json`, which is what it used to be handed (GitLab #940).
+/// `ARO_ASK_FORMAT=gguf|mlx` overrides, e.g. to run llama-server on a Mac.
+public enum ModelFormat: String, Sendable {
+    case mlx
+    case gguf
+
+    public static func preferred(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> ModelFormat {
+        if let forced = environment["ARO_ASK_FORMAT"].flatMap({ ModelFormat(rawValue: $0.lowercased()) }) {
+            return forced
+        }
+        #if arch(arm64) && canImport(MLXLLM)
+        return .mlx
+        #else
+        return .gguf
+        #endif
+    }
+}
+
+/// What to download and what to hand the backend, for one model id in one
+/// format.
+public struct ModelArtifact: Sendable, Equatable {
+    /// The Hub repo the files come from.
+    public var repo: String
+    /// The file the backend is given, relative to the repo root. Nil means
+    /// "whichever `.gguf` the directory holds" — for an unknown model id,
+    /// where the manifest cannot name it.
+    public var file: String?
+    public var format: ModelFormat
+    /// Files worth downloading, or nil for the whole repo. A GGUF repo holds
+    /// several quantizations and the user needs one of them.
+    public var downloadOnly: Set<String>?
+
+    /// Files every format downloads beside its weights, when the repo has
+    /// them: the prompt the model was trained on, and its provenance.
+    public static let companions: Set<String> = [
+        "aro_system_prompt.txt", "model_manifest.json",
+    ]
+
+    /// Pure resolution, so it can be tested without a network or a cache.
+    public static func resolve(
+        entry: ModelEntry,
+        format: ModelFormat,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> ModelArtifact {
+        switch format {
+        case .mlx:
+            return ModelArtifact(repo: entry.modelId, file: entry.primaryFile,
+                                 format: .mlx, downloadOnly: nil)
+        case .gguf:
+            let override = environment["ARO_ASK_GGUF_FILE"].flatMap { $0.isEmpty ? nil : $0 }
+            if let g = entry.gguf {
+                let file = override ?? g.file
+                return ModelArtifact(repo: g.modelId, file: file, format: .gguf,
+                                     downloadOnly: companions.union([file]))
+            }
+            // An id with no GGUF in the manifest is taken to *be* a GGUF repo
+            // (or a local directory holding one); the file is found on disk.
+            return ModelArtifact(repo: entry.modelId, file: override, format: .gguf,
+                                 downloadOnly: nil)
+        }
     }
 }
 
@@ -38,7 +140,11 @@ private let embeddedModelManifestJSON: String = #"""
       "model_id": "ARO-Lang/aro-coder-6bit",
       "primary_file": "config.json",
       "backend": "auto",
-      "context_length": 8192
+      "context_length": 8192,
+      "gguf": {
+        "model_id": "ARO-Lang/aro-coder-gguf",
+        "file": "aro-coder-Q6_K.gguf"
+      }
     },
     {
       "model_id": "ARO-Lang/aro-teacher-30b-4bit",
@@ -54,20 +160,34 @@ private let embeddedModelManifestJSON: String = #"""
 public actor ModelManager {
     private let cacheDir: URL
     private let manifest: ModelManifest
+    /// The weights format this process downloads and runs (GitLab #940).
+    public nonisolated let format: ModelFormat
 
-    public init() throws {
-        // Cache in ~/.cache/aro/ask/ (respects HF_HOME)
+    /// Where models are cached: `~/.cache/aro/ask/`, or `$HF_HOME` when set.
+    ///
+    /// Static so the prompt resolver can find a model's bundled files without
+    /// an actor hop (GitLab #920): it used to look in the HuggingFace hub
+    /// layout, where nothing this manager downloads ever lands.
+    public static func defaultCacheDirectory() -> URL {
         let env = ProcessInfo.processInfo.environment
-        let base: URL
-        if let hfHome = env["HF_HOME"] {
-            base = URL(fileURLWithPath: hfHome)
-        } else {
-            base = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".cache")
-                .appendingPathComponent("aro")
-                .appendingPathComponent("ask")
+        if let hfHome = env["HF_HOME"], !hfHome.isEmpty {
+            return URL(fileURLWithPath: hfHome)
         }
-        self.cacheDir = base
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache")
+            .appendingPathComponent("aro")
+            .appendingPathComponent("ask")
+    }
+
+    /// The directory a model is (or would be) downloaded into.
+    public static func modelDirectory(for modelId: String,
+                                      in cacheDir: URL = defaultCacheDirectory()) -> URL {
+        cacheDir.appendingPathComponent(modelId.replacingOccurrences(of: "/", with: "--"))
+    }
+
+    public init(format: ModelFormat = .preferred()) throws {
+        self.format = format
+        self.cacheDir = Self.defaultCacheDirectory()
         try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
 
         let data = Data(embeddedModelManifestJSON.utf8)
@@ -78,24 +198,64 @@ public actor ModelManager {
         if let e = manifest.models.first(where: { $0.modelId == modelId }) {
             return e
         }
-        // Default entry for unknown models
+        // Default entry for unknown models. The window is the model's own
+        // `max_position_embeddings` when it is on disk, capped at 32k, and
+        // 4096 otherwise: now that every request is held to the window
+        // (GitLab #941), a guess smaller than the trained prompt would refuse
+        // every request to a model that could take it.
         return ModelEntry(
             modelId: modelId,
             primaryFile: "config.json",
             backend: "auto",
-            contextLength: 4096
+            contextLength: Self.declaredContextLength(in: modelDirectory(for: modelId)) ?? 4096
         )
     }
 
+    /// `max_position_embeddings` from a model directory's config.json.
+    static func declaredContextLength(in dir: URL) -> Int? {
+        // No config, or one without the field, is simply "unknown".
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent("config.json")),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let n = json["max_position_embeddings"] as? Int, n > 0
+        else { return nil }
+        return min(n, 32_768)
+    }
+
     public func modelDirectory(for modelId: String) -> URL {
-        let sanitized = modelId.replacingOccurrences(of: "/", with: "--")
-        return cacheDir.appendingPathComponent(sanitized)
+        Self.modelDirectory(for: modelId, in: cacheDir)
+    }
+
+    /// What this process downloads and runs for `modelId`.
+    public func artifact(for modelId: String) throws -> ModelArtifact {
+        ModelArtifact.resolve(entry: try entry(for: modelId), format: format)
+    }
+
+    /// The directory the artefact for `modelId` lives in — the GGUF repo's
+    /// own directory in `gguf` format, the model's in `mlx`.
+    public func artifactDirectory(for modelId: String) -> URL {
+        let repo = (try? artifact(for: modelId))?.repo ?? modelId
+        return modelDirectory(for: repo)
+    }
+
+    /// The file the backend is handed. For MLX that is `config.json`, whose
+    /// directory is what loads; for llama-server it is the `.gguf` itself,
+    /// because a `config.json` is not something llama.cpp can open
+    /// (GitLab #940). An unnamed GGUF is the first one on disk.
+    public func primaryFileURL(for modelId: String) -> URL {
+        let dir = artifactDirectory(for: modelId)
+        let art = try? artifact(for: modelId)
+        if let file = art?.file {
+            return dir.appendingPathComponent(file)
+        }
+        let ggufs = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
+            .filter { $0.hasSuffix(".gguf") }
+            .sorted()
+        return dir.appendingPathComponent(ggufs.first ?? "model.gguf")
     }
 
     /// Check if a model is already downloaded.
     public func isInstalled(_ modelId: String) -> Bool {
-        let dir = modelDirectory(for: modelId)
-        return FileManager.default.fileExists(atPath: dir.appendingPathComponent("config.json").path)
+        FileManager.default.fileExists(atPath: primaryFileURL(for: modelId).path)
     }
 
     /// Ensure a model is downloaded. Prompts the user via `confirm` before
@@ -105,26 +265,28 @@ public actor ModelManager {
         confirm: @Sendable (Double) async -> Bool,
         progress: @Sendable (DownloadProgress) async -> Void
     ) async throws -> URL {
-        let dir = modelDirectory(for: modelId)
+        let art = try artifact(for: modelId)
+        let dir = modelDirectory(for: art.repo)
 
         if isInstalled(modelId) {
             return dir
         }
 
         // Fetch real size from HuggingFace API
-        let sizeGb = await fetchModelSize(modelId)
+        let sizeGb = await fetchModelSize(art.repo, only: art.downloadOnly)
 
         guard await confirm(sizeGb) else {
             throw ModelManagerError.userDeclined
         }
 
         // Download from HuggingFace using the API
-        try await downloadModel(modelId: modelId, to: dir, progress: progress)
+        try await downloadModel(modelId: art.repo, to: dir, only: art.downloadOnly,
+                                progress: progress)
         return dir
     }
 
     /// Query the HuggingFace API for the total size of a model's files.
-    private func fetchModelSize(_ modelId: String) async -> Double {
+    private func fetchModelSize(_ modelId: String, only: Set<String>? = nil) async -> Double {
         let url = URL(string: "https://huggingface.co/api/models/\(modelId)?blobs=true")!
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
@@ -137,7 +299,10 @@ public actor ModelManager {
             return 0  // unknown — will show "unknown size"
         }
         let totalBytes: Int64 = siblings.reduce(0) { sum, entry in
-            sum + ((entry["size"] as? Int64) ?? (entry["size"] as? Int).map(Int64.init) ?? 0)
+            if let only, let name = entry["rfilename"] as? String, !only.contains(name) {
+                return sum
+            }
+            return sum + ((entry["size"] as? Int64) ?? (entry["size"] as? Int).map(Int64.init) ?? 0)
         }
         return Double(totalBytes) / 1_000_000_000
     }
@@ -146,11 +311,12 @@ public actor ModelManager {
     public func checkForUpdate(_ modelId: String) async -> UpdateStatus {
         guard isInstalled(modelId) else { return .notInstalled }
 
-        let commitFile = modelDirectory(for: modelId).appendingPathComponent(".commit_sha")
+        let repo = (try? artifact(for: modelId))?.repo ?? modelId
+        let commitFile = modelDirectory(for: repo).appendingPathComponent(".commit_sha")
         let localCommit = (try? String(contentsOf: commitFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Fetch remote commit
-        let url = URL(string: "https://huggingface.co/api/models/\(modelId)")!
+        let url = URL(string: "https://huggingface.co/api/models/\(repo)")!
         var request = URLRequest(url: url)
         request.timeoutInterval = 10
         guard let (data, _) = try? await URLSession.shared.data(for: request),
@@ -171,18 +337,21 @@ public actor ModelManager {
         _ modelId: String,
         progress: @Sendable (DownloadProgress) async -> Void
     ) async throws -> URL {
-        let dir = modelDirectory(for: modelId)
+        let art = try artifact(for: modelId)
+        let dir = modelDirectory(for: art.repo)
         // Remove entire cached directory so no old shards linger
         if FileManager.default.fileExists(atPath: dir.path) {
             try FileManager.default.removeItem(at: dir)
         }
-        try await downloadModel(modelId: modelId, to: dir, progress: progress)
+        try await downloadModel(modelId: art.repo, to: dir, only: art.downloadOnly,
+                                progress: progress)
         return dir
     }
 
     private func downloadModel(
         modelId: String,
         to dir: URL,
+        only: Set<String>? = nil,
         progress: @Sendable (DownloadProgress) async -> Void
     ) async throws {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -214,6 +383,8 @@ public actor ModelManager {
                                        "LICENSE", "LICENSE.md", "NOTICE"]
         let files: [(name: String, size: Int64)] = siblings.compactMap { entry -> (String, Int64)? in
             guard let name = entry["rfilename"] as? String else { return nil }
+            // A GGUF repo carries several quantizations; fetch the one asked for.
+            if let only, !only.contains(name) { return nil }
             // Skip non-model files to reduce download size
             if skipFiles.contains(name) { return nil }
             if skipExtensions.contains(where: { name.hasSuffix($0) }) { return nil }

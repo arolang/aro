@@ -45,6 +45,11 @@ FIXTRAIN_FILE     = CORPUS_DIR / 'FIXTRAIN.md'
 EVAL_DIR          = DATA_DIR / 'eval'            # held out — never mined
 BENCHMARK_DIR     = EVAL_DIR / 'benchmark'
 EVAL_PROMPTS_FILE = EVAL_DIR / 'eval_prompts.json'
+# What `aro ask` sends, exported from Swift (GitLab #919): tool schemas, the
+# AVAILABLE TOOLS block, the chat template and a golden rendering.
+SERVED_DIR        = DATA_DIR / 'served'
+SERVED_TOOLS_FILE = SERVED_DIR / 'ask_tools.json'
+SERVED_TEMPLATE   = SERVED_DIR / 'qwen3_chat_template.jinja'
 
 # ── Catalogs extracted from the runtime (lib/extract_*.py --check in CI) ─────
 ACTION_CATALOG    = LIB_DIR / 'aro_action_catalog.json'

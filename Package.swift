@@ -490,7 +490,9 @@ let package = Package(
             .testTarget(
                 name: "AROAskTests",
                 dependencies: ["AROAsk"],
-                path: "Tests/AROAskTests"
+                path: "Tests/AROAskTests",
+                // Read through #filePath, not as bundle resources.
+                exclude: ["Fixtures"]
             ),
         ])
         #endif

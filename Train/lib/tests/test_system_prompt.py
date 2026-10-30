@@ -133,7 +133,8 @@ class TestCatalogueCoverage(unittest.TestCase):
 class TestTools(unittest.TestCase):
     def test_the_protocol_is_shown_once_and_correctly(self):
         self.assertEqual(PROMPT.count('<tool_call>'), 1)
-        m = re.search(r'<tool_call>(\{.*?\})</tool_call>', PROMPT)
+        # The template's own shape: the call JSON on its own line (GitLab #919).
+        m = re.search(r'<tool_call>\n(\{.*?\})\n</tool_call>', PROMPT)
         self.assertIsNotNone(m)
         payload = json.loads(m.group(1))
         self.assertIn('name', payload)
@@ -161,7 +162,11 @@ class TestOneContract(unittest.TestCase):
     """Training rows and served requests must carry the same string."""
 
     def test_the_training_prompt_is_the_served_prompt(self):
-        self.assertEqual(config.training_system_prompt({}), PROMPT)
+        # The served system turn is the shipped prompt with the catalogue
+        # substituted and the template's tool schemas appended (GitLab #919).
+        import served_format
+        self.assertEqual(config.training_system_prompt({}),
+                         served_format.served_system_content(PROMPT))
 
     def test_it_is_deterministic(self):
         self.assertEqual(config.build_system_prompt({}), config.build_system_prompt({}))
@@ -201,9 +206,10 @@ SHIPPED_BYTES = 14475
 
 class TestSize(unittest.TestCase):
     def test_it_is_far_smaller_than_the_prompt_that_shipped(self):
-        self.assertLess(len(PROMPT), MAX_BYTES,
-                        f'prompt grew to {len(PROMPT)} bytes')
-        self.assertLess(len(PROMPT), SHIPPED_BYTES * 0.55,
+        own = PROMPT
+        self.assertLess(len(own), MAX_BYTES,
+                        f'prompt grew to {len(own)} bytes')
+        self.assertLess(len(own), SHIPPED_BYTES * 0.55,
                         'the point of #808 was roughly halving it')
 
     def test_it_still_says_everything_it_needs_to(self):

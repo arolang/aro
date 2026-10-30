@@ -338,20 +338,48 @@ def select_within_caps(samples, caps=None, default_cap=None):
 #   * A value nobody has measured is recorded as unmeasured rather than
 #     dressed up. The sweep in NB18 is the only stage that measures anything,
 #     and its results now land in experiments.db.
-#   * lora_rank is 8 everywhere. NB18's 150-iteration sweep spans rank 4, 8 and
-#     16 and picks 8. The two stages that looked like rank 16 (warm start,
+#   * lora_rank is 8 for the teacher stages and the boosters. NB18's
+#     150-iteration sweep spans rank 4, 8 and 16 and picks 8 — for the 30B
+#     teacher's style tuning. The student's row is the exception, with its
+#     reason (GitLab #924). The two stages that looked like rank 16 (warm start,
 #     distillation) never set a rank at all — they pass only --num-layers and
 #     inherit mlx-lm's default, which is 8. The "rank 16" in the warm-start
 #     chart title was a label, never a setting.
 #
-HPARAMS_VERSION = 'v1-2026-09-21'
+HPARAMS_VERSION = 'v4-2026-10-30'   # v2 mask_prompt (#922); v3 window 8192 (#925); v4 student capacity (#924)
 
 _SHARED = {
     'lora_rank':     8,       # see note above — measured, not inherited
     'lora_dropout':  0.0,     # unchanged from every stage; no stage has varied it
-    'lora_scale':    20.0,    # ditto
+    'lora_scale':    20.0,    # ditto — mlx_lm's multiplier on the update
+                              # (alpha/rank in PEFT terms)
+    'lora_keys':     None,    # modules adapted inside a block; None = every
+                              # linear (attention + MLP), mlx_lm's default
+    'fine_tune_type': 'lora', # 'lora' | 'dora' | 'full' (GitLab #924)
     'weight_decay':  0.01,    # AdamW; added in #416 against memorisation
-    'max_seq_len':   4096,
+    # The served context window (GitLab #925): `context_length` in the model
+    # manifest aro ask ships, which seq_length.SERVED_CONTEXT_WINDOW mirrors
+    # and test_seq_length checks against ModelManager.swift. A served first
+    # turn is ~3.8k tokens before the user types anything (prompt + the
+    # template's schemas for the 16 core tools, GitLab #919/#937), and every
+    # tool round adds a call and a result: at 4096 a served agent row was cut
+    # after its first round. Nothing longer than 8192 is ever served, so
+    # nothing longer is trained. The student is 8B, so every student stage passes
+    # --grad-checkpoint at this length. The teacher stages inherit the window
+    # because they read the same rows (at 4096 every one would be cut before
+    # its answer); they are default-off (TEACHER_IS_INFERENCE_ONLY) and their
+    # memory at 8192 on the 30B MoE is unmeasured.
+    'max_seq_len':   8192,
+    # What happens to a row longer than max_seq_len: 'drop' it and count it
+    # (seq_length.length_report). Never truncate — under --mask-prompt a cut
+    # row trains on part of an answer, or on none of it.
+    'length_policy': 'drop',
+    # Loss on the assistant tokens only (GitLab #922). Every row carries the
+    # ~2k-token system prompt; without the mask that prompt, repeated on every
+    # row, is most of the gradient, and the stage learns to recite its own
+    # instructions. check_hparams.py fails CI on an `mlx_lm lora` call that
+    # does not pass `--mask-prompt`, and on a row that sets this False.
+    'mask_prompt':   True,
 }
 
 HPARAMS = {
@@ -369,7 +397,7 @@ HPARAMS = {
                                 # iteration count and epoch maths are
                                 # unchanged by the batch_size drop above.
         'val_batches':   25,
-        'max_seq_len':   2048,  # the only stage below the shared 4096, and
+        'max_seq_len':   2048,  # the only stage below the shared window, and
                                 # deliberately: it trains on the action/syntax
                                 # reference, whose pairs are short, so a longer
                                 # window buys padding and nothing else.
@@ -421,14 +449,50 @@ HPARAMS = {
 
     # Distillation into the 8B student (22). Higher LR than the teacher stages
     # because the student is smaller, dense, and starts from base.
+    #
+    # Capacity (GitLab #924). Rank 8 on 16 of 36 blocks is a style-transfer
+    # budget (~9.7M parameters); ARO is a new language — new syntax, a closed
+    # vocabulary of 75 actions and 47 qualifiers, semantics that contradict
+    # the base model's priors — and the 2026-08 rounds show the signature of
+    # too little: best_val_loss ~0.25 while syntax_pass_rate stayed 0.30-0.70,
+    # an adapter that fits the text without generalising the rules. So:
+    #   * every block (-1) and every linear in it (lora_keys None = attention
+    #     AND MLP): new vocabulary and new rules are learned in the MLPs at
+    #     least as much as in attention, and LoRA on attention alone is the
+    #     setting where it trails full fine-tuning most on new-domain code
+    #     (Biderman et al., "LoRA Learns Less and Forgets Less", 2024);
+    #   * rank 64: ~175M trainable parameters (~2% of 8B), still a LoRA's
+    #     memory footprint on a 128 GB machine, 18x the old budget;
+    #   * scale 7.07 = 20 * sqrt(8/64): mlx_lm's `scale` multiplies the
+    #     update, and at a fixed scale a higher rank takes larger steps
+    #     (rsLoRA, Kalajdzievski 2023, scale ∝ 1/sqrt(rank)). Holding
+    #     scale*sqrt(rank) at the rank-8 value keeps the learning rate below,
+    #     which was tuned at rank 8, meaningful.
+    # scripts/capacity_sweep.py measures rank 8/32/64, attention-only vs all
+    # modules, 16 vs all blocks and a full fine-tune on the functional
+    # benchmark; replace these with the cheapest setting it cannot tell from
+    # the best.
     'student': dict(_SHARED, **{
-        'lora_layers':   16,    # raised from 8 by the round-2 audit, which
-                                # reported it closing the 30B→8B gap. The one
-                                # layer-count change in the pipeline with a
-                                # recorded result behind it.
+        'lora_layers':   -1,
+        'lora_rank':     64,
+        'lora_scale':    7.07,
         'learning_rate': 2e-5,
         'batch_size':    1,
         'grad_accum':    16,
+    }),
+
+    # Optional preference pass on the fused student (22), run only when an
+    # execution-graded pairs file exists (STUDENT_PREFERENCE_FILE; GitLab
+    # #927). The same small-data settings as the teacher's 'preference' row —
+    # its pairs are curated and few, and scripts/preference_loss.py keeps an
+    # SFT anchor beside the ranking term. Unmeasured on the student.
+    'student_preference': dict(_SHARED, **{
+        'lora_layers':   16,
+        'learning_rate': 5e-6,
+        'batch_size':    1,
+        'grad_accum':    8,
+        'iters':         200,
+        'beta':          0.3,
     }),
 
     # Booster 1 — curated Material/ on top of the student (23).
@@ -460,9 +524,21 @@ HPARAMS = {
         'batch_size':    1,
         'grad_accum':    8,
         'iters':         300,
-        'max_seq_len':   5120,  # justified exception: multi-turn transcripts
-                                # genuinely run past 4096, and truncating one
-                                # mid-turn teaches a conversation that stops.
+    }),
+
+    # Speculative-decoding draft (GitLab #939, scripts/draft_model.py, optional
+    # and off by default): Qwen3-0.6B LoRA-tuned on the student's own mixture.
+    # The student's values, except the rate: a 0.6B base moves further per
+    # step than an 8B, so it takes the boosters' 1e-5, not the student's 2e-5.
+    # And the capacity: the shared rank 8 on 16 blocks, not the student's
+    # rank-64/all-blocks budget (GitLab #924) — a draft imitates the student's
+    # next tokens, it does not learn a language.
+    'draft': dict(_SHARED, **{
+        'lora_layers':   16,
+        'learning_rate': 1e-5,
+        'batch_size':    4,     # 0.6B: four rows fit where the 8B fits one
+        'grad_accum':    4,     # effective 16, the student's
+        'iters':         1000,
     }),
 }
 
@@ -490,6 +566,16 @@ def hparams_record(stage, **overrides):
     row['effective_batch'] = row.get('batch_size', 1) * row.get('grad_accum', 1)
     return row
 
+
+# The base of the speculative-decoding draft (HPARAMS['draft'], GitLab #939):
+# Qwen3-0.6B, because a draft must share the 8B student's tokenizer.
+DRAFT_BASE_MODEL_ID = 'mlx-community/Qwen3-0.6B-bf16'
+
+# How NB27 quantizes the release (GitLab #938). A name from
+# quantization.FORMATS; `ARO_RELEASE_QUANT` overrides it for one run. Stays
+# 6-bit gs32 until scripts/quant_study.py has measured the 8B student — the
+# study on a 0.6B toy is evidence about the harness, not about the student.
+RELEASE_QUANT = '6bit-gs32'
 
 FINETUNE_MODELS_DIR = MODELS_DIR / 'finetune'
 ITERATIVE_MODELS_DIR = MODELS_DIR / 'iterative'
@@ -581,6 +667,53 @@ TEACHER_IS_INFERENCE_ONLY = (
 # fallbacks, so under the flag they cost hours and feed nothing. 20 trains
 # nothing but evaluates 18's adapter, which under the flag does not exist.
 TEACHER_TRAINING_STAGES = ('07', '18', '19', '20', '21')
+
+# ── One mixture SFT on the student (GitLab #923) ─────────────────────────────
+# NB22 trains one adapter on one dataset and fuses once; that model ships. The
+# three boosters it replaces (NB23 material → NB24 thinking → NB25
+# conversation, each a LoRA fused on the previous) are kept only for the A/B
+# against the chain: ARO_TRAIN_BOOSTER_CHAIN=1 runs them again and makes NB22
+# train without their slices. See lib/mixture.py.
+BOOSTER_CHAIN = os.environ.get('ARO_TRAIN_BOOSTER_CHAIN', '').strip().lower() in (
+    '1', 'true', 'yes')
+BOOSTER_STAGES = ('23', '24', '25')
+
+# The former booster corpora as shares of the student's mixture. The rest is
+# the assembled corpus (05_dataset, already weighted by verification rung in
+# NB17) plus the teacher's distillation outputs, taken whole. A share is a
+# fraction of the FINAL mixture; `max_repeat` bounds how often a small slice
+# may be repeated to reach it, because repeating 24 conversations forty times
+# teaches those 24 conversations. None of these shares is measured yet — the
+# A/B in GitLab #923 is what will measure them; the reasons are the priors.
+STUDENT_MIXTURE_VERSION = 'v1-2026-10-30'
+STUDENT_MIXTURE = {
+    # Hand-curated, check-validated: the highest-trust pairs we have (§3.2 of
+    # docs/aro-llm-finetuning.md), and the slice the material booster existed
+    # to emphasise. ~1k rows; at 10% of a ~10k-row mixture it is seen about
+    # once — the emphasis comes from it no longer being diluted, not from
+    # repetition.
+    'material':     {'share': 0.10, 'max_repeat': 2},
+    # Reasoning traces. Trained in think mode (GitLab #926), so they are also
+    # what keeps the switch meaningful; 10% is enough to keep the mode alive
+    # without making every answer a long one.
+    'thinking':     {'share': 0.10, 'max_repeat': 2},
+    # Multi-turn edits. The corpus is tiny (24 conversations, ~100 turns once
+    # expanded); 3% at no more than 3 repeats is what it can carry without
+    # being memorised (#790's 140-epoch booster is the counter-example).
+    'conversation': {'share': 0.03, 'max_repeat': 3},
+}
+
+# Held out of every slice before mixing and scored on the fused student: the
+# former boosters become evaluation strata instead of training stages.
+STUDENT_STRATA_SIZES = {'material': 40, 'thinking': 120, 'conversation': 6}
+
+# Preference pairs for the student's optional preference pass (NB22): the
+# execution-graded semantic pairs the data stages write (GitLab #927), or any
+# file in the same {prompt, chosen, rejected} shape. Absent → the pass is a
+# no-op and the SFT student ships.
+STUDENT_PREFERENCE_FILE = Path(os.environ.get(
+    'ARO_TRAIN_STUDENT_PREFERENCES',
+    str(paths.WORK_DIR / 'preference' / 'semantic_pairs.jsonl')))
 
 
 def refuse_teacher_training(stage):
@@ -1473,24 +1606,40 @@ _PROMPT_ROLE_GLOSS = [
     ('server',   'SERVICE   starts, stops and talks to services'),
 ]
 
-# The tools `aro ask` registers. Kept here rather than scraped because the
-# prompt has to name them exactly; `aro_knowledge` was registered by the CLI and
-# missing from the prompt, so the model was never told it existed.
-_PROMPT_TOOLS = [
-    ('read_file(path, offset?, limit?)',            'read with line numbers'),
-    ('write_file(path, content)',                   'create or overwrite'),
-    ('edit_file(path, old, new)',                   'old must be unique'),
-    ('list_dir(path?)  grep(pattern, path?, glob?)', 'browse and search'),
-    ('search_project(query, k?)',                   'semantic project search'),
-    ('aro_check(path)',                             'run after every write'),
-    ('aro_run(path, args?)  aro_build(path)  aro_test(path)', 'run/compile/test'),
-    ('parse_aro(path)  list_actions()',             'AST; the live action list'),
-    ('list_proposals()  read_proposal(number)',     'language specifications'),
-    ('aro_knowledge(question)',                     'ask how ARO does something'),
-    ('create_plugin(name, language, handle)',       'scaffold a plugin'),
-    ('write_openapi(...)  generate_docs(path)',     'contract and README'),
-    ('run_shell(command)',                          'last resort'),
+# The tools `aro ask` registers, with the purpose the prompt gives each line.
+# The SIGNATURES are not written here: they come from the served tool schemas
+# (data/served/ask_tools.json, exported from `aro ask --dump-request`, GitLab
+# #919). The hand-written `edit_file(path, old, new)` trained the model on
+# arguments the registry calls `old_string`/`new_string`. A tool the export
+# does not have drops out of the prompt instead of being advertised.
+_PROMPT_TOOL_PURPOSES = [
+    (('read_file',),                          'read with line numbers'),
+    (('write_file',),                         'create or overwrite'),
+    (('edit_file',),                          'old_string must be unique'),
+    (('list_dir', 'grep'),                    'browse and search'),
+    (('search_project',),                     'semantic project search'),
+    (('aro_check',),                          'run after every write'),
+    (('aro_run', 'aro_build', 'aro_test'),    'run/compile/test'),
+    (('parse_aro', 'list_actions'),           'AST; the live action list'),
+    (('list_proposals', 'read_proposal'),     'language specifications'),
+    (('aro_knowledge',),                      'ask how ARO does something'),
+    (('create_plugin',),                      'scaffold a plugin'),
+    (('write_openapi', 'generate_docs'),      'contract and README'),
+    (('run_shell',),                          'last resort'),
 ]
+
+
+def _prompt_tool_lines():
+    """The prompt's tool lines, each signature read off the served schema."""
+    import served_format
+    sigs = served_format.tool_signatures()
+    lines = []
+    for names, why in _PROMPT_TOOL_PURPOSES:
+        present = [sigs[n] for n in names if n in sigs]
+        if present:
+            sig = '  '.join(present)
+            lines.append('  ' + sig + ' ' * max(2, 53 - len(sig)) + why)
+    return '\n'.join(lines)
 
 
 def _prompt_wrap(items, indent='  ', width=78, sep='  '):
@@ -1591,18 +1740,56 @@ def _prompt_qualifier_reference(catalog=None):
     return _prompt_wrap([n + ',' for n in names]).rstrip(',')
 
 
-def build_system_prompt(kb=None, max_syntax_chars=None):
+# Whether the prompt carries the action and qualifier catalogues (GitLab #937).
+#
+# They are ~2.4 KB of every first turn — and every training row, where the
+# same prefix is prepended to an answer of a few hundred tokens. The catalogue
+# is trained on every row already, and `list_actions` / `aro_knowledge` cover
+# the long tail, so the question is whether the model still keeps to the
+# closed namespace without it. That is an experiment, not a default: set
+# ARO_PROMPT_CATALOGUES=0 for a training run, measure it with the functional
+# benchmark (unknown-verb and unknown-qualifier rates in `functional_eval`)
+# against a run with the catalogues, and only then change this default.
+#
+# The setting changes the trained prompt, so a run that flips it must also run
+# `scripts/sync_served_prompt.py` under the same setting before release — or
+# rely on the release bundle, which carries whatever prompt was trained.
+PROMPT_INCLUDES_CATALOGUES = os.environ.get('ARO_PROMPT_CATALOGUES', '1') != '0'
+
+# What the prompt says instead of the catalogues when they are left out.
+_PROMPT_CATALOGUE_POINTER = """ACTIONS AND COMPUTE QUALIFIERS are CLOSED sets. Use only verbs, prepositions and
+qualifiers you know ARO has; when unsure, call list_actions (every verb with its
+prepositions) or aro_knowledge rather than guess, and if nothing does what the
+user wants, say so and name the closest action. An unknown verb or qualifier is
+an error, not a value passed through."""
+
+
+def build_system_prompt(kb=None, max_syntax_chars=None, include_catalogues=None):
     """The system prompt shipped with the model and used in every training row.
 
     Generated from the action and qualifier catalogues plus the rules below,
     each stated once. `max_syntax_chars` is accepted and ignored: it used to
     truncate a pasted documentation scrape mid-word, and there is no longer a
-    scrape to truncate.
+    scrape to truncate. `include_catalogues` defaults to
+    PROMPT_INCLUDES_CATALOGUES (GitLab #937).
     """
     kb = kb if kb is not None else load_knowledge()
+    if include_catalogues is None:
+        include_catalogues = PROMPT_INCLUDES_CATALOGUES
     actions = _prompt_action_reference(kb=kb)
     qualifiers = _prompt_qualifier_reference()
-    tools = '\n'.join(f'  {sig:<53}{why}' for sig, why in _PROMPT_TOOLS)
+    tools = _prompt_tool_lines()
+    if include_catalogues:
+        catalogues = f"""ACTIONS — Verb=aliases:prepositions, by data-flow role. Use only these verbs
+with only these prepositions; if nothing here does what the user wants, say so
+and name the closest action rather than invent one.
+{actions}
+
+COMPUTE QUALIFIERS — a CLOSED set. Never invent one: an unknown qualifier is an
+error, not a value passed through.
+{qualifiers}"""
+    else:
+        catalogues = _PROMPT_CATALOGUE_POINTER
 
     return f"""You are an expert ARO (Action Result Object) coding assistant.
 Every ARO statement is: Verb the <Result> preposition [the] <Object>.
@@ -1645,14 +1832,7 @@ ERRORS
 - Happy path only. No try/catch, no null checks, no error branches — the
   runtime reports a failure itself, in the words of the statement that failed.
 
-ACTIONS — Verb=aliases:prepositions, by data-flow role. Use only these verbs
-with only these prepositions; if nothing here does what the user wants, say so
-and name the closest action rather than invent one.
-{actions}
-
-COMPUTE QUALIFIERS — a CLOSED set. Never invent one: an unknown qualifier is an
-error, not a value passed through.
-{qualifiers}
+{catalogues}
 Plugin qualifiers are namespaced <value: handle.qualifier>; a chain `a|b` and a
 date offset like `-7d` are also valid in the qualifier slot.
 
@@ -1673,10 +1853,12 @@ activity is `UserCreated Handler`, which reads <event: user>.
 
 TOOLS
 A tool runs ONLY when emitted through the JSON protocol, one call per tool:
-<tool_call>{{"name": "aro_check", "arguments": {{"path": "/path/to/App"}}}}</tool_call>
+<tool_call>
+{{"name": "aro_check", "arguments": {{"path": "/path/to/App"}}}}
+</tool_call>
 Printing a tool as a shell command, or in a code fence, runs nothing — it shows
-the user a command that never executed. Never prefix a tool name with
-`aro_mcp_`, `mcp_` or `functions.`.
+the user a command that never executed. Use a tool's name exactly as listed
+below — never add `aro_mcp_`, `mcp_` or `functions.` to it.
 {tools}
 To change a project: read_file (skip it when an OPEN FILE block already shows
 the file) → edit_file, or write_file for a new file → aro_check what you
@@ -1703,8 +1885,15 @@ ANSWERING
 # the full one, so the model was fine-tuned on two different contracts and
 # served under a third.
 def training_system_prompt(kb=None):
-    """The system message for a training row. Identical to what is served."""
-    return build_system_prompt(kb)
+    """The system message for a training row: byte for byte what is served.
+
+    `build_system_prompt` is the file that ships with the model. `aro ask`
+    substitutes its tool catalogue into it and the chat template appends the
+    tool schemas; `served_format.served_system_content` does both from the
+    Swift export (GitLab #919).
+    """
+    import served_format
+    return served_format.served_system_content(build_system_prompt(kb))
 
 
 # ── Notebook pair tracking ───────────────────────────────────────────────────

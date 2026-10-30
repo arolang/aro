@@ -188,6 +188,26 @@ export ARO_BIN
 export PATH="$(dirname "${ARO_BIN}"):${PATH}"
 echo "==> aro: ${ARO_BIN} ($("${ARO_BIN}" --version 2>/dev/null | head -1))"
 
+# `aro ask` runs the model on the GPU through MLX, which needs its compiled
+# Metal shaders beside the binary. SwiftPM does not compile .metal files, so a
+# local build has none until tools/build-metallib.sh runs; without it every
+# served-path evaluation in stages 26/27 fails ("MLX Metal shader library not
+# found") hours into the run. Build it now, for a binary of this checkout.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  ARO_BIN_DIR="$(dirname "${ARO_BIN}")"
+  if [[ ! -f "${ARO_BIN_DIR}/mlx-swift_Cmlx.bundle/default.metallib" \
+        && ! -f "${ARO_BIN_DIR}/mlx.metallib" \
+        && ! -f "${ARO_BIN_DIR}/../share/aro/mlx.metallib" ]]; then
+    if [[ "${ARO_BIN_DIR}" == "${REPO_ROOT}/.build/"* ]]; then
+      echo "==> building MLX Metal shaders for ${ARO_BIN}"
+      MODE="$(basename "${ARO_BIN_DIR}")"
+      (cd "${REPO_ROOT}" && bash tools/build-metallib.sh "${MODE}" "${ARO_BIN_DIR}")
+    else
+      echo "warning: no mlx.metallib beside ${ARO_BIN}; aro ask cannot run a model" >&2
+    fi
+  fi
+fi
+
 # Every child process — the meta script, each stage kernel, the tools they
 # shell out to — imports the library by bare name (`import config`).
 export PYTHONPATH="${LIB_DIR}:${TOOLS_DIR}${PYTHONPATH:+:${PYTHONPATH}}"

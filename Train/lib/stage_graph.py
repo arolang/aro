@@ -142,6 +142,13 @@ STAGES = {
     '32_notebook_pairs': _io(
         inputs=('repo:Learning', 'pairs:<', *_GATE),
         outputs=('pairs:NB32_notebooks', 'work:32_notebooks/coverage.json')),
+    # Repair-loop thinking traces (GitLab #926): reasons from a real `aro
+    # check` diagnostic; its rows carry the served system prompt, whose tool
+    # catalogue is the Swift export.
+    '34_thinking_pairs': _io(
+        inputs=('train:data/corpus/material/curated.jsonl',
+                'train:data/served/ask_tools.json', 'pairs:<', *_GATE),
+        outputs=('pairs:NB34_thinking',)),
     '15_validation': _io(
         inputs=('work:03_raw_generated/samples.jsonl', *_GATE),
         outputs=('work:04_validated/valid_samples.jsonl',
@@ -183,9 +190,12 @@ STAGES = {
     '17_dataset_assembly': _io(
         inputs=('work:04_validated/valid_samples.jsonl',
                 'work:04_validated/all_samples.jsonl', 'pairs:*', _KB,
-                'train:data/eval', *_CATALOGS),
-        outputs=('work:05_dataset/train.jsonl', 'work:05_dataset/test.jsonl',
-                 'work:05_dataset/stats.json', 'work:05_dataset/mlx/train.jsonl')),
+                'train:data/eval', 'train:data/served', *_CATALOGS),
+        # valid.jsonl is the student's validation set (GitLab #923); every row
+        # is rendered from data/served (#919).
+        outputs=('work:05_dataset/train.jsonl', 'work:05_dataset/valid.jsonl',
+                 'work:05_dataset/test.jsonl', 'work:05_dataset/stats.json',
+                 'work:05_dataset/mlx/train.jsonl')),
     '18_finetune': _io(
         inputs=('work:05_dataset', 'aro'),
         outputs=('models:finetune',)),
@@ -199,36 +209,54 @@ STAGES = {
     '21_iterative_loop': _io(
         inputs=('models:finetune', 'models:dpo', 'work:05_dataset', 'aro'),
         outputs=('models:iterative', 'work:rounds')),
+    # One mixture SFT (GitLab #923): the corpus, the teacher's rows and the
+    # three former booster corpora, rendered as served (#919); then the
+    # optional preference pass, when work:preference holds pairs (#927).
     '22_distillation': _io(
-        inputs=('work:05_dataset/train.jsonl', 'work:05_dataset/test.jsonl',
+        inputs=('work:05_dataset/train.jsonl', 'work:05_dataset/valid.jsonl',
+                'work:05_dataset/test.jsonl',
                 'pairs:*', 'models:finetune', 'models:dpo', 'models:iterative',
-                'work:rounds', 'aro'),
+                'work:rounds', 'train:data/corpus/material',
+                'train:data/corpus/eval_derived', 'train:data/served',
+                'work:preference', 'aro'),
         outputs=('work:06_distill/teacher_outputs.jsonl',
+                 'work:06_distill/mixture_report.json',
+                 'models:distill/student/meta.json',
                  'models:distill/student/fused/config.json'),
         resume=('work:06_distill/teacher_outputs.jsonl',)),
     '23_material_finetune': _io(
-        inputs=('models:distill/student/fused', 'train:data/corpus/material', 'aro'),
+        inputs=('models:distill/student/fused', 'train:data/corpus/material',
+                'train:data/served', 'aro'),
         outputs=('models:material/fused/config.json?',)),
     '24_thinking_finetune': _io(
         inputs=('models:material/fused', 'models:distill/student/fused',
-                'train:data/corpus/eval_derived', 'aro'),
+                'train:data/corpus/eval_derived', 'train:data/served', 'aro'),
         outputs=('models:thinking/fused/config.json?',)),
     '25_conversation_finetune': _io(
         inputs=('models:thinking/fused', 'models:material/fused',
                 'models:distill/student/fused', 'train:data/corpus/eval_derived',
-                'aro'),
+                'train:data/served', 'aro'),
         outputs=('models:conversation/fused/config.json?',)),
     '27_package': _io(
         inputs=('models:conversation/fused', 'models:thinking/fused',
                 'models:material/fused', 'models:distill/student/fused',
                 'models:dpo', 'models:iterative', 'models:finetune',
-                'work:05_dataset/stats.json', _KB, 'pairs:*',
-                'train:data/eval/eval_prompts.json', 'aro'),
-        outputs=('release:aro-coder-6bit', 'release:release_state.json')),
+                'work:rounds', 'work:05_dataset/stats.json', _KB, 'pairs:*',
+                'train:data/eval/eval_prompts.json', 'aro',
+                # the functional benchmark the gate grades (GitLab #932)
+                'train:data/eval/functional',
+                # DWQ calibrates on these rows when RELEASE_QUANT asks for it
+                'work:05_dataset/valid.jsonl',
+                # which suite, which format, whether the served path or the
+                # GGUF step runs (GitLab #931, #938, #940)
+                'env:ARO_GATE_SUITE', 'env:ARO_RELEASE_QUANT',
+                'env:ARO_SERVED_EVAL_MODE', 'env:ARO_SKIP_GGUF'),
+        outputs=('release:aro-coder-6bit', 'release:release_state.json',
+                 'release:aro-coder-gguf?')),
     # Validates what is on the Hub, which another machine may have replaced
     # since; a cached result would vouch for a model it never downloaded.
     '26_post_release_validation': _io(
-        inputs=('release:aro-coder-6bit', 'aro'),
+        inputs=('release:aro-coder-6bit', 'aro', 'train:data/eval/functional'),
         outputs=('release:eval/last-run.json',),
         cacheable=False,
         uncacheable_reason='validates the published model, which can change remotely'),

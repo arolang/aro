@@ -55,6 +55,7 @@ construction — `tests/test_release_gate.py` asserts it when both are importabl
 import argparse
 import json
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -122,7 +123,8 @@ def mcnemar_p(b, c):
 
 class Metric:
     def __init__(self, name, flag, higher_is_better, denominator='all',
-                 floor=None, ceiling=None, required=True):
+                 floor=None, ceiling=None, required=True, job=None,
+                 gating=True):
         self.name = name
         self.flag = flag
         self.higher_is_better = higher_is_better
@@ -130,6 +132,12 @@ class Metric:
         self.floor = floor
         self.ceiling = ceiling
         self.required = required
+        # Only rows of this `aro ask` job (write/fix/question/tools) count, so
+        # one flag yields a rate per job (GitLab #932).
+        self.job = job
+        # A metric that is measured and reported but never refuses: the
+        # model-path functional score next to the served one (GitLab #931).
+        self.gating = gating
 
     def __repr__(self):  # pragma: no cover - debugging aid
         return f'<Metric {self.name}>'
@@ -150,7 +158,122 @@ METRICS = [
     Metric('url_contam_rate',       'url_contam',          False, 'all',       ceiling=0.05),
 ]
 
+# The served path (GitLab #931): the functional benchmark run through
+# `aro ask` itself (`served_eval`), overall and per job. These are the
+# promotion criterion — the score of the system users run — and like the two
+# metrics above they are `required=False` only until a release has recorded
+# them; after that, a candidate without them is refused for dropping a metric.
+# `model_pass` is the same benchmark through in-process generation, kept so the
+# train/serve gap is visible, and never a reason to refuse on its own.
+SERVED_JOBS = ('write', 'fix', 'question', 'tools')
+METRICS += [Metric('served_pass_rate', 'served_pass', True, 'all', required=False)]
+METRICS += [Metric(f'served_{job}_pass_rate', 'served_pass', True, 'all',
+                   required=False, job=job) for job in SERVED_JOBS]
+METRICS += [Metric('model_pass_rate', 'model_pass', True, 'all',
+                   required=False, gating=False)]
+
 METRICS_BY_NAME = {m.name: m for m in METRICS}
+
+# ── Budgets (GitLab #937) ─────────────────────────────────────────────────────
+# A rate says whether answers are right; a budget says what they cost. The
+# first served turn — system prompt plus every tool schema, before the user has
+# said anything — was ~6–7k tokens: most of the cold prefill and ~85 % of the
+# 8 192-token window. `first_turn_tokens` is measured on the served path
+# (`aro ask --dump-request` rendered by the model's tokenizer, see
+# `served_prefix.first_turn_tokens`) and recorded on the sweep.
+#
+# Growth over the previous release is refused. The absolute budget is the
+# target the issue sets; it refuses a release only when ARO_ENFORCE_TOKEN_BUDGET=1,
+# because today's prompt cannot meet it until the catalogue experiment
+# (config.PROMPT_INCLUDES_CATALOGUES) has been run — until then it is reported.
+FIRST_TURN_TOKEN_BUDGET = int(os.environ.get('ARO_FIRST_TURN_BUDGET', '3000'))
+FIRST_TURN_GROWTH_TOLERANCE = 0.05
+
+
+def evaluate_first_turn(report, candidate, baseline=None, baseline_version=None):
+    """Record `first_turn_tokens` on the report and add any breach."""
+    cand = (candidate or {}).get('first_turn_tokens')
+    base = (baseline or {}).get('first_turn_tokens') if baseline else None
+    entry = {'candidate': cand, 'baseline': base, 'budget': FIRST_TURN_TOKEN_BUDGET}
+    if cand is None:
+        entry['verdict'] = 'not measured'
+        if base is not None:
+            report.breaches.append(
+                f'first_turn_tokens is missing from the candidate but v{baseline_version or "?"} '
+                f'recorded {base} — a budget may not be dropped to pass the gate')
+            entry['verdict'] = 'missing'
+        report.budgets['first_turn_tokens'] = entry
+        return
+    verdict = 'within budget' if cand <= FIRST_TURN_TOKEN_BUDGET else 'over budget'
+    if base is not None and cand > base * (1 + FIRST_TURN_GROWTH_TOLERANCE):
+        verdict = 'GREW'
+        report.breaches.append(
+            f'first_turn_tokens grew from {base} to {cand} against v{baseline_version or "?"}: '
+            'every request pays for the prefix')
+    elif cand > FIRST_TURN_TOKEN_BUDGET and os.environ.get('ARO_ENFORCE_TOKEN_BUDGET') == '1':
+        verdict = 'OVER BUDGET'
+        report.breaches.append(
+            f'first_turn_tokens {cand} is over the budget of {FIRST_TURN_TOKEN_BUDGET}')
+    entry['verdict'] = verdict
+    report.budgets['first_turn_tokens'] = entry
+
+
+# ── Latency per job (GitLab #942) ─────────────────────────────────────────────
+# Next to each pass rate, what it costs to get an answer: the median and p90 of
+# a prompt's wall time, per job (`job` where the benchmark has one, its `cat`
+# otherwise). A p90 that grew by more than LATENCY_GROWTH_TOLERANCE against the
+# previous release, on enough prompts to mean anything, refuses the release.
+LATENCY_GROWTH_TOLERANCE = 0.25
+MIN_LATENCY_N = 10
+
+
+def _percentile(values, q):
+    """Nearest-rank percentile of a non-empty list."""
+    ordered = sorted(values)
+    rank = max(1, math.ceil(q * len(ordered)))
+    return ordered[rank - 1]
+
+
+def latency_by_job(sweep, field='elapsed_s'):
+    """{job: {'n', 'median_s', 'p90_s'}} over the rows that recorded `field`."""
+    groups = {}
+    for row in (sweep or {}).get('results') or []:
+        value = row.get(field)
+        if not isinstance(value, (int, float)):
+            continue
+        job = row.get('job') or row.get('cat') or 'all'
+        groups.setdefault(job, []).append(float(value))
+    out = {}
+    for job, values in sorted(groups.items()):
+        ordered = sorted(values)
+        mid = len(ordered) // 2
+        median = ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+        out[job] = {'n': len(values), 'median_s': median, 'p90_s': _percentile(values, 0.9)}
+    return out
+
+
+def evaluate_latency(report, candidate, baseline=None, baseline_version=None):
+    """Record per-job latency on the report and add any breach."""
+    cand = latency_by_job(candidate)
+    base = latency_by_job(baseline) if baseline else {}
+    entries = {}
+    for job, c in cand.items():
+        entry = {'candidate': c, 'baseline': base.get(job), 'verdict': 'no baseline'}
+        b = base.get(job)
+        if b:
+            entry['verdict'] = 'not slower'
+            if (c['n'] >= MIN_LATENCY_N and b['n'] >= MIN_LATENCY_N
+                    and c['p90_s'] > b['p90_s'] * (1 + LATENCY_GROWTH_TOLERANCE)):
+                entry['verdict'] = 'SLOWER'
+                report.breaches.append(
+                    f'{job} p90 latency grew from {b["p90_s"]:.1f}s to {c["p90_s"]:.1f}s '
+                    f'against v{baseline_version or "?"} (more than '
+                    f'{LATENCY_GROWTH_TOLERANCE:.0%})')
+            elif c['p90_s'] > b['p90_s']:
+                entry['verdict'] = 'slower, within tolerance'
+        entries[job] = entry
+    if entries:
+        report.budgets['latency'] = entries
 
 # A metric may be worse than the previous release only when the paired test
 # cannot distinguish the two. This is the significance level of that test, not a
@@ -203,6 +326,8 @@ def _defined(row, metric):
     if metric.denominator not in ('all', 'has_code', 'graded', 'tool_task'):
         raise ValueError(f'unknown denominator {metric.denominator!r}')
     if _raw(row, metric.flag) is None:
+        return False
+    if metric.job is not None and row.get('job', 'write') != metric.job:
         return False
     if metric.denominator == 'has_code':
         return bool(row.get('has_code'))
@@ -371,6 +496,7 @@ class GateReport:
     def __init__(self):
         self.breaches = []
         self.metrics = {}
+        self.budgets = {}
         self.baseline_version = None
         self.comparison = 'none'
 
@@ -383,6 +509,7 @@ class GateReport:
             'passed': self.passed,
             'breaches': list(self.breaches),
             'metrics': self.metrics,
+            'budgets': self.budgets,
             'baseline_version': self.baseline_version,
             'comparison': self.comparison,
         }
@@ -441,6 +568,10 @@ def evaluate(candidate, baseline=None, baseline_version=None,
 
     for metric in metrics:
         entry = {}
+        # A non-gating metric reports what would have been a breach
+        # under `notes` and never refuses (GitLab #931).
+        breaches = (report.breaches if metric.gating
+                    else entry.setdefault('notes', []))
         cand_rate = rate(candidate, metric)
         base_rate = rate(baseline, metric) if baseline is not None else None
         entry['candidate'] = cand_rate
@@ -448,7 +579,7 @@ def evaluate(candidate, baseline=None, baseline_version=None,
 
         # A metric the previous release measured and this one does not.
         if base_rate is not None and cand_rate is None:
-            report.breaches.append(
+            breaches.append(
                 f'{metric.name} is missing from the candidate sweep but v'
                 f'{baseline_version or "?"} recorded {base_rate:.1%} — a metric '
                 'may not be dropped to pass the gate')
@@ -458,7 +589,7 @@ def evaluate(candidate, baseline=None, baseline_version=None,
 
         if cand_rate is None:
             if metric.required and baseline is None:
-                report.breaches.append(
+                breaches.append(
                     f'{metric.name} was not measured; the gate cannot certify a '
                     'model on metrics it does not have')
                 entry['verdict'] = 'missing'
@@ -480,7 +611,7 @@ def evaluate(candidate, baseline=None, baseline_version=None,
                 if p < alpha:
                     verdict = 'REGRESSION'
                     delta = abs(cand_rate - base_rate)
-                    report.breaches.append(
+                    breaches.append(
                         f'{metric.name} regressed against v{baseline_version or "?"}: '
                         f'{base_rate:.1%} → {cand_rate:.1%} ({delta:.1%} worse); '
                         f'{b} prompts got worse and {c} got better on the same '
@@ -498,7 +629,7 @@ def evaluate(candidate, baseline=None, baseline_version=None,
                     # point estimate sits outside the candidate's interval.
                     if hi < base_good:
                         verdict = 'REGRESSION'
-                        report.breaches.append(
+                        breaches.append(
                             f'{metric.name} regressed against v{baseline_version or "?"}: '
                             f'{base_rate:.1%} → {cand_rate:.1%}, and the whole 95% '
                             f'interval for the candidate ({lo:.1%}–{hi:.1%}) lies '
@@ -510,12 +641,12 @@ def evaluate(candidate, baseline=None, baseline_version=None,
 
         # ── Absolute floors, demoted to a collapse net ────────────────────────
         if metric.floor is not None and cand_rate < metric.floor:
-            report.breaches.append(
+            breaches.append(
                 f'{metric.name} {cand_rate:.1%} is below the absolute floor '
                 f'{metric.floor:.0%}')
             verdict = 'FLOOR' if verdict != 'REGRESSION' else verdict
         if metric.ceiling is not None and cand_rate > metric.ceiling:
-            report.breaches.append(
+            breaches.append(
                 f'{metric.name} {cand_rate:.1%} is above the absolute ceiling '
                 f'{metric.ceiling:.0%}')
             verdict = 'CEILING' if verdict != 'REGRESSION' else verdict
@@ -523,6 +654,8 @@ def evaluate(candidate, baseline=None, baseline_version=None,
         entry['verdict'] = verdict
         report.metrics[metric.name] = entry
 
+    evaluate_first_turn(report, candidate, baseline, baseline_version)
+    evaluate_latency(report, candidate, baseline, baseline_version)
     return report
 
 
@@ -565,6 +698,9 @@ def history_entry(version, sweep, **extra):
     entry['benchmark'] = {
         'total': sweep.get('total') or len(sweep.get('results') or []),
         'with_code': sweep.get('with_code'),
+        # Budgets travel with the benchmark so the next release is compared
+        # against them (GitLab #937, #942).
+        'first_turn_tokens': sweep.get('first_turn_tokens'),
         'results': [
             {k: v for k, v in row.items() if k != 'reply'}
             for row in (sweep.get('results') or [])
