@@ -476,6 +476,9 @@ def main(argv=None):
                 handle.write(json.dumps(row) + '\n')
         print(f'wrote {len(rows)} traces -> {args.out}')
         return 0
+    # A pipeline stage now (14c, GitLab #926), so a re-run replaces its rows
+    # rather than appending a second copy of every trace.
+    config.clean_notebook_pairs('NB34_thinking')
     written = config.save_notebook_pairs('NB34_thinking', rows)
     print(f'saved {written} of {len(rows)} traces to the corpus')
     return 0

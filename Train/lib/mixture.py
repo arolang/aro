@@ -85,16 +85,32 @@ def load_material(material_dir=None):
     return rows
 
 
-def load_thinking(eval_derived_dir=None):
-    """NB24's corpus: reasoning traces and the eval feedback pairs."""
+def load_thinking(eval_derived_dir=None, repair_traces=None):
+    """NB24's corpus: reasoning traces and the eval feedback pairs.
+
+    Templated pseudo-reasoning is dropped (GitLab #926): nearly every trace in
+    thinking.jsonl enumerates each verb's role from a template, and gets
+    Log's role wrong. The real traces come from `scripts/34_thinking_pairs.py`,
+    which reasons from an actual `aro check` diagnostic; its rows reach the
+    corpus through knowledge_pairs (stage 14c), or are read from
+    `repair_traces` when given.
+    """
+    import config
     d = Path(eval_derived_dir or paths.EVAL_DERIVED_DIR)
     rows = []
     for name, source in (('thinking.jsonl', 'thinking/trace'),
                          ('eval_feedback_pairs.jsonl', 'thinking/feedback')):
         for r in _jsonl(d / name):
-            if r.get('instruction') and r.get('output'):
-                rows.append(_pair_row(r['instruction'], r['output'], source,
-                                      r.get('task_type', 'code_generation')))
+            if not (r.get('instruction') and r.get('output')):
+                continue
+            if config.thinking_trace(r['output']) is not None \
+                    and config.thinking_trace_is_templated(r['output']):
+                continue
+            rows.append(_pair_row(r['instruction'], r['output'], source,
+                                  r.get('task_type', 'code_generation')))
+    if repair_traces:
+        rows += [dict(r, source=r.get('source', 'repair_loop'))
+                 for r in _jsonl(repair_traces) if r.get('messages')]
     return rows
 
 
