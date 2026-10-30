@@ -594,6 +594,10 @@ DISTILL_MODELS_DIR = MODELS_DIR / 'distill'
 # switching should not mean dirtying this file mid-pipeline. The flag travels
 # with the id so a notebook can print where its student came from.
 STUDENT_MODEL_ID_DEFAULT = 'mlx-community/Qwen3-8B-bf16'
+# Rehearsal (paths.REHEARSAL): teacher and student are one tiny model.
+REHEARSAL_MODEL_ID = 'mlx-community/Qwen3-0.6B-bf16'
+if paths.REHEARSAL:
+    STUDENT_MODEL_ID_DEFAULT = REHEARSAL_MODEL_ID
 STUDENT_MODEL_OVERRIDDEN = bool(
     os.environ.get('ARO_TRAIN_STUDENT_MODEL_ID', '').strip())
 if not STUDENT_MODEL_OVERRIDDEN:
@@ -615,6 +619,19 @@ PREFERRED_MODEL_ID = 'ARO-Lang/aro-coder-6bit'       # distilled 8B student (for
 # heavier (~60 GB) but trains/distills reliably. (Was: ...-4bit.)
 TEACHER_MODEL_ID   = 'ARO-Lang/aro-teacher-30b-bf16'  # fine-tuned 30B teacher (for retraining)
 BASE_MODEL_ID      = 'mlx-community/Qwen3-Coder-30B-A3B-Instruct-bf16'
+if paths.REHEARSAL:
+    BASE_MODEL_ID = REHEARSAL_MODEL_ID
+# A rehearsal never publishes: NB26/NB27 consult this before any Hub write.
+PUBLISH_ALLOWED = not paths.REHEARSAL
+
+
+class StageSkipped(Exception):
+    """Raise from a notebook cell to end the stage cleanly, with a reason.
+
+    nb_exec reports it as a skip (exit 0), not a failure — for a stage that
+    has nothing to do in this run, such as NB26 when NB27 published nothing.
+    """
+
 
 # ── Base-model A/B (GitLab #794) ─────────────────────────────────────────────
 # The candidates `Scripts`-side tooling sweeps when choosing what to train on.

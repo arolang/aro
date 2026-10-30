@@ -95,6 +95,12 @@ def execute(src: Path, dest: Path, kernel: str, timeout: int = -1) -> int:
     try:
         client.execute()
     except CellExecutionError as exc:
+        if getattr(exc, 'ename', None) == 'StageSkipped':
+            # config.StageSkipped: the stage had nothing to do this run and
+            # said why. A clean end, not a failure; later cells do not run.
+            reason = (getattr(exc, 'evalue', '') or '').strip().splitlines()
+            _echo(f'{PREFIX} SKIPPED: {reason[0] if reason else "no reason given"}')
+            return status          # 0; the finally clause writes the notebook
         # The traceback has already been streamed by process_message; this is
         # the one-line summary the pipeline's log reader picks up.
         # Uncoloured: this line is what the pipeline lifts into its one-line

@@ -53,6 +53,8 @@ import threading
 import time
 from pathlib import Path
 
+import paths
+
 HEARTBEAT_SECONDS = float(os.environ.get('ARO_TRAIN_HEARTBEAT_SECONDS', '120'))
 _SCHEMA = 1
 
@@ -329,6 +331,8 @@ def generate(model, tokenizer, prompt, verbose=False, **kwargs):
     ids = _encode(tokenizer, prompt)
     extra = {'max_kv_size': kwargs['max_kv_size']} if 'max_kv_size' in kwargs else None
     max_tokens = kwargs.get('max_tokens', 256)
+    if paths.REHEARSAL and max_tokens != paths.rehearsal_tokens(max_tokens):
+        kwargs['max_tokens'] = max_tokens = paths.rehearsal_tokens(max_tokens)
     base = base_key(identity, ids, max_tokens, params, extra)
     greedy = _is_greedy(params)
     key = _key_for(base, _next_occurrence(base, greedy), greedy)
@@ -413,6 +417,7 @@ def _plan(model, tokenizer, prompts, max_tokens, sampler, advance):
     queued = set()
     if isinstance(max_tokens, int):
         max_tokens = [max_tokens] * len(prompts)
+    max_tokens = [paths.rehearsal_tokens(mt) for mt in max_tokens]
     greedy = _is_greedy(params or {})
     pending = {}
     store = cache() if identity is not None and params is not None else None

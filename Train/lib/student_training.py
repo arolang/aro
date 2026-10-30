@@ -24,6 +24,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import paths
+
 FINE_TUNE_TYPES = ('lora', 'dora', 'full')
 
 # Target-module presets for the sweep (scripts/capacity_sweep.py). Paths are
@@ -44,6 +46,9 @@ def lora_parameters(hp):
 
 def train_config(hp, iters, lr_warmup=0, end_factor=0.1, schedule=True):
     """The YAML body mlx_lm reads with `--config`."""
+    if paths.REHEARSAL:
+        iters = paths.rehearsal_iters(iters)
+        lr_warmup = min(lr_warmup, max(0, int(iters) // 4))
     from train_utils import lr_schedule_config
     fine_tune_type = hp.get('fine_tune_type', 'lora')
     if fine_tune_type not in FINE_TUNE_TYPES:
@@ -85,7 +90,7 @@ def lora_command(*, model, data, adapter_path, hp, iters, config_path,
            '--batch-size', str(int(hp['batch_size'])),
            '--grad-accumulation-steps', str(int(hp.get('grad_accum', 1))),
            '--learning-rate', str(hp['learning_rate']),
-           '--iters', str(int(iters)),
+           '--iters', str(int(paths.rehearsal_iters(iters))),
            '--max-seq-length', str(int(hp['max_seq_len'])),
            '--steps-per-report', str(int(steps_per_report)),
            '--steps-per-eval', str(int(steps_per_eval)),
@@ -167,7 +172,7 @@ def preference_command(*, model, data, adapter_path, hp, iters, python=None,
     return [python or sys.executable, str(script),
             '--model', str(model), '--data', str(data),
             '--adapter-path', str(adapter_path),
-            '--iters', str(int(iters)),
+            '--iters', str(int(paths.rehearsal_iters(iters))),
             '--batch-size', str(int(hp['batch_size'])),
             '--grad-accumulation-steps', str(int(hp.get('grad_accum', 1))),
             '--num-layers', str(int(hp['lora_layers'])),

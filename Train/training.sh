@@ -27,6 +27,9 @@
 #   Train/training.sh --no-cache       # run every stage and generate every
 #                                        LLM call afresh (records and the
 #                                        generation cache are still written)
+#   Train/training.sh --rehearse       # every stage end to end on a tiny
+#                                        model, capped generation/training,
+#                                        under output/rehearsal/, no uploads
 #   Train/training.sh --proxy --data DIR --label NAME
 #                                      # data ablation instead of a run: train
 #                                        a small proxy on a sample of DIR and
@@ -96,6 +99,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-stop)
       STOP_ON_FAILURE="False"
+      shift
+      ;;
+    --rehearse)
+      # paths.REHEARSAL: tiny teacher and student, capped tokens/iterations,
+      # its own output tree, PUBLISH_ALLOWED false. Always fresh, and the
+      # release gate grades the core suite, not the 1,000-task release one.
+      export ARO_TRAIN_REHEARSAL=1 ARO_TRAIN_FRESH=1 ARO_GATE_SUITE=core
+      unset HF_TOKEN
       shift
       ;;
     --fresh)
