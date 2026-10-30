@@ -100,7 +100,15 @@ def execute(src: Path, dest: Path, kernel: str, timeout: int = -1) -> int:
         # Uncoloured: this line is what the pipeline lifts into its one-line
         # failure summary on the terminal. The coloured traceback above it stays
         # coloured for whoever reads the log.
-        summary = ANSI.sub('', str(exc).strip().splitlines()[-1])
+        # The exception's own headline, not the last line of its message: a
+        # multi-line message (NotAFreshRun's ends with a hint) would otherwise
+        # be summarised by its final sentence, out of context.
+        evalue = (getattr(exc, 'evalue', '') or '').strip()
+        if getattr(exc, 'ename', None) and evalue:
+            summary = f'{exc.ename}: {evalue.splitlines()[0]}'
+        else:
+            summary = str(exc).strip().splitlines()[-1]
+        summary = ANSI.sub('', summary)
         _echo(f'{PREFIX} FAILED: {summary}')
         status = 1
     finally:

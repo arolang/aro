@@ -18,6 +18,9 @@
 #                                        Cannot be combined with --from.
 #   Train/training.sh --no-stop        # keep going past failing notebooks
 #                                        (default: STOP_ON_FAILURE=True)
+#   Train/training.sh --fresh          # let 01_init wipe output/work even
+#                                        when later stages left output there
+#                                        (same as ARO_TRAIN_FRESH=1)
 #   Train/training.sh --no-execute     # generate the meta script but don't
 #                                        run it (smoke test the wiring without
 #                                        burning GPU time)
@@ -79,6 +82,10 @@ while [[ $# -gt 0 ]]; do
       STOP_ON_FAILURE="False"
       shift
       ;;
+    --fresh)
+      export ARO_TRAIN_FRESH=1
+      shift
+      ;;
     --no-execute)
       EXECUTE=0
       shift
@@ -89,7 +96,7 @@ while [[ $# -gt 0 ]]; do
       break
       ;;
     -h|--help)
-      sed -n '2,35p' "$0"
+      sed -n '2,38p' "$0"
       exit 0
       ;;
     *)
@@ -124,6 +131,32 @@ if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
 fi
 
 PYTHON="${VENV_DIR}/bin/python"
+
+# ── Which aro ────────────────────────────────────────────────────────────
+# Most stages shell out to a bare `aro`, and on a developer machine the first
+# one on PATH is the installed release — so the corpus, the gates and the
+# training pairs were checked against last month's language rather than this
+# checkout's. Resolve it once, the way aro_oracle.aro_bin() does (ARO_BIN, then
+# this repo's own build, then PATH), make it absolute (the sandbox runs stages
+# from a temp directory, where a relative path names nothing), and put its
+# directory first on PATH so every bare `aro` agrees.
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ -z "${ARO_BIN:-}" ]]; then
+  for candidate in "${REPO_ROOT}/.build/release/aro" "${REPO_ROOT}/.build/debug/aro"; do
+    if [[ -x "${candidate}" ]]; then ARO_BIN="${candidate}"; break; fi
+  done
+fi
+if [[ -z "${ARO_BIN:-}" ]]; then
+  ARO_BIN="$(command -v aro || true)"
+fi
+if [[ -z "${ARO_BIN}" || ! -x "${ARO_BIN}" ]]; then
+  echo "error: no aro binary — build one (make aro) or set ARO_BIN" >&2
+  exit 2
+fi
+ARO_BIN="$(cd "$(dirname "${ARO_BIN}")" && pwd)/$(basename "${ARO_BIN}")"
+export ARO_BIN
+export PATH="$(dirname "${ARO_BIN}"):${PATH}"
+echo "==> aro: ${ARO_BIN} ($("${ARO_BIN}" --version 2>/dev/null | head -1))"
 
 # Every child process — the meta script, each stage kernel, the tools they
 # shell out to — imports the library by bare name (`import config`).

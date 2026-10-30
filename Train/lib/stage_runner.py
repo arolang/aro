@@ -39,6 +39,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -128,6 +129,48 @@ def _signal_group(proc, sig):
         pass
 
 
+def _stop(proc):
+    """Terminate the stage's group, escalating to SIGKILL after 30 s."""
+    _signal_group(proc, signal.SIGTERM)
+    proc.terminate()
+    try:
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        _signal_group(proc, signal.SIGKILL)
+        proc.kill()
+        proc.wait()
+
+
+def _raise_exit(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+def _forward_termination():
+    """Turn SIGTERM/SIGHUP into SystemExit while a stage runs.
+
+    Their default action ends the interpreter without unwinding, so no
+    cleanup would run. Only the main thread may install handlers; elsewhere
+    this is a no-op. Returns what to restore.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return {}
+    previous = {}
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            previous[sig] = signal.signal(sig, _raise_exit)
+        except (ValueError, OSError):
+            pass
+    return previous
+
+
+def _restore_handlers(previous):
+    for sig, handler in previous.items():
+        try:
+            signal.signal(sig, handler)
+        except (ValueError, OSError):
+            pass
+
+
 def run_notebook(name, script_dir, output_dir, kernel_name,
                  stall_timeout=DEFAULT_STALL_TIMEOUT, max_runtime=0,
                  python=None, poll_interval=POLL_INTERVAL, _clock=time.time,
@@ -193,35 +236,39 @@ def run_notebook(name, script_dir, output_dir, kernel_name,
         proc = _popen(cmd, stdout=log, stderr=subprocess.STDOUT,
                       start_new_session=True)
 
-        last_change = _clock()
-        fingerprint = _log_fingerprint(log_file)
+        # The same session is why Ctrl-C on the terminal never reaches the
+        # stage, and why killing the meta pipeline used to leave it running,
+        # orphaned, with the model still loaded. So the pipeline's own
+        # interruption — Ctrl-C, or a SIGTERM/SIGHUP to it — is forwarded here.
+        previous = _forward_termination()
         status = None
-        while True:
-            if proc.poll() is not None:
-                break
-            _sleep(poll_interval)
-            now = _clock()
+        try:
+            last_change = _clock()
+            fingerprint = _log_fingerprint(log_file)
+            while True:
+                if proc.poll() is not None:
+                    break
+                _sleep(poll_interval)
+                now = _clock()
 
-            current = _log_fingerprint(log_file)
-            if current != fingerprint:
-                fingerprint, last_change = current, now
+                current = _log_fingerprint(log_file)
+                if current != fingerprint:
+                    fingerprint, last_change = current, now
 
-            if stall_timeout and (now - last_change) > stall_timeout:
-                status = 'stalled'
-                break
-            if max_runtime and (now - started) > max_runtime:
-                status = 'timeout'
-                break
+                if stall_timeout and (now - last_change) > stall_timeout:
+                    status = 'stalled'
+                    break
+                if max_runtime and (now - started) > max_runtime:
+                    status = 'timeout'
+                    break
+        except BaseException:
+            _stop(proc)
+            raise
+        finally:
+            _restore_handlers(previous)
 
         if status is not None:
-            _signal_group(proc, signal.SIGTERM)
-            proc.terminate()
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                _signal_group(proc, signal.SIGKILL)
-                proc.kill()
-                proc.wait()
+            _stop(proc)
 
     duration = _clock() - started
     if status == 'stalled':

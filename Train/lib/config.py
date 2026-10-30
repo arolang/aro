@@ -159,7 +159,7 @@ def run_archive_dir(release=None):
 #
 # assert_fresh_allowed() refuses when a directory produced by a LATER stage
 # still holds files, unless the caller opts in. From a notebook the opt-in is
-# the ARO_TRAIN_FRESH=1 environment variable; from a script it is --fresh.
+# the ARO_TRAIN_FRESH=1 environment variable; `training.sh --fresh` sets it.
 
 class NotAFreshRun(RuntimeError):
     """Raised when a wipe would destroy outputs a later stage produced."""
@@ -197,8 +197,8 @@ def assert_fresh_allowed(protected_dirs, fresh=None):
             f'{listing}\n\n'
             'Re-running 01_init would destroy work that cost GPU time and is '
             'not reproducible from the repository.\n'
-            'If that is genuinely what you want, set ARO_TRAIN_FRESH=1 '
-            '(notebook) or pass --fresh (script) and run again.\n'
+            'If that is genuinely what you want, run Train/training.sh --fresh '
+            '(or set ARO_TRAIN_FRESH=1 for a notebook) and run again.\n'
             'To keep them, skip 01_init: Train/training.sh --from 02'
         )
     return at_risk
@@ -570,6 +570,27 @@ BASE_MODEL_CANDIDATES = [
 TEACHER_IS_INFERENCE_ONLY = (
     os.environ.get('ARO_TRAIN_TRAIN_TEACHER', '').strip().lower()
     not in ('1', 'true', 'yes'))
+
+# Stages that train the teacher while it is inference-only (GitLab #933). The
+# meta pipeline default-skips them and each refuses a direct run with
+# refuse_teacher_training(). 07 is the warm-start adapter and 21 the iterative
+# LoRA rounds: their only readers are other teacher stages, NB11/NB22's
+# generator (which uses the base teacher when the flag holds) and packaging's
+# fallbacks, so under the flag they cost hours and feed nothing.
+TEACHER_TRAINING_STAGES = ('07', '18', '19', '21')
+
+
+def refuse_teacher_training(stage):
+    """Stop a stage that would LoRA-train the teacher while it is inference-only.
+
+    Raises SystemExit naming the opt-in, the same refusal NB18/NB19 make.
+    """
+    if TEACHER_IS_INFERENCE_ONLY:
+        raise SystemExit(
+            f'TEACHER_IS_INFERENCE_ONLY is true — stage {stage} trains the '
+            'teacher, which this run does not do, so the meta pipeline '
+            'default-skips it. To train the teacher anyway: '
+            'ARO_TRAIN_TRAIN_TEACHER=1, then re-run.')
 
 
 def base_model_candidates():
@@ -1364,6 +1385,11 @@ def resolve_warm_adapter(kb=None):
     Return path string to the warm-start adapter if it exists, else None.
     Reads the path from knowledge.json (written by notebook 04).
     """
+    # An inference-only teacher generates from its base weights. A warm-start
+    # adapter left by an earlier run that trained it must not quietly change
+    # the generator (GitLab #933).
+    if TEACHER_IS_INFERENCE_ONLY:
+        return None
     try:
         kb = kb or load_knowledge()
         path = Path(kb.get('warm_start_adapter', ''))

@@ -18,6 +18,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent.parent
 META = SCRIPT_DIR.parent / 'notebooks' / '00_META_PIPELINE.ipynb'
 STAGES = {18: SCRIPT_DIR.parent / 'notebooks' / '18_finetune.ipynb',
           19: SCRIPT_DIR.parent / 'notebooks' / '19_preference_sft.ipynb'}
+# Stages that refuse through config.refuse_teacher_training() (GitLab #933).
+GUARDED = {7: SCRIPT_DIR.parent / 'notebooks' / '07_warmstart_finetune.ipynb',
+           21: SCRIPT_DIR.parent / 'notebooks' / '21_iterative_loop.ipynb'}
 
 
 def cells(path):
@@ -33,7 +36,7 @@ class TestTeacherTrainingSkips(unittest.TestCase):
                   if 'ARO_TRAIN_SKIP' in src and 'ARO_TRAIN_EXACT' in src]
         self.assertEqual(len(driver), 1, 'the SKIP driver cell')
         src = driver[0]
-        self.assertIn("SKIP |= {'18', '19'}", src,
+        self.assertIn('SKIP |= set(config.TEACHER_TRAINING_STAGES)', src,
                       'the default skip of the teacher stages regressed')
         self.assertIn('import config', src,
                       'NB00 does not import config for itself — the flag '
@@ -42,7 +45,7 @@ class TestTeacherTrainingSkips(unittest.TestCase):
         # --skip/--from still compose over it.
         i_skip = src.index("SKIP = set(os.environ.get('ARO_TRAIN_SKIP'")
         i_gate = src.index('if config.TEACHER_IS_INFERENCE_ONLY:')
-        i_add = src.index("SKIP |= {'18', '19'}")
+        i_add = src.index('SKIP |= set(config.TEACHER_TRAINING_STAGES)')
         i_from = src.index("'ARO_TRAIN_FROM'")
         self.assertTrue(i_skip < i_gate < i_add < i_from, 'wiring order')
         # The refusal to skip names the opt-in — a run that wants 18/19 has
@@ -61,6 +64,34 @@ class TestTeacherTrainingSkips(unittest.TestCase):
                 self.assertIn('raise SystemExit', guard)
                 self.assertIn('ARO_TRAIN_TRAIN_TEACHER', guard,
                               f'stage {num}: the guard must name the opt-in')
+
+    def test_every_teacher_training_stage_is_default_skipped(self):
+        import config
+        self.assertEqual(set(config.TEACHER_TRAINING_STAGES),
+                         {'07', '18', '19', '21'})
+
+    def test_guarded_stages_refuse_after_the_config_reload(self):
+        for num, path in GUARDED.items():
+            with self.subTest(stage=num):
+                src = next(c for c in cells(path)
+                           if 'import config; importlib.reload(config)' in c)
+                self.assertLess(
+                    src.index('import config; importlib.reload(config)'),
+                    src.index(f"refuse_teacher_training('{num:02d}')"))
+
+    def test_refusal_names_the_opt_in_and_lifts_with_it(self):
+        import config
+        old = config.TEACHER_IS_INFERENCE_ONLY
+        try:
+            config.TEACHER_IS_INFERENCE_ONLY = True
+            with self.assertRaises(SystemExit) as cm:
+                config.refuse_teacher_training('07')
+            self.assertIn('ARO_TRAIN_TRAIN_TEACHER', str(cm.exception))
+            self.assertIsNone(config.resolve_warm_adapter({}))
+            config.TEACHER_IS_INFERENCE_ONLY = False
+            config.refuse_teacher_training('07')
+        finally:
+            config.TEACHER_IS_INFERENCE_ONLY = old
 
 
 if __name__ == '__main__':
