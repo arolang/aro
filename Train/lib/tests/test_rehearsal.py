@@ -14,8 +14,9 @@ TRAIN = LIB.parent
 
 def _fresh_import(env):
     """paths/config as a separate interpreter sees them under `env`."""
-    code = ('import json, paths, config, student_training, gen_cache;'
+    code = ('import json, paths, config, student_training, gen_cache, experiment_db;'
             'print(json.dumps({"out": str(paths.OUTPUT_DIR), "db": str(paths.EXPERIMENTS_DB),'
+            '"exp_db": str(experiment_db.DEFAULT_DB_PATH), "charts": str(paths.charts_dir()),'
             '"runs": str(paths.RUN_ARCHIVE_ROOT), "base": config.BASE_MODEL_ID,'
             '"student": config.STUDENT_MODEL_ID, "publish": config.PUBLISH_ALLOWED,'
             '"tok": paths.rehearsal_tokens(4096), "iters": paths.rehearsal_iters(3000),'
@@ -23,6 +24,7 @@ def _fresh_import(env):
             'lr_warmup=100)["lr_schedule"]}))')
     full = dict(os.environ, PYTHONPATH=f'{LIB}:{TRAIN / "scripts"}', **env)
     full.pop('ARO_TRAIN_STUDENT_MODEL_ID', None)
+    full.pop('ARO_TRAIN_DB', None)
     out = subprocess.run([sys.executable, '-c', code], env=full, capture_output=True,
                          text=True, check=True)
     return json.loads(out.stdout.strip().splitlines()[-1])
@@ -34,6 +36,8 @@ class TestRehearsal(unittest.TestCase):
         r = _fresh_import({'ARO_TRAIN_REHEARSAL': '1'})
         self.assertTrue(r['out'].endswith('output/rehearsal'))
         self.assertTrue(r['db'].startswith(r['out']))
+        self.assertEqual(r['exp_db'], r['db'], 'experiment_db writes where paths says')
+        self.assertTrue(r['charts'].startswith(r['out']))
         self.assertTrue(r['runs'].startswith(r['out']), 'never the committed logs/runs')
         self.assertEqual(r['base'], 'mlx-community/Qwen2.5-Coder-0.5B-Instruct-bf16')
         self.assertEqual(r['student'], 'mlx-community/Qwen3-0.6B-bf16')
@@ -49,6 +53,32 @@ class TestRehearsal(unittest.TestCase):
         self.assertIn('30B', r['base'])
         self.assertTrue(r['publish'])
         self.assertEqual((r['tok'], r['iters']), (4096, 3000))
+
+    def test_no_notebook_builds_its_own_charts_dir(self):
+        # A hand-built Train/logs/charts path ignores the rehearsal redirect.
+        for nb in sorted((TRAIN / 'notebooks').glob('*.ipynb')):
+            src = '\n'.join(''.join(c['source']) for c in json.loads(nb.read_text())['cells'])
+            with self.subTest(notebook=nb.name):
+                self.assertNotIn("'logs' / 'charts'", src)
+                self.assertNotIn("LOGS_DIR / 'charts'", src)
+
+    def test_training_report_reads_the_run_it_reports_on(self):
+        code = ('import sys; sys.argv=["x"]; import generate_training_report as g, paths;'
+                'print(g.RUN_ROOT == paths.CHARTS_DIR, g.REPORT_DIR == paths.REPORTS_DIR,'
+                'str(g.RUN_ROOT))')
+        env = dict(os.environ, PYTHONPATH=f'{LIB}:{TRAIN / "scripts"}', ARO_TRAIN_REHEARSAL='1')
+        out = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True,
+                             text=True, check=True).stdout.split()
+        self.assertEqual(out[:2], ['True', 'True'])
+        self.assertIn('output/rehearsal', out[2])
+        chart_names = (TRAIN / 'scripts' / 'generate_training_report.py').read_text()
+        self.assertIn('"26_post_release_validation"', chart_names)
+
+    def test_nb27_gates_report_instead_of_refusing(self):
+        nb = json.loads((TRAIN / 'notebooks' / '27_package.ipynb').read_text())
+        src = '\n'.join(''.join(c['source']) for c in nb['cells'])
+        self.assertEqual(src.count("if not __import__('paths').REHEARSAL:\n"), 2)
+        self.assertIn("Rehearsal: comparing with the base model", src)
 
     def test_nb27_and_nb26_honour_it(self):
         def src(name):

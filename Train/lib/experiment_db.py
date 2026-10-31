@@ -44,10 +44,14 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import paths  # noqa: E402
+
 # ARO_TRAIN_DB redirects the store — used by the tests so a test run cannot
 # write into the real one, and available to anyone wanting a scratch database.
-DEFAULT_DB_PATH = Path(os.environ.get('ARO_TRAIN_DB')
-                       or Path(__file__).resolve().parent.parent / 'logs' / 'experiments.db')
+# Otherwise it is paths.EXPERIMENTS_DB, which a rehearsal moves under
+# output/rehearsal/ so its runs never sit beside a real run's.
+DEFAULT_DB_PATH = Path(os.environ.get('ARO_TRAIN_DB') or paths.EXPERIMENTS_DB)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (

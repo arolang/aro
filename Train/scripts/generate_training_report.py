@@ -11,12 +11,17 @@ A training round spans several dated run dirs; the newest version of each
 artifact across Train/logs/charts/<date>/ is used.
 
 Usage:
-    generate_training_report.py [--run-glob 'Train/logs/charts/2026-*'] [--aro <path>]
+    generate_training_report.py [--days N] [--aro <path>]
+
+Every location comes from lib/paths.py, so a rehearsal reports on its own
+tree (output/rehearsal/) and writes no passages with the local model.
 """
 import argparse
 import csv
 import json
+import os
 import subprocess
+import sys
 import textwrap
 import time
 from pathlib import Path
@@ -28,15 +33,18 @@ import matplotlib.image as mpimg         # noqa: E402
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
-RUN_ROOT = REPO / "Train" / "logs"
-REPORT_DIR = REPO / "Train" / "logs" / "reports"
+sys.path.insert(0, str(REPO / "Train" / "lib"))
+import paths  # noqa: E402
+
+RUN_ROOT = paths.CHARTS_DIR          # one <YYYY-MM-DD>/ per day of the round
+REPORT_DIR = paths.REPORTS_DIR
 
 # Charts that describe training quality, newest-first substring match.
 # (substring, human title, what-this-chart-shows focus for the passage prompt)
 CHARTS = [
     ("20_evaluation", "Model Quality: Base vs Fine-tuned",
      "per-task metrics comparing the fine-tuned model against the base model: syntax pass rate, answer-quality F1, and hallucination rate"),
-    ("25_post_release_validation", "Post-Release Validation Gate",
+    ("26_post_release_validation", "Post-Release Validation Gate",
      "the released model's pass/fail rate on aro-check code probes and whether each release gate (reply rate, empty-think, syntax pass, tool leak, URL contamination) cleared its threshold"),
     ("17_dataset_assembly", "Training Dataset Composition",
      "how many training samples of each task type were assembled after dedup and caps"),
@@ -67,6 +75,22 @@ def read_csv(path):
 def collect_facts(run_dirs):
     """Pull headline numbers for the summary/passages."""
     facts = {}
+    # The student is the released model; NB22 grades it and the teacher on
+    # the same held-out prompts.
+    distill = paths.WORK_DIR / "06_distill" / "metrics.json"
+    if distill.exists():
+        try:
+            d = json.loads(distill.read_text())
+            for who, key in (("student_metrics", "syntax_pass_ft"),
+                             ("teacher_metrics", "syntax_pass_base")):
+                m = d.get(who) or {}
+                if m.get("code_total"):
+                    facts[key] = f"{m['code_pass'] / m['code_total']:.0%}"
+            facts["student_model"] = d.get("student_model")
+            facts["teacher_model"] = d.get("teacher_model")
+        except Exception:
+            pass
+    # NB20 (opt-in teacher stages) grades fine-tuned against base.
     ev = read_csv(newest("20_evaluation", ".csv", run_dirs))
     for r in ev:
         if r.get("task_type") == "code_generation" and r.get("metric") == "syntax_pass_rate":
@@ -75,8 +99,8 @@ def collect_facts(run_dirs):
     hall = [r for r in ev if r.get("metric") == "hallucination_rate"]
     if hall:
         facts["hallucination_ft"] = hall[0].get("fine_tuned_score")
-    # dataset stats live in data/05_dataset/stats.json, not the run dirs
-    stats = REPO / "Train" / "output" / "work" / "05_dataset" / "stats.json"
+    # dataset stats live in work/05_dataset/stats.json, not the run dirs
+    stats = paths.WORK_DIR / "05_dataset" / "stats.json"
     if not stats.exists():
         stats = newest("stats", ".json", run_dirs)
     if stats and stats.exists():
@@ -98,6 +122,8 @@ class LLM:
         self.aro = aro
 
     def ask(self, prompt, fallback=""):
+        if paths.REHEARSAL:
+            return fallback     # a rehearsal checks the report's wiring, not prose
         try:
             r = subprocess.run([self.aro, "ask", "--no-think", prompt],
                                capture_output=True, text=True, timeout=90)
@@ -127,7 +153,7 @@ def notebook_coverage(run_dirs):
     notebook, so it has no plot to drop in a run dir. The numbers are read
     from its coverage.json and drawn here.
     """
-    path = REPO / "Train" / "output" / "work" / "32_notebooks" / "coverage.json"
+    path = paths.WORK_DIR / "32_notebooks" / "coverage.json"
     if not path.exists():
         path = newest("32_notebooks", ".json", run_dirs)
     if not path or not path.exists():
@@ -182,16 +208,17 @@ def chart_page(pdf, title, img_path, passage):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--run-glob", default=str(RUN_ROOT / "2026-*"))
-    default_aro = REPO / ".build" / "debug" / "aro"
-    ap.add_argument("--aro", default=str(default_aro) if default_aro.exists() else "aro")
+    default_aro = os.environ.get("ARO_BIN") or next(
+        (str(c) for c in (REPO / ".build" / "release" / "aro", REPO / ".build" / "debug" / "aro")
+         if c.exists()), "aro")
+    ap.add_argument("--aro", default=default_aro)
     ap.add_argument("--days", type=int, default=8, help="how many most-recent run dirs to scan")
     args = ap.parse_args()
 
-    run_dirs = sorted([p for p in RUN_ROOT.glob("2026-*") if p.is_dir()],
+    run_dirs = sorted([p for p in RUN_ROOT.glob("[0-9][0-9][0-9][0-9]-*") if p.is_dir()],
                       key=lambda p: p.name, reverse=True)[:args.days]
     if not run_dirs:
-        raise SystemExit("no run dirs found")
+        raise SystemExit(f"no run dirs found under {RUN_ROOT}")
     label = run_dirs[0].name
     llm = LLM(args.aro)
     facts = collect_facts(run_dirs)
@@ -202,7 +229,9 @@ def main():
 
     # Management summary
     summary_ctx = (
-        f"Fine-tuned syntax pass rate: {facts.get('syntax_pass_ft')} (base {facts.get('syntax_pass_base')}). "
+        f"Trained model{' ' + facts['student_model'] if facts.get('student_model') else ''}: "
+        f"syntax pass rate {facts.get('syntax_pass_ft')} "
+        f"(reference {facts.get('teacher_model') or 'base'}: {facts.get('syntax_pass_base')}). "
         f"Hallucination rate: {facts.get('hallucination_ft')}. "
         f"Training dataset size: {facts.get('dataset_total')} samples. "
         f"Selected checkpoint: {facts.get('selected_checkpoint')}."
