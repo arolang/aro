@@ -41,3 +41,24 @@ class TestBatchedTeacher(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestBatchedBookQA(unittest.TestCase):
+    """NB10 prefetches each chapter's and every proposal's Q&A request."""
+
+    def setUp(self):
+        nb = Path(__file__).resolve().parents[2] / 'notebooks' / '10_book_qa_pairs.ipynb'
+        self.cells = [''.join(c['source']) for c in json.loads(nb.read_text())['cells']]
+        self.all = '\n'.join(self.cells)
+
+    def test_one_prompt_builder_for_the_call_and_the_prefetch(self):
+        self.assertIn('messages, code_blocks = qa_messages(', self.all)
+        self.assertIn('[qa_messages(book, chapter_name, h, b)[0]', self.all)
+        self.assertIn('messages, code_blocks = proposal_qa_messages(', self.all)
+        self.assertIn('proposal_qa_messages(_pid, _title, _h, _b)[0]', self.all)
+
+    def test_prefetch_samples_like_chat(self):
+        chat = next(c for c in self.cells if 'def chat(' in c)
+        self.assertIn('make_sampler(temp=0.5)', chat)
+        # the chapter prefetch (wrapped line) and the proposal prefetch
+        self.assertEqual(self.all.count('sampler=make_sampler(temp=0.5)') - chat.count('sampler=make_sampler(temp=0.5)'), 2)
