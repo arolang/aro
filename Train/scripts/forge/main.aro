@@ -1,0 +1,60 @@
+(* ============================================================
+   The forge — a self-improving loop for aro-coder (GitLab #946)
+
+   `aro ask` attempts real tasks, the ARO toolchain judges every attempt,
+   and only verified work goes back into training. This application is the
+   orchestrator: a round is a chain of events, each handler runs one
+   component as a command and stores its summary, and the next event
+   carries nothing but the round id —
+
+     RoundRequested → RoundStarted → TaskBatchReady → SampleProduced
+       → SampleJudged → RepairRequested → RepairsDone → RoundDataReady
+       → CandidateTrained → CandidateGated → Promoted | Held | Refused | Skipped
+       → RoundFinished → RoundRequested (next round) …
+
+   The components are the Python package Train/lib/forge (`python -m forge
+   <step>`), because they drive mlx, sqlite and the pipeline's own
+   libraries; see Train/lib/forge/__init__.py. Every step reads and writes
+   output/forge/<round>/, so the application holds summaries, never samples.
+
+   Run it through the pipeline's start script:
+
+     Train/training.sh --forge [--rounds N] [--tasks N] [--train-student] [--approve]
+
+   or directly, with the round configuration after `--`:
+
+     ARO_FORGE_PYTHON=Train/.venv/bin/python aro run Train/scripts/forge \
+         --rounds 2 -- --tasks 200 --k 2 --model <candidate dir>
+   ============================================================ *)
+
+(Application-Start: Forge) {
+    Extract the <python> from the <env: ARO_FORGE_PYTHON> default "python3".
+    Extract the <params> from the <parameter>.
+    Create the <rounds> with <params: rounds> default 1.
+    Extract the <argv> from the <parameter: arguments>.
+    Compute the <start-args: join> from <argv> with { separator: " " }.
+
+    (* The actor is one `aro ask --batch` process — one model on the GPU —
+       so the ceiling only bounds the judge's fan-out, which is CPU work:
+       `aro check`, `aro run` and `aro test` on each sample. *)
+    Configure the <application: concurrency> with 4.
+
+    Log "forge: ${<rounds>} round(s), python ${<python>}" to the <console>.
+    Deliver a <RoundRequested: event> with {
+        number: 1, rounds: <rounds>, python: <python>, args: <start-args>
+    }.
+    Return an <OK: status> for the <startup>.
+}
+
+(Application-End: Success) {
+    Retrieve the <finished> from the <rounds-repository>.
+    Compute the <count: count> from the <finished>.
+    Log "forge: ${<count>} round(s) run; the ledger is ledger.md beside the round directories" to the <console>.
+    Return an <OK: status> for the <shutdown>.
+}
+
+(* No `Application-End: Error`: with both end handlers present, `aro test`
+   traps building its feature-set table by name ("Duplicate values for key:
+   'Application-End'", TestRunner.swift), so the tests below could not run.
+   A failed step is reported by the runtime anyway — it names the handler
+   and exits 1 — and the round directory keeps every finished step. *)

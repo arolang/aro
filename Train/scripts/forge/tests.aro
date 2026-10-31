@@ -1,0 +1,40 @@
+(* ============================================================
+   Forge orchestrator tests (ARO-0015) — `aro test Train/scripts/forge`
+
+   What the orchestrator decides on its own, without running a step: the
+   command line each step becomes, and whether another round follows.
+
+   The actions are invoked with ARO-0015's `When the <x> from the <Name>`
+   and a `Given` input, not as `Application.<Name>`: inside a test feature
+   set an `Application.<Name>` call binds its argument object instead of
+   calling the action. `When` binds the action's own value of that name —
+   a variable it bound, or a field of what it returned.
+   ============================================================ *)
+
+(forge-command-test: Forge Test) {
+    Given the <input> with {
+        python: "Train/.venv/bin/python", step: "probe", arguments: "--round r0001"
+    }.
+    When the <command> from the <ForgeCommand>.
+    Then the <command> with "Train/.venv/bin/python -m forge probe --round r0001".
+}
+
+(next-round-continues-test: Forge Test) {
+    Given the <input> with { number: 1, rounds: 3, stop: false }.
+    When the <go> from the <NextRound>.
+    When the <next> from the <NextRound>.
+    Then the <go> with true.
+    Then the <next> with 2.
+}
+
+(next-round-stops-after-last-test: Forge Test) {
+    Given the <input> with { number: 3, rounds: 3, stop: false }.
+    When the <go> from the <NextRound>.
+    Then the <go> with false.
+}
+
+(next-round-stops-on-ledger-test: Forge Test) {
+    Given the <input> with { number: 1, rounds: 5, stop: true }.
+    When the <go> from the <NextRound>.
+    Then the <go> with false.
+}

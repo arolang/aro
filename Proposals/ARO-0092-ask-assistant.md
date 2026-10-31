@@ -47,6 +47,8 @@ aro ask /docs ./MyApp
 | `--yes` | Approve every tool call without prompting |
 | `--no-mcp` | Do not connect to any MCP server |
 | `--temperature <t>` | Sampling temperature, default `0.2` |
+| `--max-tokens <n>` | Cap every generation of the turn at `n` tokens (default: what the context budget allows, up to 16 384); an answer may be cut short |
+| `--max-rounds <n>` | At most `n` tool-call rounds per turn, default `25` |
 | `--verbose` | Print backend chatter and the raw output, `<think>` blocks included |
 | `--no-think` | Disable the model's thinking mode for this turn |
 | `--file <path>` | Treat this file as "the open file"; its content is injected into every request |
@@ -307,6 +309,11 @@ interface the self-improving training loop drives (GitLab #946).
 | `telemetry` | `{backend, prompt_tokens, completion_tokens, turns, seconds, rounds, totals}` — `rounds` are the per-generation rows of §2.3 |
 | `tally` | Retries, repairs, forced calls and the rest of the session tally |
 | `error` | Why the turn failed, or `null` |
+
+`--max-tokens` and `--max-rounds` bound a machine-driven turn: the training
+loop runs hundreds of them and needs each one finite more than complete. The
+sampler is seeded from the clock, so two runs of one prompt at a non-zero
+temperature need not agree; a caller that needs a turn reproduced stores it.
 
 `aro ask --json --batch` reads one request per stdin line —
 `{"prompt": "…", "cwd": "/path", "fresh": true, "id": …}`, every key but

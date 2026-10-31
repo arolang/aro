@@ -1,0 +1,198 @@
+(* ============================================================
+   A forge round, as events (GitLab #946)
+
+   Every event carries the same five fields — the round id, its number,
+   how many rounds were asked for, the interpreter, and the start
+   arguments — so any handler can start the next step without a lookup.
+   Each step's summary is stored in a repository named for what it holds;
+   the data itself stays in output/forge/<round>/.
+
+   Events are `Deliver`ed, not `Emit`ted. An `Emit` cascade started from
+   Application-Start is drained at shutdown by a stall detector that gives
+   up when no handler finishes for two 10-second windows — and a forge step
+   runs for minutes to hours, so the run would exit 0 with the round
+   abandoned. `Deliver` awaits its handlers, so Application-Start returns
+   only when the last round has closed.
+
+   The round loop is a cycle of events. `Start Round` is `dedupe:number`,
+   so each round number starts once and the loop ends when no new number
+   is requested. (`aro check`'s cycle analysis reads only `Emit`; with
+   `Emit` it accepts this cycle because of the `dedupe:` and would refuse
+   one bounded only by the `when` guard in `Close Round`.)
+   ============================================================ *)
+
+(Start Round: RoundRequested Handler<dedupe:number>) {
+    Extract the <number> from the <event: number>.
+    Extract the <rounds> from the <event: rounds>.
+    Extract the <python> from the <event: python>.
+    Extract the <args> from the <event: args>.
+    Application.ForgeStep the <started> with {
+        python: <python>, step: "start", arguments: <args>
+    }.
+    Extract the <round> from the <started: round>.
+    Store the <started> into the <rounds-repository>.
+    Log "forge ${<round>}: round ${<number>} of ${<rounds>} started" to the <console>.
+    Deliver a <RoundStarted: event> with {
+        round: <round>, number: <number>, rounds: <rounds>, python: <python>, args: <args>
+    }.
+    Return an <OK: status> for the <round>.
+}
+
+(Probe Tasks: RoundStarted Handler) {
+    Extract the <round> from the <event: round>.
+    Extract the <number> from the <event: number>.
+    Extract the <rounds> from the <event: rounds>.
+    Extract the <python> from the <event: python>.
+    Extract the <args> from the <event: args>.
+    Application.ForgeStep the <probed> with {
+        python: <python>, step: "probe", arguments: "--round ${<round>}"
+    }.
+    Store the <probed> into the <tasks-repository>.
+    Extract the <count> from the <probed: tasks>.
+    Extract the <shards> from the <probed: shards>.
+    Log "forge ${<round>}: ${<count>} tasks probed" to the <console>.
+    Deliver a <TaskBatchReady: event> with {
+        round: <round>, number: <number>, rounds: <rounds>, python: <python>,
+        args: <args>, shards: <shards>
+    }.
+    Return an <OK: status> for the <probe>.
+}
+
+(* One `aro ask --json --batch` process for the whole round: the model is
+   loaded once, and the GPU runs one generation at a time. *)
+(Run Actor: TaskBatchReady Handler) {
+    Extract the <round> from the <event: round>.
+    Extract the <number> from the <event: number>.
+    Extract the <rounds> from the <event: rounds>.
+    Extract the <python> from the <event: python>.
+    Extract the <args> from the <event: args>.
+    Extract the <shards> from the <event: shards>.
+    Application.ForgeStep the <acted> with {
+        python: <python>, step: "act", arguments: "--round ${<round>}"
+    }.
+    Store the <acted> into the <samples-repository>.
+    Extract the <count> from the <acted: samples>.
+    Extract the <seconds> from the <acted: seconds>.
+    Log "forge ${<round>}: ${<count>} samples in ${<seconds>}s" to the <console>.
+    Deliver a <SampleProduced: event> with {
+        round: <round>, number: <number>, rounds: <rounds>, python: <python>,
+        args: <args>, shards: <shards>
+    }.
+    Return an <OK: status> for the <actor>.
+}
+
+(* The judge is deterministic and CPU-bound, so it fans out: one shard per
+   iteration, at most four at a time. *)
+(Judge Samples: SampleProduced Handler) {
+    Extract the <round> from the <event: round>.
+    Extract the <number> from the <event: number>.
+    Extract the <rounds> from the <event: rounds>.
+    Extract the <python> from the <event: python>.
+    Extract the <args> from the <event: args>.
+    Extract the <shards> from the <event: shards>.
+    Compute the <shard-count: count> from <shards>.
+    parallel for each <shard> in <shards> with <concurrency: 4> {
+        Application.ForgeStep the <part> with {
+            python: <python>, step: "judge",
+            arguments: "--round ${<round>} --shard ${<shard>} --shards ${<shard-count>}"
+        }.
+        Store the <part> into the <verdicts-repository>.
+    }
+    Application.ForgeStep the <judged> with {
+        python: <python>, step: "judge", arguments: "--round ${<round>} --merge"
+    }.
+    Extract the <passed> from the <judged: passed>.
+    Extract the <total> from the <judged: judged>.
+    Compute the <failed> from <total> - <passed>.
+    Log "forge ${<round>}: ${<passed>}/${<total>} attempts verified" to the <console>.
+    Deliver a <SampleJudged: event> with {
+        round: <round>, number: <number>, rounds: <rounds>, python: <python>,
+        args: <args>, failed: <failed>
+    }.
+    Return an <OK: status> for the <judge>.
+}
+
+(Route Failures: SampleJudged Handler) {
+    Extract the <round> from the <event: round>.
+    Extract the <number> from the <event: number>.
+    Extract the <rounds> from the <event: rounds>.
+    Extract the <python> from the <event: python>.
+    Extract the <args> from the <event: args>.
+    Extract the <failed> from the <event: failed>.
+    Deliver a <RepairRequested: event> with {
+        round: <round>, number: <number>, rounds: <rounds>, python: <python>, args: <args>
+    } when <failed> > 0.
+    Deliver a <RepairsDone: event> with {
+        round: <round>, number: <number>, rounds: <rounds>, python: <python>, args: <args>
+    } when <failed> == 0.
+    Return an <OK: status> for the <routing>.
+}
+
+(Repair Failures: RepairRequested Handler) {
+    Extract the <round> from the <event: round>.
+    Extract the <number> from the <event: number>.
+    Extract the <rounds> from the <event: rounds>.
+    Extract the <python> from the <event: python>.
+    Extract the <args> from the <event: args>.
+    Application.ForgeStep the <repaired> with {
+        python: <python>, step: "repair", arguments: "--round ${<round>}"
+    }.
+    Store the <repaired> into the <pairs-repository>.
+    Deliver a <RepairsDone: event> with {
+        round: <round>, number: <number>, rounds: <rounds>, python: <python>, args: <args>
+    }.
+    Return an <OK: status> for the <repair>.
+}
+
+(Curate Data: RepairsDone Handler) {
+    Extract the <round> from the <event: round>.
+    Extract the <number> from the <event: number>.
+    Extract the <rounds> from the <event: rounds>.
+    Extract the <python> from the <event: python>.
+    Extract the <args> from the <event: args>.
+    Application.ForgeStep the <curated> with {
+        python: <python>, step: "curate", arguments: "--round ${<round>}"
+    }.
+    Store the <curated> into the <pairs-repository>.
+    Extract the <mixture> from the <curated: mixture>.
+    Extract the <pairs> from the <curated: preference>.
+    Log "forge ${<round>}: ${<mixture>} training rows, ${<pairs>} preference pairs" to the <console>.
+    Deliver a <RoundDataReady: event> with {
+        round: <round>, number: <number>, rounds: <rounds>, python: <python>, args: <args>
+    }.
+    Return an <OK: status> for the <curation>.
+}
+
+(Train Candidate: RoundDataReady Handler) {
+    Extract the <round> from the <event: round>.
+    Extract the <number> from the <event: number>.
+    Extract the <rounds> from the <event: rounds>.
+    Extract the <python> from the <event: python>.
+    Extract the <args> from the <event: args>.
+    Application.ForgeStep the <trained> with {
+        python: <python>, step: "train", arguments: "--round ${<round>}"
+    }.
+    Store the <trained> into the <candidates-repository>.
+    Deliver a <CandidateTrained: event> with {
+        round: <round>, number: <number>, rounds: <rounds>, python: <python>, args: <args>
+    }.
+    Return an <OK: status> for the <training>.
+}
+
+(Gate Candidate: CandidateTrained Handler) {
+    Extract the <round> from the <event: round>.
+    Extract the <number> from the <event: number>.
+    Extract the <rounds> from the <event: rounds>.
+    Extract the <python> from the <event: python>.
+    Extract the <args> from the <event: args>.
+    Application.ForgeStep the <gated> with {
+        python: <python>, step: "gate", arguments: "--round ${<round>}"
+    }.
+    Store the <gated> into the <candidates-repository>.
+    Extract the <outcome> from the <gated: outcome>.
+    Deliver a <CandidateGated: event> with {
+        round: <round>, number: <number>, rounds: <rounds>, python: <python>,
+        args: <args>, outcome: <outcome>
+    }.
+    Return an <OK: status> for the <gate>.
+}

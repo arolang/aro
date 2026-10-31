@@ -1,0 +1,99 @@
+(* ============================================================
+   How a round ends (GitLab #946)
+
+   The gate's outcome becomes one of four events, each carrying the round's
+   context as one record (`with <context>` delivers it under that name, so
+   handlers read `<event: context>`). Promotion needs both a
+   passing gate and the operator's --approve (M3); without the approval a
+   passing candidate is Held and the release is unchanged. A proxy-only
+   round has no candidate and is Skipped. Every outcome then closes the
+   round: the ledger is updated, the stop rule consulted, and the next
+   round requested.
+   ============================================================ *)
+
+(Route Outcome: CandidateGated Handler) {
+    Extract the <round> from the <event: round>.
+    Extract the <number> from the <event: number>.
+    Extract the <rounds> from the <event: rounds>.
+    Extract the <python> from the <event: python>.
+    Extract the <args> from the <event: args>.
+    Extract the <outcome> from the <event: outcome>.
+    Create the <context> with {
+        round: <round>, number: <number>, rounds: <rounds>, python: <python>, args: <args>
+    }.
+    match <outcome> {
+        case "promoted" {
+            Deliver a <Promoted: event> with <context>.
+        }
+        case "held" {
+            Deliver a <Held: event> with <context>.
+        }
+        case "refused" {
+            Deliver a <Refused: event> with <context>.
+        }
+        otherwise {
+            Deliver a <Skipped: event> with <context>.
+        }
+    }
+    Return an <OK: status> for the <outcome>.
+}
+
+(Announce Promotion: Promoted Handler) {
+    Extract the <context> from the <event: context>.
+    Extract the <round> from the <context: round>.
+    Log "forge ${<round>}: PROMOTED — the candidate is the new baseline" to the <console>.
+    Deliver a <RoundFinished: event> with <context>.
+    Return an <OK: status> for the <announcement>.
+}
+
+(Announce Hold: Held Handler) {
+    Extract the <context> from the <event: context>.
+    Extract the <round> from the <context: round>.
+    Log "forge ${<round>}: gate passed, held for approval (forge gate --round ${<round>} --approve)" to the <console>.
+    Deliver a <RoundFinished: event> with <context>.
+    Return an <OK: status> for the <announcement>.
+}
+
+(Announce Refusal: Refused Handler) {
+    Extract the <context> from the <event: context>.
+    Extract the <round> from the <context: round>.
+    Log "forge ${<round>}: refused — the release is unchanged (see gate.json)" to the <console>.
+    Deliver a <RoundFinished: event> with <context>.
+    Return an <OK: status> for the <announcement>.
+}
+
+(Announce Skip: Skipped Handler) {
+    Extract the <context> from the <event: context>.
+    Extract the <round> from the <context: round>.
+    Log "forge ${<round>}: no candidate this round (proxy only), nothing gated" to the <console>.
+    Deliver a <RoundFinished: event> with <context>.
+    Return an <OK: status> for the <announcement>.
+}
+
+(Close Round: RoundFinished Handler) {
+    Extract the <context> from the <event: context>.
+    Extract the <round> from the <context: round>.
+    Extract the <number> from the <context: number>.
+    Extract the <rounds> from the <context: rounds>.
+    Extract the <python> from the <context: python>.
+    Extract the <args> from the <context: args>.
+    Application.ForgeStep the <ledger> with {
+        python: <python>, step: "ledger", arguments: "--round ${<round>}"
+    }.
+    Extract the <classes> from the <ledger: classes>.
+    Store the <classes> into the <class-ledger-repository>.
+    Extract the <overall> from the <ledger: overall>.
+    Extract the <rate> from the <overall: rate>.
+    Extract the <stop> from the <ledger: stop>.
+    Extract the <why> from the <ledger: stop_reason>.
+    Extract the <table> from the <ledger: table>.
+    Log "forge ${<round>}: pass rate ${<rate>} — ledger ${<table>}" to the <console>.
+    Application.NextRound the <next> with { number: <number>, rounds: <rounds>, stop: <stop> }.
+    Extract the <go> from the <next: go>.
+    Extract the <following> from the <next: next>.
+    Log "forge: stopping — ${<why>}" to the <console> when <stop> == true.
+    Deliver a <RoundRequested: event> with {
+        number: <following>, rounds: <rounds>, python: <python>, args: <args>
+    } when <go> == true.
+    Return an <OK: status> for the <round>.
+}

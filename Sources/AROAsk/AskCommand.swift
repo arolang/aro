@@ -103,6 +103,12 @@ public struct AskCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Sampling temperature (default 0.2)")
     public var temperature: Double = 0.2
 
+    @Option(name: .long, help: "Cap every generation of the turn at this many tokens (default: what the context budget allows, up to 16384). For scripts that need a bounded run; an answer may be cut short.")
+    public var maxTokens: Int?
+
+    @Option(name: .long, help: "At most this many tool-call rounds per turn (default 25).")
+    public var maxRounds: Int?
+
     @Flag(name: [.short, .long], help: "Print backend chatter (model loading, runner stdout/stderr) and the raw model output including <think> blocks. Sets ARO_ASK_VERBOSE.")
     public var verbose: Bool = false
 
@@ -758,7 +764,7 @@ public struct AskCommand: AsyncParsableCommand {
     // MARK: - Helpers
 
     private func sessionConfig(cwd: URL) -> AskSessionConfig {
-        AskSessionConfig(
+        var config = AskSessionConfig(
             workingDirectory: cwd,
             model: model,
             autoApproveAll: yes,
@@ -775,6 +781,11 @@ public struct AskCommand: AsyncParsableCommand {
             // before, so a script reading stdout sees one answer.
             streamOutput: isatty(STDOUT_FILENO) != 0 && !noStream && !json
         )
+        // Bounds for a machine driving many turns (GitLab #946); a value
+        // below one would make every request unanswerable, so it is ignored.
+        if let maxTokens, maxTokens > 0 { config.maxOutputTokens = maxTokens }
+        if let maxRounds, maxRounds > 0 { config.maxToolCallRounds = maxRounds }
+        return config
     }
 
     private func ensureModel(manager: ModelManager) async throws {

@@ -22,10 +22,12 @@ Train/
 │   ├── config.py            # model IDs, HPARAMS, TYPE_CAPS, the pair funnel
 │   ├── aro_oracle.py, sandbox.py, leakage.py, eval_*.py, *_gate.py, …
 │   ├── aro_*_catalog.json   # extracted from the runtime (`--check` in CI)
+│   ├── forge/               # the self-improving loop's components (GitLab #946)
 │   └── tests/               # the unit suite (`python3 -m pytest Train/lib/tests`)
 ├── notebooks/               # pipeline stages 00_META_PIPELINE, 01_init … 27_package
 ├── scripts/                 # standalone stages 28–38 and helper CLIs
-│                            # (mlx_preflight, check_hparams, run_archive, …)
+│   │                        # (mlx_preflight, check_hparams, run_archive, …)
+│   └── forge/               # the forge's orchestrator — an ARO application
 ├── data/                    # committed inputs
 │   ├── corpus/              # mined for training
 │   │   ├── material/        # hand-curated, aro-check-validated (curated.jsonl)
@@ -59,7 +61,9 @@ Train/
     │   ├── adapters/ backups/ dpo/ rounds/ runs/
     │   └── fix_pairs/ git_pairs/   # fix_training_data.py, 33_git_diff_pairs.py
     ├── models/              # finetune/, iterative/, distill/student/, boosters
-    └── release/             # aro-coder-6bit/, aro_system_prompt.txt, manifest
+    ├── release/             # aro-coder-6bit/, aro_system_prompt.txt, manifest
+    └── forge/               # one directory per round, ledger.json/.md,
+                             # human_queue.jsonl, rounds.jsonl, release_baseline.json
 ```
 
 Where a file goes is decided by one rule each:
@@ -785,6 +789,47 @@ questions the proxy may answer is itself a measurement: check that a few past
 changes rank the same way on the proxy as on the 8B student before relying on
 it for that kind of change.
 
+### The forge: a self-improving loop (GitLab #946)
+
+`aro ask` attempts real tasks, the ARO toolchain judges every attempt, and only
+verified work goes back into training. The model never grades itself.
+
+```bash
+Train/training.sh --forge --rounds 1 --tasks 200 --model <candidate dir>   # M1/M2
+Train/training.sh --forge --rounds 3 --train-student                        # M3: 8B + gate
+Train/training.sh --forge --rounds 3 --train-student --approve              # … and promote
+ARO_FORGE_ENGINE=python Train/training.sh --forge --rounds 1                # same steps from Python
+```
+
+A round is eight components, each a library call in `lib/forge/` with a file
+contract under `output/forge/<round>/`:
+
+| Step | Module | Writes | What it does |
+|---|---|---|---|
+| probe | `prober.py` | `tasks.jsonl` | tasks from five sources: check-passing semantic mutations of verified programs (`fix`, #927), the check-failing mutations of `35_preference_pairs` (`fix`), the cookbook taxonomy (`taxonomy.py`: qualifiers, conditionals, match, iteration, arithmetic, catalog/git/meta questions, tools tasks), Examples' `plan.md` (`write`), and — opt-in, `--feedback` — `aro ask --export-training` seeds (#800, #930). Every reference passes the judge before its task is kept; the failure-class ledger weights the draw (a class below target ×3). **Never reads the benchmark**: every input goes through `leakage.assert_mineable` |
+| act | `actor.py` | `samples.jsonl` | the real `aro ask --json --batch` — one model load per round, `--yes --no-mcp`, a sandboxed project per attempt, k samples, `--max-tokens`/`--max-rounds` as the bound; every attempt cached under the model, binary, prompt, project and sample index, so a rerun replays it |
+| judge | `judge.py` | `verdicts.jsonl` | a verdict per rung — lint, catalog, `aro check`, `aro run` (`ARO_NO_DEFER=1`) against the reference, `aro test`, rubric, trajectory (no invented tool, no GroundingCheck correction; for `tools` tasks a check after the last edit and a read before each edit). First answers before self-repair are judged separately. No model judges correctness |
+| repair | `repairer.py` | `repairs.jsonl` | self-repair (`aro ask`'s own), then a stronger generator through the generation cache (`--teacher`, inference only), then `output/forge/human_queue.jsonl` for classes failing three rounds running; every repair re-judged |
+| curate | `curator.py` | `data/{sft,rft,preference,anchors,train,valid}.jsonl`, `curation.json` | SFT rows in the served format, preference pairs in `35_preference_pairs`' schema (what `student_training.load_preference_pairs` reads), best-of-k RFT rows; near-duplicates of the benchmark dropped from every kind, of the corpus from SFT/RFT, per-class caps, a fixed anchor share of curated + Examples rows, a ceiling on model-written rows, length-matched pairs |
+| train | `trainer.py` | `trainer.json` | the proxy every round (`proxy_ablation.py`, #945); with `--train-student` the 8B student through `training.sh --exact 22`, handed `ARO_TRAIN_FORGE_SFT` (NB22 appends the rows) and `ARO_TRAIN_STUDENT_PREFERENCES` |
+| gate | `gate.py` | `gate.json`, `../rounds.jsonl` | the candidate through the served path on the release suite, `release_gate` per job (McNemar) and latency; `promoted` only with `--approve` (then `training.sh --exact 27`), `held` without, `refused` on a breach, `skipped` for a proxy-only round |
+| ledger | `ledger.py` | `../ledger.json`, `../ledger.md` | each class's pass rate per round with its Wilson interval, the failure modes and the rows added; the stop rule (no class below target, two indistinguishable gated rounds, or a flat probe rate) |
+
+Every component also writes an `experiments.db` row (notebook
+`forge:<component>`, session `forge-<round>`), so one round is one query.
+
+**The orchestrator is an ARO application**, `scripts/forge/`: the round is the
+event chain `RoundRequested → RoundStarted → TaskBatchReady → SampleProduced →
+SampleJudged → RepairRequested → RepairsDone → RoundDataReady →
+CandidateTrained → CandidateGated → Promoted | Held | Refused | Skipped →
+RoundFinished`, each handler runs `python -m forge <step> --round <id>` through
+`Execute` and stores the summary in a repository (`tasks`, `samples`,
+`verdicts`, `pairs`, `candidates`, `class-ledger`); the judge fans out with
+`parallel for each … with <concurrency: 4>`. `aro test Train/scripts/forge`
+runs its tests. Each step can also be run by hand — `python -m forge <step>
+--help` — and `python -m forge round` is the same round without the
+application.
+
 ### Dry runs and smoke tests
 
 Every stage understands the same two switches. Scripts take them as flags;
@@ -842,6 +887,11 @@ so every notebook logs the resolved base.
 | `ARO_TRAIN_RELEASE` | Release label used for `Train/logs/runs/<release>/`. Defaults to `PIPELINE_VERSION`. |
 | `ARO_TRAIN_STUDENT_MODEL_ID` | Student base for NB22 distillation (default `mlx-community/Qwen3-8B-bf16`). The documented OOM fallback and A/B trial runs resolve from the environment instead of editing config.py. |
 | `ARO_TRAIN_SKIP_MLX_PREFLIGHT` | `1` starts a run even when `mlx_preflight.py` says this mlx build cannot train a MoE model. |
+| `ARO_FORGE_DIR` | Where the forge keeps its rounds, ledger and queue (default `output/forge/`). |
+| `ARO_FORGE_ENGINE` | `python` runs `training.sh --forge` through `python -m forge round` instead of the ARO application. |
+| `ARO_FORGE_MODEL` | The forge's default candidate when `--model` is not given and nothing has been promoted (default the shipped `ARO-Lang/aro-coder-6bit`, from the HF cache). |
+| `ARO_FORGE_PYTHON` | The interpreter the forge application runs its steps with; `training.sh --forge` sets it to the venv's. |
+| `ARO_TRAIN_FORGE_SFT` | A JSONL of served-format rows NB22 appends to the student's training set — one forge round's verified SFT and best-of-k rows (`--train-student`). |
 | `ARO_TRAIN_SCOPE` | `language` drops rows that teach how ARO is implemented (Construction-Studies/Short-Studies provenance, plus internals narration matched by `scope_policy`) from NB17's assembled dataset; default `all` moves nothing. `Train/data/eval/benchmark/scope.internals.json` probes the model is on the right side of the line. |
 
 ### Running generated programs
