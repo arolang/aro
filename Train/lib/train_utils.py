@@ -403,7 +403,16 @@ _VAL_LOSS_RE = re.compile(r'Iter\s+(\d+):\s+Val loss\s+([-\w.]+)', re.IGNORECASE
 # one finds no loss at all (measured on the smoke run for GitLab #924).
 _UI_VAL_RE = re.compile(r'^\s*(\d+)\s+val\s+([-\w.]+)\s')
 _UI_TRAIN_RE = re.compile(r'^\s*(\d+)\s+([-+\w.]+)\s+[▼▲]\s')
-_ANSI_RE = re.compile(r'\x1b\[[0-9;]*m')
+# Every CSI sequence, not only colours: on a terminal (or with FORCE_COLOR,
+# as under a kernel) each row starts with ESC[2K, erase-line, and a parser
+# that strips only `...m` finds no row at all — NB22's run record had no loss.
+_ANSI_RE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
+
+
+def _plain(line):
+    """`line` without escape codes, and only what follows its last bare CR."""
+    line = _ANSI_RE.sub('', line).rstrip('\n')
+    return line.rsplit('\r', 1)[-1]
 
 
 def _loss(text):
@@ -417,7 +426,7 @@ def parse_lora_log(lines):
     """Train/val loss series from `mlx_lm lora` output lines (either format)."""
     out = {'train_iters': [], 'train_losses': [], 'val_iters': [], 'val_losses': []}
     for line in lines:
-        line = _ANSI_RE.sub('', line)
+        line = _plain(line)
         m = _VAL_LOSS_RE.search(line) or _UI_VAL_RE.search(line)
         if m:
             out['val_iters'].append(int(m.group(1)))
@@ -428,6 +437,36 @@ def parse_lora_log(lines):
             out['train_iters'].append(int(m.group(1)))
             out['train_losses'].append(_loss(m.group(2)))
     return out
+
+
+# The rich table's train row: "    40    2.399 ▼      191     11.1k" —
+# iteration, loss, trend, tokens/sec, trained tokens.
+_UI_TRAIN_ROW_RE = re.compile(
+    r'^\s*(\d+)\s+([-+\w.]+)\s+[▼▲]\s+([\d.]+)\s+([\d.]+)([kKmM]?)\s*$')
+_UI_VAL_ROW_RE = re.compile(r'^\s*(\d+)\s+val\s+([-\w.]+)(?:\s+([\d.]+)s)?')
+
+
+def legacy_lora_line(line):
+    """One `mlx_lm lora` output line in the pre-0.31 "Iter N: ..." form.
+
+    mlx_lm 0.32 prints its losses as a table; the opt-in teacher stages
+    (NB07/18/19/21) and NB11's RL round match the old lines with their own
+    regexes, so on the installed version they saw no loss at all. A table
+    row is rewritten into the old line (only the fields the table has); any
+    other line comes back with its ANSI codes stripped.
+    """
+    line = _plain(line)
+    m = _UI_VAL_ROW_RE.match(line)
+    if m:
+        took = f', Val took {m.group(3)}s' if m.group(3) else ''
+        return f'Iter {m.group(1)}: Val loss {m.group(2)}{took}\n'
+    m = _UI_TRAIN_ROW_RE.match(line)
+    if m:
+        scale = {'k': 1e3, 'm': 1e6}.get(m.group(5).lower(), 1)
+        tokens = int(round(float(m.group(4)) * scale))
+        return (f'Iter {m.group(1)}: Train loss {m.group(2)}, '
+                f'Tokens/sec {m.group(3)}, Trained Tokens {tokens}\n')
+    return line
 
 
 class LoraRun:
@@ -447,12 +486,19 @@ def run_lora(cmd, echo=True, runner=None):
 
     Streams line by line, so the meta pipeline's stall watchdog still sees a
     stage that is writing. `runner` replaces subprocess.Popen in tests.
+
+    TTY_COMPATIBLE=0 tells mlx_lm's rich console it is not on a terminal.
+    Under a kernel it otherwise redraws its progress bar as a new line per
+    frame (5 MB of log for 500 iterations); the loss rows still print, one
+    per --steps-per-report, well inside the stall window.
     """
+    import os
     import subprocess
     import sys
     popen = runner or subprocess.Popen
     proc = popen([str(c) for c in cmd], stdout=subprocess.PIPE,
-                 stderr=subprocess.STDOUT, text=True, bufsize=1)
+                 stderr=subprocess.STDOUT, text=True, bufsize=1,
+                 env=dict(os.environ, TTY_COMPATIBLE='0'))
     lines = []
     for line in proc.stdout:
         lines.append(line)

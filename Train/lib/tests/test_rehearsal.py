@@ -17,6 +17,7 @@ def _fresh_import(env):
     code = ('import json, paths, config, student_training, gen_cache, experiment_db;'
             'print(json.dumps({"out": str(paths.OUTPUT_DIR), "db": str(paths.EXPERIMENTS_DB),'
             '"exp_db": str(experiment_db.DEFAULT_DB_PATH), "charts": str(paths.charts_dir()),'
+            '"stage_logs": str(paths.STAGE_LOGS_DIR),'
             '"runs": str(paths.RUN_ARCHIVE_ROOT), "base": config.BASE_MODEL_ID,'
             '"student": config.STUDENT_MODEL_ID, "publish": config.PUBLISH_ALLOWED,'
             '"tok": paths.rehearsal_tokens(4096), "iters": paths.rehearsal_iters(3000),'
@@ -38,6 +39,7 @@ class TestRehearsal(unittest.TestCase):
         self.assertTrue(r['db'].startswith(r['out']))
         self.assertEqual(r['exp_db'], r['db'], 'experiment_db writes where paths says')
         self.assertTrue(r['charts'].startswith(r['out']))
+        self.assertTrue(r['stage_logs'].startswith(r['out']))
         self.assertTrue(r['runs'].startswith(r['out']), 'never the committed logs/runs')
         self.assertEqual(r['base'], 'mlx-community/Qwen2.5-Coder-0.5B-Instruct-bf16')
         self.assertEqual(r['student'], 'mlx-community/Qwen3-0.6B-bf16')
@@ -50,6 +52,7 @@ class TestRehearsal(unittest.TestCase):
     def test_a_real_run_is_untouched(self):
         r = _fresh_import({'ARO_TRAIN_REHEARSAL': ''})
         self.assertTrue(r['out'].endswith('Train/output'))
+        self.assertTrue(r['stage_logs'].endswith('Train/logs/stages'))
         self.assertIn('30B', r['base'])
         self.assertTrue(r['publish'])
         self.assertEqual((r['tok'], r['iters']), (4096, 3000))
