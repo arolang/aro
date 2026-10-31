@@ -47,6 +47,11 @@ public struct AskSessionConfig: Sendable {
     /// Append one JSON line per generation to this file (GitLab #942).
     /// `$ARO_ASK_TELEMETRY_LOG` does the same when this is nil.
     public var telemetryLog: URL?
+    /// Ceiling on every generation of the turn, below the budget's own
+    /// (`--max-tokens`). A machine driving hundreds of turns — the training
+    /// loop's actor (GitLab #946) — needs a bounded run more than a complete
+    /// answer; nil leaves the budget to decide.
+    public var maxOutputTokens: Int?
 
     public init(
         workingDirectory: URL,
@@ -1697,8 +1702,9 @@ public actor AskSession {
     /// cannot take even the floor.
     private func sized(_ request: LMChatRequest,
                        requested: Int = AskSession.requestedOutputTokens) async -> LMChatRequest? {
+        let ceiling = config.maxOutputTokens.map { min($0, requested) } ?? requested
         guard case .fits(let maxTokens) = await budget.allowance(
-            for: request, requested: request.maxTokens.map { min($0, requested) } ?? requested)
+            for: request, requested: request.maxTokens.map { min($0, ceiling) } ?? ceiling)
         else { return nil }
         var out = request
         out.maxTokens = maxTokens

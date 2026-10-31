@@ -1,0 +1,54 @@
+(* ============================================================
+   One forge step as one command (GitLab #946)
+
+   `python -m forge <step>` prints one JSON object as its last line of
+   stdout; its progress goes to stderr and output/forge/<round>/forge.log.
+   stderr is not captured (`captureStderr: false`), so the summary parses,
+   and there is no timeout (`timeout: 0`): an actor step on a full round
+   or a student training run takes hours, and Exec's default would kill
+   it at thirty seconds.
+   ============================================================ *)
+
+(* The command line for a step. Separate from ForgeStep so the tests can
+   check what would run without running it. *)
+(ForgeCommand: Action) {
+    Extract the <python> from the <input: python>.
+    Extract the <step> from the <input: step>.
+    Extract the <arguments> from the <input: arguments>.
+    Create the <command> with "${<python>} -m forge ${<step>} ${<arguments>}".
+    Return an <OK: status> with { command: <command> }.
+}
+
+(* Run a step and hand back its summary. A step that exits non-zero stops
+   the round: the handler that called it fails, no further event is
+   emitted, and `aro run` exits 1 naming the handler. *)
+(ForgeStep: Action) {
+    Extract the <python> from the <input: python>.
+    Extract the <step> from the <input: step>.
+    Extract the <arguments> from the <input: arguments>.
+    Application.ForgeCommand the <built> with {
+        python: <python>, step: <step>, arguments: <arguments>
+    }.
+    Extract the <command> from the <built: command>.
+    Execute the <result> on the <system> with {
+        command: <command>, timeout: 0, captureStderr: false
+    }.
+    Extract the <failed> from the <result: error>.
+    Throw a <ForgeStepFailed: error> for the <command> when <failed> == true.
+    Extract the <output> from the <result: output>.
+    Parse the <summary: json> from the <output>.
+    Return an <OK: status> with <summary>.
+}
+
+(* Whether another round follows this one: not after the last requested
+   round, and not once the ledger's stop rule says the loop has converged
+   or no class is left below target. *)
+(NextRound: Action) {
+    Extract the <number> from the <input: number>.
+    Extract the <rounds> from the <input: rounds>.
+    Extract the <stop> from the <input: stop>.
+    Compute the <next> from <number> + 1.
+    Return an <OK: status> with { next: <next>, go: false } when <stop> == true.
+    Return an <OK: status> with { next: <next>, go: false } when <next> > <rounds>.
+    Return an <OK: status> with { next: <next>, go: true }.
+}

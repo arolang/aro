@@ -175,7 +175,11 @@ The richest data is what the shipped model gets wrong on real requests,
 because it is exactly the distribution it will see. `aro ask` already writes
 `.context.repairs.jsonl` and `--export-training` re-validates and anonymises
 it. Closing that loop — sample, verify, keep the verified fix, train, gate,
-release, sample again — is the self-improvement architecture (its own issue).
+release, sample again — is the forge (`lib/forge/`, orchestrated by the ARO
+application `scripts/forge/`, `training.sh --forge`; GitLab #946): the
+candidate attempts tasks through the real `aro ask --json --batch`, the
+deterministic judge grades every attempt rung by rung, and only rows the judge
+passed reach the proxy and, behind `--train-student`, the student.
 
 ## 4. The format contract: train exactly what is served
 
@@ -278,6 +282,7 @@ in the GitLab tracker under the `training` label.
 | Semantic negatives | ⚠️ | `35_preference_pairs` (stage 16f) builds run-graded pairs for ten check-passing mistakes into `output/work/preference/semantic_pairs.jsonl`, with a `semantic:<class>` benchmark stratum per mistake; HTTP-only mistakes (`operationId` mismatch, `Extract … from <request: body>`) and `Publish` scope have no mutator yet, and the preference pass has to read the file |
 | Stale prose sources | ⚠️ | every doc miner (04, 06, 10, 29) filters by passage through `lib/stale_prose.py`: denylisted passages (`data/corpus/stale_passages.json`), passages whose code is baselined or fails `aro check`, and history sentences are left out; the denylist is hand-kept and only as complete as the last audit |
 | On-policy data | ⚠️ | repair log export exists, but the chat repair logger records the first *repair attempt* as `broken_output` and never logs first-try fixes |
+| Self-improving loop | ⚠️ | `training.sh --forge` (#946): prober (mutations, repair mutations, cookbook taxonomy, `plan.md`, opt-in repair seeds; never the benchmark) → actor (`aro ask --json --batch`, sandboxed, cached) → judge (verdict per rung, no model) → repairer (self, teacher, human queue) → curator (served format, benchmark/corpus dedup, caps, anchors, generated-share ceiling) → proxy → student behind `--train-student` → served-path gate, promotion behind `--approve`; failure-class ledger with intervals. Orchestrated by an ARO application. Measured once on a 0.6B actor (M1); no unattended multi-round run on the student yet, and the human queue is a file, not a SOLARO view |
 | Translation ground truth | ⚠️ | `39_translation_pairs` (stage 16d): the teacher writes Python/Go for a verified ARO program and the pair is kept only on identical output; a `translation` benchmark stratum grades the same way. Yield is unmeasured at scale (smoke: 6 of 14 teacher calls kept) |
 | NL → application, tests, plugins | ⚠️ | `36_full_application_pairs` (stage 16c): plan.md → whole application from Examples (verified by check + run against expected.txt + tests), ARO-0015 test pairs (existing, and teacher-written ones kept only when they kill a semantic mutant), `aro new plugin` scaffolds built and loaded; mutating applications into every `aro check` diagnostic class is not done here |
 | Eval through served path | ❌ | NB26/NB27 render prompts in Python without `tools=`; the gate never measures what users run |
@@ -328,4 +333,10 @@ One GitLab issue per improvement, filed 2026-10-30.
 - #944 batched / parallel teacher generation
 - #945 proxy-model loop for data ablations
 
-**The self-improving loop:** #946.
+**The self-improving loop:** #946 — `lib/forge/` (components),
+`scripts/forge/` (the ARO orchestrator), `training.sh --forge`; README
+"The forge". M1 (a judged round end to end) and M2 (prober, repairer, curator,
+proxy per round, unattended) are in place; M3 (student training and served-path
+gating per round, promotion behind `--approve`) is wired and untested on the 8B;
+M4's ingestion of exported repair logs is `--feedback`, its SOLARO review view
+is not built.

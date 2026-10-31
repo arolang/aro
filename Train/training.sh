@@ -35,6 +35,18 @@
 #                                        a small proxy on a sample of DIR and
 #                                        score it on the functional benchmark,
 #                                        ≤ 1 h (scripts/proxy_ablation.py)
+#   Train/training.sh --forge [--rounds N] [--tasks N] [--train-student] [--approve]
+#                                      # the self-improving loop (GitLab #946):
+#                                        `aro ask` attempts tasks, the toolchain
+#                                        judges, verified rows train a proxy
+#                                        (and with --train-student the 8B
+#                                        student, gated on the served path;
+#                                        --approve promotes). Runs the ARO
+#                                        application Train/scripts/forge;
+#                                        ARO_FORGE_ENGINE=python runs the same
+#                                        steps from Python. Every other flag
+#                                        (--k, --model, --max-tokens, …) goes to
+#                                        `python -m forge start --help`.
 #
 # A rerun skips (⏭️ cached) every stage whose code, config, environment and
 # declared inputs (lib/stage_graph.py) are unchanged since it last succeeded
@@ -74,6 +86,7 @@ mkdir -p "${OUT_DIR}"
 # Parse our own flags before handing the remainder to nbconvert.
 EXECUTE=1
 PROXY=0
+FORGE=0
 SKIP=""
 FROM=""
 EXACT=""
@@ -122,6 +135,10 @@ while [[ $# -gt 0 ]]; do
       PROXY=1
       shift
       ;;
+    --forge)
+      FORGE=1
+      shift
+      ;;
     --no-cache)
       export ARO_TRAIN_NO_CACHE=1
       export ARO_TRAIN_GEN_CACHE=off
@@ -137,7 +154,7 @@ while [[ $# -gt 0 ]]; do
       break
       ;;
     -h|--help)
-      sed -n '2,55p' "$0"
+      sed -n '2,68p' "$0"
       exit 0
       ;;
     *)
@@ -250,6 +267,32 @@ fi
 if [[ "${PROXY}" -eq 1 ]]; then
   echo "==> proxy ablation (scripts/proxy_ablation.py)"
   exec "${PYTHON}" -u "${TOOLS_DIR}/proxy_ablation.py" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+fi
+
+# ── The forge (GitLab #946) ───────────────────────────────────────────────
+# Not a pipeline run either: no preflight and no 60 GB prefetch, because the
+# rounds load only the candidate (and, with --teacher, the teacher) — the
+# steps that train (--train-student) and package (--approve) call this script
+# again with --exact 22 / --exact 27, and those runs do their own checks.
+# `--rounds` is the ARO application's; everything else is the round
+# configuration `python -m forge start` reads, passed after `--`.
+if [[ "${FORGE}" -eq 1 ]]; then
+  FORGE_ROUNDS=1
+  FORGE_ARGS=()
+  set -- ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --rounds) FORGE_ROUNDS="$2"; shift 2 ;;
+      *) FORGE_ARGS+=("$1"); shift ;;
+    esac
+  done
+  export ARO_FORGE_PYTHON="${PYTHON}"
+  if [[ "${ARO_FORGE_ENGINE:-aro}" == "python" ]]; then
+    echo "==> forge (python -m forge round): ${FORGE_ROUNDS} round(s)"
+    exec "${PYTHON}" -u -m forge round --rounds "${FORGE_ROUNDS}" ${FORGE_ARGS[@]+"${FORGE_ARGS[@]}"}
+  fi
+  echo "==> forge (aro run Train/scripts/forge): ${FORGE_ROUNDS} round(s)"
+  exec "${ARO_BIN}" run "${TOOLS_DIR}/forge" --rounds "${FORGE_ROUNDS}" -- ${FORGE_ARGS[@]+"${FORGE_ARGS[@]}"}
 fi
 
 # ── mlx preflight (GitLab #793) ───────────────────────────────────────────
