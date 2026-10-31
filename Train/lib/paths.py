@@ -84,7 +84,7 @@ else:
     OUTPUT_DIR        = TRAIN_ROOT / 'output'
 
 # Rehearsal caps: tokens per generation and iterations per training run.
-REHEARSAL_MAX_TOKENS = 160
+REHEARSAL_MAX_TOKENS = 384
 REHEARSAL_ITERS      = 40
 
 

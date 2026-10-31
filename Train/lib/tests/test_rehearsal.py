@@ -35,10 +35,10 @@ class TestRehearsal(unittest.TestCase):
         self.assertTrue(r['out'].endswith('output/rehearsal'))
         self.assertTrue(r['db'].startswith(r['out']))
         self.assertTrue(r['runs'].startswith(r['out']), 'never the committed logs/runs')
-        self.assertEqual(r['base'], 'mlx-community/Qwen3-0.6B-bf16')
-        self.assertEqual(r['student'], r['base'])
+        self.assertEqual(r['base'], 'mlx-community/Qwen2.5-Coder-0.5B-Instruct-bf16')
+        self.assertEqual(r['student'], 'mlx-community/Qwen3-0.6B-bf16')
         self.assertFalse(r['publish'])
-        self.assertEqual(r['tok'], 160)
+        self.assertEqual(r['tok'], 384)
         self.assertEqual(r['iters'], 40)
         # warmup + decay = the capped run, not the 3000 asked for
         self.assertEqual(r['cfg']['warmup'] + r['cfg']['arguments'][1], 40)

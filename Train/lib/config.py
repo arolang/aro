@@ -594,8 +594,13 @@ DISTILL_MODELS_DIR = MODELS_DIR / 'distill'
 # switching should not mean dirtying this file mid-pipeline. The flag travels
 # with the id so a notebook can print where its student came from.
 STUDENT_MODEL_ID_DEFAULT = 'mlx-community/Qwen3-8B-bf16'
-# Rehearsal (paths.REHEARSAL): teacher and student are one tiny model.
+# Rehearsal (paths.REHEARSAL): tiny stand-ins. The student keeps its family
+# (Qwen3, so the served template and thinking control are exercised); the
+# teacher is a small coder that, like Qwen3-Coder, does not think — a thinking
+# 0.6B spends the rehearsal's token cap inside <think> and every generation
+# stage then produces nothing for the later stages to train on.
 REHEARSAL_MODEL_ID = 'mlx-community/Qwen3-0.6B-bf16'
+REHEARSAL_TEACHER_ID = 'mlx-community/Qwen2.5-Coder-0.5B-Instruct-bf16'
 if paths.REHEARSAL:
     STUDENT_MODEL_ID_DEFAULT = REHEARSAL_MODEL_ID
 STUDENT_MODEL_OVERRIDDEN = bool(
@@ -620,7 +625,7 @@ PREFERRED_MODEL_ID = 'ARO-Lang/aro-coder-6bit'       # distilled 8B student (for
 TEACHER_MODEL_ID   = 'ARO-Lang/aro-teacher-30b-bf16'  # fine-tuned 30B teacher (for retraining)
 BASE_MODEL_ID      = 'mlx-community/Qwen3-Coder-30B-A3B-Instruct-bf16'
 if paths.REHEARSAL:
-    BASE_MODEL_ID = REHEARSAL_MODEL_ID
+    BASE_MODEL_ID = REHEARSAL_TEACHER_ID
 # A rehearsal never publishes: NB26/NB27 consult this before any Hub write.
 PUBLISH_ALLOWED = not paths.REHEARSAL
 
