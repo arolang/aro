@@ -553,6 +553,21 @@ def pair_tag_digests(pairs_file) -> dict:
     return result
 
 
+def empty_pair_outputs(io, pairs_file):
+    """The required `pairs:<TAG>` outputs of a stage that hold no rows.
+
+    A stage that generates nothing usable still exits 0 — a teacher whose
+    template stopped parsing, a prompt the model never answers in the
+    expected format — and every later stage then trains on less without
+    anyone being told. Optional outputs (`…?`) are exempt.
+    """
+    counts = pair_tag_digests(pairs_file)
+    return [o[len('pairs:'):] for o in io.outputs
+            if o.startswith('pairs:') and not o.endswith('?')
+            and o[len('pairs:'):] not in ('<', '*')
+            and counts.get(o[len('pairs:'):], (0, ''))[0] == 0]
+
+
 def pairs_digest(pairs_file, tags) -> str:
     """One digest over the rows of `tags` ('*' for every tag)."""
     per_tag = pair_tag_digests(pairs_file)
