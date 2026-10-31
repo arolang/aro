@@ -72,6 +72,9 @@ public struct AskCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Sampling temperature (default 0.2)")
     public var temperature: Double = 0.2
 
+    @Option(name: .long, help: "Sample from this seed instead of the clock, so the same prompt, model and settings sample the same tokens. Every request carries it. 0-4294967294; $ARO_ASK_SEED does the same, and the flag wins.")
+    public var seed: UInt64?
+
     @Flag(name: [.short, .long], help: "Print backend chatter (model loading, runner stdout/stderr) and the raw model output including <think> blocks. Sets ARO_ASK_VERBOSE.")
     public var verbose: Bool = false
 
@@ -86,6 +89,24 @@ public struct AskCommand: AsyncParsableCommand {
 
     @Option(name: .long, help: "Where to look for .context.repairs.jsonl when exporting (default: the current directory, plus one level of subdirectories).")
     public var exportFrom: String?
+
+    public func validate() throws {
+        // Refused at parse time, before a model loads: a run asked to be
+        // reproducible that silently is not is worse than no run (GitLab #953).
+        do {
+            _ = try SamplingSeed.resolve(flag: seed, environment: ProcessInfo.processInfo.environment)
+        } catch let error as SamplingSeed.InvalidSeed {
+            throw ValidationError(error.description)
+        }
+    }
+
+    /// The seed this invocation samples with — `--seed`, else `$ARO_ASK_SEED`.
+    private var effectiveSeed: UInt64? {
+        // `try?` is safe here: `validate()` ran the same resolution before
+        // `run()` and turned an invalid value into a usage error, so a throw
+        // cannot reach this point.
+        try? SamplingSeed.resolve(flag: seed, environment: ProcessInfo.processInfo.environment)
+    }
 
     public func run() async throws {
         // Backends read ARO_ASK_VERBOSE from the environment to decide
@@ -566,7 +587,8 @@ public struct AskCommand: AsyncParsableCommand {
             readOnly: readOnly,
             focusFile: file.map {
                 URL(fileURLWithPath: $0, relativeTo: cwd).standardizedFileURL
-            }
+            },
+            seed: effectiveSeed
         )
     }
 

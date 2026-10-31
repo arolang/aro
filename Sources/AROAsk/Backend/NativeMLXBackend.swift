@@ -13,6 +13,7 @@
 
 import Foundation
 import Darwin
+import MLX
 import MLXLLM
 import MLXLMCommon
 import Tokenizers
@@ -115,6 +116,61 @@ private struct HFTokenizerLoader: TokenizerLoader, Sendable {
         var bridge = TokenizerBridge(hfTokenizer)
         bridge.chatTemplateOverride = chatTemplate
         return bridge
+    }
+}
+
+/// The library's own sampler, started from a fixed seed (GitLab #953).
+///
+/// `TopPSampler` and `CategoricalSampler` each hold a `RandomState` created
+/// with `RandomState()` — seeded from `DispatchTime.now()` — and run every
+/// draw inside `withRandomState(that state)`. That task-local wins over
+/// `MLXRandom.seed(_:)` and over any state an outer `withRandomState` sets, so
+/// no amount of seeding from outside reaches it.
+///
+/// What is reachable is the state itself: it is a class, so the sampler's
+/// copy is a reference, and `RandomState.seed(_:)` is public. This finds it
+/// by reflection and reseeds it. That keeps the *library's* sampler — the
+/// same top-p → min-p → top-k chain an unseeded run uses — rather than a
+/// re-implementation that would drift from it as the dependency (tracked on
+/// `main`) moves. The cost is that it depends on the sampler storing its
+/// state as a stored property; if a release stops doing that, `make` throws
+/// rather than sampling unseeded, and `SamplingSeedTests` fails first.
+enum SeededMLXSampler {
+
+    struct Unseedable: Error, CustomStringConvertible {
+        let samplerType: String
+        var description: String {
+            "--seed: the MLX sampler \(samplerType) holds no RandomState this "
+                + "build knows how to reseed, so the run would not be reproducible. "
+                + "The mlx-swift-lm dependency has changed how it samples (GitLab #953)."
+        }
+    }
+
+    /// A sampler for `parameters` whose draws start from `seed`.
+    static func make(parameters: GenerateParameters, seed: UInt64) throws -> any LogitSampler {
+        try seeded(parameters.sampler(), seed: seed)
+    }
+
+    /// `sampler`, reseeded — or an error if there is nothing in it to reseed.
+    static func seeded(_ sampler: any LogitSampler, seed: UInt64) throws -> any LogitSampler {
+        // Temperature 0 is argmax: nothing random to seed.
+        if sampler is ArgMaxSampler { return sampler }
+        guard reseed(sampler, seed: seed) > 0 else {
+            throw Unseedable(samplerType: String(describing: type(of: sampler)))
+        }
+        return sampler
+    }
+
+    /// Reseed every `RandomState` the sampler stores; how many there were.
+    static func reseed(_ sampler: any LogitSampler, seed: UInt64) -> Int {
+        var count = 0
+        for child in Mirror(reflecting: sampler).children {
+            if let state = child.value as? MLXRandom.RandomState {
+                state.seed(seed)
+                count += 1
+            }
+        }
+        return count
     }
 }
 
@@ -231,10 +287,18 @@ public actor NativeMLXBackend: LMBackend {
         // number or guess at it; here the tokens are already in hand, so the
         // budget gets a measurement rather than an estimate.
         let promptTokens = lmInput.text.tokens.size
-        let stream = try await container.generate(
-            input: lmInput,
-            parameters: genParams
-        )
+        let stream: AsyncStream<Generation>
+        if let seed = request.seed {
+            stream = try await Self.seededGenerate(
+                container: container, input: lmInput, parameters: genParams, seed: seed)
+        } else {
+            // Unseeded: exactly the call this backend always made, clock-
+            // seeded sampler and all.
+            stream = try await container.generate(
+                input: lmInput,
+                parameters: genParams
+            )
+        }
         var accumulated = ""
         for try await generation in stream {
             switch generation {
@@ -271,6 +335,44 @@ public actor NativeMLXBackend: LMBackend {
     private var lastUsage: LMUsage?
 
     public func usageOfLastChat() async -> LMUsage? { lastUsage }
+
+    // MARK: - Seeded sampling (GitLab #953)
+
+    /// `ModelContainer.generate`, with the sampler started from `seed`.
+    ///
+    /// The container's own `generate` builds its sampler inside
+    /// `TokenIterator.init`, which also samples the first token — so there is
+    /// no moment between construction and use at which to reseed it. This
+    /// does the same three steps itself: the sampler and processor from the
+    /// same `GenerateParameters`, the iterator through its public
+    /// sampler-taking initialiser, and the same `generateTask` loop.
+    private static func seededGenerate(
+        container: ModelContainer,
+        input: consuming sending LMInput,
+        parameters: GenerateParameters,
+        seed: UInt64
+    ) async throws -> AsyncStream<Generation> {
+        let sampler = try SeededMLXSampler.make(parameters: parameters, seed: seed)
+        return try await container.perform(nonSendable: (input, sampler)) { context, values in
+            let (input, sampler) = values
+            let iterator = try TokenIterator(
+                input: input,
+                model: context.model,
+                cache: context.model.newCache(parameters: parameters),
+                processor: parameters.processor(),
+                sampler: sampler,
+                prefillStepSize: parameters.prefillStepSize,
+                maxTokens: parameters.maxTokens
+            )
+            let (stream, _) = generateTask(
+                promptTokenCount: input.text.tokens.size,
+                modelConfiguration: context.configuration,
+                tokenizer: context.tokenizer,
+                iterator: iterator
+            )
+            return stream
+        }
+    }
 
     // MARK: - Tool call parsing
 

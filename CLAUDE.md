@@ -86,6 +86,10 @@ aro mcp                  # Start the MCP server (Model Context Protocol).
 aro ask                  # Interactive AI coding assistant with tool calling
 aro ask "fix this"       # One-shot prompt; uses native MLX on macOS,
                          # llama-server on Linux (auto-downloaded)
+aro ask --seed 7 "…"     # Sample from a seed, not the clock: same prompt +
+                         # model + settings → same tokens (ARO_ASK_SEED=7 does
+                         # the same; the flag wins). Carried on EVERY request,
+                         # so each one replays on its own (GitLab #953)
 aro ask --export-training Train/seeds/ask_feedback
                          # Opt-in: turn this project's .context.repairs.jsonl
                          # into training seeds. Re-validates each pair against

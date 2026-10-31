@@ -34,6 +34,10 @@ public struct AskSessionConfig: Sendable {
     /// `list_dir` round-trip. Off by default — enabled by editor embedders
     /// (SOLARO); the plain CLI keeps its existing prompt shape.
     public var injectProjectContext: Bool
+    /// Sample every request from this seed instead of the clock (GitLab
+    /// #953). `nil` — the default — samples as before. Each request carries
+    /// it, so each is reproducible on its own; see `SamplingSeed`.
+    public var seed: UInt64?
 
     public init(
         workingDirectory: URL,
@@ -47,7 +51,8 @@ public struct AskSessionConfig: Sendable {
         readOnly: Bool = false,
         focusFile: URL? = nil,
         quiet: Bool = false,
-        injectProjectContext: Bool = false
+        injectProjectContext: Bool = false,
+        seed: UInt64? = nil
     ) {
         self.workingDirectory = workingDirectory
         self.model = model
@@ -61,6 +66,7 @@ public struct AskSessionConfig: Sendable {
         self.focusFile = focusFile
         self.quiet = quiet
         self.injectProjectContext = injectProjectContext
+        self.seed = seed
     }
 }
 
@@ -180,7 +186,8 @@ public actor AskSession {
             modelPath: modelFile
         )
         try await selected.start()
-        self.backend = selected
+        // The seed rides on every request from here on (GitLab #953).
+        self.backend = config.seed.map { SeededBackend(base: selected, seed: $0) as any LMBackend } ?? selected
         self.contextLength = entry.contextLength ?? 8192
         await budget.setWindow(contextLength)
     }
