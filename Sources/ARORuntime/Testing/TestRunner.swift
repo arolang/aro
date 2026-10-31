@@ -60,12 +60,37 @@ public struct TestRunner: Sendable {
         let startTime = Date()
         var results: [TestResult] = []
 
-        // Build feature set lookup (by name)
+        // Build feature set lookup (by name), for `When the <x> from the <name>`.
+        //
+        // Names are not unique: `(Application-End: Success)` and
+        // `(Application-End: Error)` are both allowed in one application and
+        // share a name, which trapped `uniqueKeysWithValues` (GitLab #950).
+        // The first in source order wins. `When` addresses the feature sets a
+        // test exercises, not lifecycle handlers, so the collision never
+        // decides what a test runs.
         let featureSetLookup = Dictionary(
-            uniqueKeysWithValues: allFeatureSets.map {
-                ($0.featureSet.name, $0)
-            }
+            allFeatureSets.map { ($0.featureSet.name, $0) },
+            uniquingKeysWith: { first, _ in first }
         )
+
+        // ARO-0081: register `Application.<Name>` for every user-defined action,
+        // as `ExecutionEngine.execute` does before `Application-Start`. Without
+        // it the verb had no dynamic handler, so the executor's expression fast
+        // path bound the call's argument to its result (GitLab #951).
+        let userActionHost = UserDefinedActionHost(
+            analyzedProgram: AnalyzedProgram(
+                program: Program(
+                    featureSets: allFeatureSets.map(\.featureSet),
+                    span: allFeatureSets.first?.featureSet.span ?? .unknown
+                ),
+                featureSets: allFeatureSets,
+                globalRegistry: GlobalSymbolRegistry()
+            ),
+            globalSymbols: GlobalSymbolStorage()
+        )
+        if !userActionHost.isEmpty {
+            await userActionHost.register()
+        }
 
         // Filter tests if pattern provided
         let testsToRun: [AnalyzedFeatureSet]
@@ -91,6 +116,11 @@ public struct TestRunner: Sendable {
                 let statusIcon = result.passed ? "PASS" : "FAIL"
                 print("  [\(statusIcon)] \(test.featureSet.name)")
             }
+        }
+
+        // Unregister by verb so this run's actions do not outlive it.
+        if !userActionHost.isEmpty {
+            await userActionHost.unregister()
         }
 
         let totalDuration = Date().timeIntervalSince(startTime)
