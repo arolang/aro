@@ -96,6 +96,12 @@ When the <result> from the <feature-set-name>.
 action the way any other feature set does, without `When`:
 
 ```aro
+(DoubleValue: Action takes <number>) {
+    Extract the <n> from the <input: number>.
+    Compute the <doubled> from <n> * 2.
+    Return an <OK: status> with { doubled: <doubled> }.
+}
+
 (doubles a value: Demo Test) {
     Given the <n> with 21.
     Application.DoubleValue the <r> from <n>.

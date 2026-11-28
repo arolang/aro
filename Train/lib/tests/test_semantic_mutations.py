@@ -171,6 +171,11 @@ def test_every_semantic_stratum_names_a_mutation_class():
     assert {s.split(':', 1)[1] for s in strata} <= set(sm.CLASSES)
 
 
+# Mutation classes whose failure depends on scheduling, and how many runs a
+# mutant gets before "it never failed" counts as a real finding.
+RACY_STRATA = {'emit_vs_deliver': 5}
+
+
 @needs_binary
 def test_each_stratum_task_fails_when_its_mistake_is_made():
     """A stratum only measures the mistake if making it fails the task."""
@@ -182,8 +187,15 @@ def test_each_stratum_task_fails_when_its_mistake_is_made():
         assert functional_eval.grade(task, task['reference'])['passed'] is True, task['id']
         mutants = [m for c, m, _d in sm.mutants(task['reference']) if c == cls]
         assert mutants, f'{task["id"]}: {cls} does not apply to its reference'
-        assert any(functional_eval.grade(task, m)['passed'] is False for m in mutants), \
-            f'{task["id"]}: making the {cls} mistake still passes'
+        # A mistake whose effect is an ordering race (emit_vs_deliver: `Emit`
+        # does not wait for its handler, so whether `done` precedes `handled`
+        # is up to the scheduler) is caught when ANY of a few runs fails. One
+        # run let a fast runner print the right order by luck, which reported
+        # a correct stratum as broken (MR !697, train:oracle).
+        attempts = RACY_STRATA.get(cls, 1)
+        assert any(functional_eval.grade(task, m)['passed'] is False
+                   for m in mutants for _ in range(attempts)), \
+            f'{task["id"]}: making the {cls} mistake still passes ({attempts} run(s) each)'
 
 
 # ── wiring ───────────────────────────────────────────────────────────────────

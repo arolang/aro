@@ -284,7 +284,7 @@ jobs:
               public static let buildDate: String = "BUILD_DATE_PLACEHOLDER"
 
               /// Swift toolchain libARORuntime.a was compiled with (GitLab #624)
-              public static let swiftVersion: String = "SWIFT_VERSION_PLACEHOLDER"
+              public static let swiftVersion: String = "TOOLCHAIN_SWIFT_PLACEHOLDER"
 
               /// Whether this is a release build
               public static let isRelease: Bool = {
@@ -307,7 +307,7 @@ jobs:
           sed -i "s|VERSION_PLACEHOLDER|$VERSION|g" Sources/AROVersion/Version.swift
           sed -i "s|COMMIT_PLACEHOLDER|$COMMIT|g" Sources/AROVersion/Version.swift
           sed -i "s|BUILD_DATE_PLACEHOLDER|$BUILD_DATE|g" Sources/AROVersion/Version.swift
-          sed -i "s|SWIFT_VERSION_PLACEHOLDER|$ARO_SWIFT_VERSION|g" Sources/AROVersion/Version.swift
+          sed -i "s|TOOLCHAIN_SWIFT_PLACEHOLDER|$ARO_SWIFT_VERSION|g" Sources/AROVersion/Version.swift
 
           echo "Generated version file with:"
           echo "  Version: $VERSION"
@@ -510,7 +510,7 @@ jobs:
               public static let buildDate: String = "BUILD_DATE_PLACEHOLDER"
 
               /// Swift toolchain libARORuntime.a was compiled with (GitLab #624)
-              public static let swiftVersion: String = "SWIFT_VERSION_PLACEHOLDER"
+              public static let swiftVersion: String = "TOOLCHAIN_SWIFT_PLACEHOLDER"
 
               /// Whether this is a release build
               public static let isRelease: Bool = {
@@ -533,7 +533,7 @@ jobs:
           sed -i '' "s|VERSION_PLACEHOLDER|$VERSION|g" Sources/AROVersion/Version.swift
           sed -i '' "s|COMMIT_PLACEHOLDER|$COMMIT|g" Sources/AROVersion/Version.swift
           sed -i '' "s|BUILD_DATE_PLACEHOLDER|$BUILD_DATE|g" Sources/AROVersion/Version.swift
-          sed -i '' "s|SWIFT_VERSION_PLACEHOLDER|$ARO_SWIFT_VERSION|g" Sources/AROVersion/Version.swift
+          sed -i '' "s|TOOLCHAIN_SWIFT_PLACEHOLDER|$ARO_SWIFT_VERSION|g" Sources/AROVersion/Version.swift
 
           echo "Generated version file with:"
           echo "  Version: $VERSION"
@@ -1193,7 +1193,7 @@ jobs:
               public static let buildDate: String = "BUILD_DATE_PLACEHOLDER"
 
               /// Swift toolchain libARORuntime.a was compiled with (GitLab #624)
-              public static let swiftVersion: String = "SWIFT_VERSION_PLACEHOLDER"
+              public static let swiftVersion: String = "TOOLCHAIN_SWIFT_PLACEHOLDER"
 
               /// Whether this is a release build
               public static let isRelease: Bool = {
@@ -1216,7 +1216,7 @@ jobs:
           sed -i "s|VERSION_PLACEHOLDER|$VERSION|g" Sources/AROVersion/Version.swift
           sed -i "s|COMMIT_PLACEHOLDER|$COMMIT|g" Sources/AROVersion/Version.swift
           sed -i "s|BUILD_DATE_PLACEHOLDER|$BUILD_DATE|g" Sources/AROVersion/Version.swift
-          sed -i "s|SWIFT_VERSION_PLACEHOLDER|$ARO_SWIFT_VERSION|g" Sources/AROVersion/Version.swift
+          sed -i "s|TOOLCHAIN_SWIFT_PLACEHOLDER|$ARO_SWIFT_VERSION|g" Sources/AROVersion/Version.swift
 
           echo "Generated version file with:"
           echo "  Version: $VERSION"

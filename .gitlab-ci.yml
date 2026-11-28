@@ -771,7 +771,7 @@ build:linux:
           public static let buildDate: String = "BUILD_DATE_PLACEHOLDER"
 
           /// Swift toolchain libARORuntime.a was compiled with (GitLab #624)
-          public static let swiftVersion: String = "SWIFT_VERSION_PLACEHOLDER"
+          public static let swiftVersion: String = "TOOLCHAIN_SWIFT_PLACEHOLDER"
 
           /// Whether this is a release build
           public static let isRelease: Bool = {
@@ -794,7 +794,7 @@ build:linux:
       sed -i "s|VERSION_PLACEHOLDER|$VERSION|g" Sources/AROVersion/Version.swift
       sed -i "s|COMMIT_PLACEHOLDER|$COMMIT|g" Sources/AROVersion/Version.swift
       sed -i "s|BUILD_DATE_PLACEHOLDER|$BUILD_DATE|g" Sources/AROVersion/Version.swift
-      sed -i "s|SWIFT_VERSION_PLACEHOLDER|$ARO_SWIFT_VERSION|g" Sources/AROVersion/Version.swift
+      sed -i "s|TOOLCHAIN_SWIFT_PLACEHOLDER|$ARO_SWIFT_VERSION|g" Sources/AROVersion/Version.swift
 
       echo "Generated version file with:"
       echo "  Version: $VERSION"
@@ -813,12 +813,13 @@ build:linux:
     # Removing the archive first costs one re-archive and makes its contents
     # a function of the sources that actually exist.
     - rm -f .build/release/libARORuntime.a .build/*/release/libARORuntime.a
-    # The vendored static libgit2 first, and the toolchain linked against it
-    # (GitLab #610): `Clibgit2` resolves through pkg-config, and a directory
-    # holding only libgit2.a makes its `-lgit2` pull the archive — so `aro`
-    # stops needing the distribution's libgit2.so.1.x to start. The same
-    # archive is shipped for `aro build` below. zlib1g-dev: on Linux libgit2
-    # uses the platform zlib (see build-static-libgit2.sh).
+    # The vendored static libgit2 first, with pkg-config pointed at it, aiming
+    # to link the toolchain itself against the archive (GitLab #610). Not yet
+    # effective: the ldd printout below still shows the distribution's
+    # libgit2.so — SwiftPM's link resolves `-lgit2` past this directory. Kept
+    # because the archive is needed for `aro build` below anyway, and the
+    # printout is how #610 will see it start working. zlib1g-dev: on Linux
+    # libgit2 uses the platform zlib (see build-static-libgit2.sh).
     - apt-get update -qq && apt-get install -y --no-install-recommends cmake zlib1g-dev
     - PREFIX="$PWD/Vendor/libgit2" ./Scripts/build-static-libgit2.sh
     - export PKG_CONFIG_PATH="$PWD/Vendor/libgit2/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
@@ -928,7 +929,7 @@ static:deps:
 
 static:deps:app:
   stage: build
-  image: swift:6.3-jammy
+  image: $ARO_CI_IMAGE  # aro-dist/aro needs its libgit2 1.7 (see .static-musl-setup)
   # allow_failure until the static Foundation link completes (GitLab #600).
   #
   # This job had been **skipped in every pipeline of the epic** — it needs
@@ -979,7 +980,7 @@ static:deps:app:
     # which is #610's point exactly: `aro` needs libLLVM, libzmq, libgit2
     # and libcurl to *start*, and the release tarball's instructions
     # mention none of them.
-    - apt-get install -y -qq cmake libssl-dev curl ca-certificates wget gnupg libgit2-dev libzmq5 >/dev/null
+    - apt-get install -y -qq --no-install-recommends cmake >/dev/null
     # What the toolchain actually ships to link against (GitLab #600). The
     # remaining undefined references name archives; this says whether they
     # exist.
@@ -988,12 +989,9 @@ static:deps:app:
     # It is not, on this image — which is why the archive names above have to
     # be right rather than merely close (GitLab #600).
     - ls -l /usr/lib/swift_static/linux/static-stdlib-args.lnk 2>/dev/null || echo "(no static-stdlib-args.lnk)"
-    - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-    - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
     # llvm-20 and clang-20, not just libllvm20: `aro build` shells out to
     # `llc` and links with clang, so the shared library alone gets as far
     # as "llc not found. Please install LLVM".
-    - apt-get update -qq && apt-get install -y -qq libllvm20 llvm-20 clang-20 >/dev/null
     - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
     - export PATH="/usr/lib/llvm-20/bin:$PATH"
     - chmod +x Scripts/build-static-libgit2.sh Scripts/check-dynamic-deps.sh
@@ -1043,15 +1041,14 @@ static:deps:app:
 # carries both architectures, and `aro build --target aarch64-linux-musl`
 # emits for the target triple. The result runs under qemu-user, which a fully
 # static binary needs nothing else for.
+# Runs on the CI image: `aro-dist/aro` was built there and needs its libgit2
+# (1.7 on noble), LLVM 20 and libzmq to start — swift:6.3-jammy has libgit2
+# 1.1, and `aro` exited 127 on "libgit2.so.1.7: cannot open shared object
+# file" before it had built anything. The image also has llc; clang and ld.lld
+# come from its Swift toolchain, the release the SDK was built for.
 .static-musl-setup: &static-musl-setup
   - apt-get update -qq
-  - apt-get install -y -qq cmake pkg-config curl ca-certificates wget gnupg python3 libgit2-dev libzmq5 file >/dev/null
-  - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-  - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
-  - apt-get update -qq && apt-get install -y -qq libllvm20 llvm-20 >/dev/null
-  - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
-  # llc from LLVM 20; clang and ld.lld from the Swift toolchain, which is the
-  # release the SDK was built for.
+  - apt-get install -y -qq --no-install-recommends cmake pkg-config file >/dev/null
   - export PATH="$PATH:/usr/lib/llvm-20/bin"
   - chmod +x Scripts/*.sh
   - |
@@ -1077,7 +1074,7 @@ static:deps:app:
 
 static:musl:
   stage: build
-  image: swift:6.3-jammy
+  image: $ARO_CI_IMAGE
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == "main"
