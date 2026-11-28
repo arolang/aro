@@ -40,8 +40,8 @@ if [ -z "$ARCH" ]; then
 fi
 
 if [ -z "$SDK" ]; then
-  for root in "$HOME/.swiftpm/swift-sdks" "$HOME/Library/org.swift.swiftpm/swift-sdks" "$HOME/.config/swiftpm/swift-sdks"; do
-    [ -d "$root" ] || continue
+  for root in "${ARO_SWIFT_SDK:-}" "$HOME/.swiftpm/swift-sdks" "$HOME/Library/org.swift.swiftpm/swift-sdks" "$HOME/.config/swiftpm/swift-sdks"; do
+    [ -n "$root" ] && [ -d "$root" ] || continue
     SDK="$(find "$root" -maxdepth 6 -type d -path "*musl*.sdk/$ARCH" 2>/dev/null | sort | tail -1)"
     [ -n "$SDK" ] && break
   done
