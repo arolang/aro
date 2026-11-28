@@ -310,7 +310,8 @@ feature_set = "(" , feature_set_name , ":" , business_activity , ")" ,
 
 feature_set_name   = identifier_sequence ;
 business_activity  = identifier_sequence ;
-identifier_sequence = word , { word } ;
+identifier_sequence = header_word , { header_word } ;
+header_word         = word , { "-" , ( word | digits ) } ;
 word                = ? any lexeme of word shape, keywords included ? ;
 ```
 
@@ -326,6 +327,13 @@ A keyword's reserved meaning belongs where a statement can start, and no
 statement can start inside a header. The sequence ends at `:` or `)`, which are
 punctuation rather than words; a literal is not a word either, so `(Demo 42:
 Activity)` remains an error rather than being absorbed into the name.
+
+After a hyphen, though, an unsigned integer continues the word:
+`(double-test-2: Demo Test)` and `(step-1-of-3: Onboarding)` are headers
+named `double-test-2` and `step-1-of-3`. The lexer still reads that `2` as a
+number — after a word, `-` is the binary operator, which is what keeps
+`<a>-2` a subtraction in a statement — and the header joins it back, since
+nothing but the rest of the name can follow a hyphen there (GitLab #952).
 
 This matters beyond convenience, because a header that fails to parse takes its
 whole feature set with it — an application whose entry point is spelled

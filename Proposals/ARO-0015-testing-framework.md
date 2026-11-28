@@ -92,6 +92,22 @@ When the <result> from the <feature-set-name>.
 - Binds result to the specified variable
 - Passes all current context variables to the feature set
 
+**Calling a user-defined action directly.** A test may also call an ARO-0081
+action the way any other feature set does, without `When`:
+
+```aro
+(doubles a value: Demo Test) {
+    Given the <n> with 21.
+    Application.DoubleValue the <r> from <n>.
+    Extract the <doubled> from the <r: doubled>.
+    Then the <doubled> with 42.
+}
+```
+
+`aro test` registers every `Application.<Name>` verb before the first test
+runs, exactly as `aro run` does before `Application-Start`, so the call runs
+the action and binds its return value (GitLab #951).
+
 ### 2.3 Then Action
 
 Asserts that a value matches an expected result.
