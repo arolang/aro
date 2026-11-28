@@ -390,7 +390,7 @@ jobs:
             PKG_CONFIG_PATH="$PWD/Vendor/libgit2-musl/$ARCH/lib/pkgconfig" \
             PKG_CONFIG_LIBDIR="$PWD/Vendor/libgit2-musl/$ARCH/lib/pkgconfig" \
               swift build -c release --swift-sdk "$TRIPLE" --product ARORuntime \
-                -Xswiftc -function-sections -Xcc -ffunction-sections -Xcc -fdata-sections
+                -Xswiftc -Xfrontend -Xswiftc -function-sections -Xcc -ffunction-sections -Xcc -fdata-sections
             mkdir -p "aro-musl-dist/lib/aro/$TRIPLE"
             cp ".build/$TRIPLE/release/libARORuntime.a" "aro-musl-dist/lib/aro/$TRIPLE/"
             cp "Vendor/libgit2-musl/$ARCH/lib/libgit2.a" "aro-musl-dist/lib/aro/$TRIPLE/"

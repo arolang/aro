@@ -823,7 +823,7 @@ build:linux:
     - PREFIX="$PWD/Vendor/libgit2" ./Scripts/build-static-libgit2.sh
     - export PKG_CONFIG_PATH="$PWD/Vendor/libgit2/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     - swift build -c release --static-swift-stdlib
-    - swift build -c release --product ARORuntime -Xswiftc -function-sections -Xcc -ffunction-sections -Xcc -fdata-sections
+    - swift build -c release --product ARORuntime -Xswiftc -Xfrontend -Xswiftc -function-sections -Xcc -ffunction-sections -Xcc -fdata-sections
     - echo "== aro toolchain dynamic dependencies ==" && (ldd .build/release/aro | grep -v -E "linux-vdso|ld-linux" || true)
 
     # Verify CLI works
@@ -1095,7 +1095,7 @@ static:musl:
         PKG_CONFIG_PATH="$PWD/Vendor/libgit2-musl/$ARCH/lib/pkgconfig" \
         PKG_CONFIG_LIBDIR="$PWD/Vendor/libgit2-musl/$ARCH/lib/pkgconfig" \
           swift build -c release --swift-sdk "$TRIPLE" --product ARORuntime \
-            -Xswiftc -function-sections -Xcc -ffunction-sections -Xcc -fdata-sections
+            -Xswiftc -Xfrontend -Xswiftc -function-sections -Xcc -ffunction-sections -Xcc -fdata-sections
         mkdir -p "aro-musl-dist/lib/aro/$TRIPLE"
         cp ".build/$TRIPLE/release/libARORuntime.a" "aro-musl-dist/lib/aro/$TRIPLE/"
         cp "Vendor/libgit2-musl/$ARCH/lib/libgit2.a" "aro-musl-dist/lib/aro/$TRIPLE/"
