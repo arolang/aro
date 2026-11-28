@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the full ARO training pipeline from the command line.
 #
-# Executes Train/script/00_META_PIPELINE.ipynb headlessly via jupyter
+# Executes Train/notebooks/00_META_PIPELINE.ipynb headlessly via jupyter
 # nbconvert. The META_PIPELINE itself runs every numbered notebook
 # (01 → 24) in sequence, each in its own kernel, with live status output.
 #
@@ -18,6 +18,39 @@
 #                                        Cannot be combined with --from.
 #   Train/training.sh --no-stop        # keep going past failing notebooks
 #                                        (default: STOP_ON_FAILURE=True)
+#   Train/training.sh --fresh          # let 01_init wipe output/work even
+#                                        when later stages left output there,
+#                                        and forget every stage completion
+#                                        record (same as ARO_TRAIN_FRESH=1)
+#   Train/training.sh --force 11,15    # run these stages even when their
+#                                        completion record says nothing changed
+#   Train/training.sh --no-cache       # run every stage and generate every
+#                                        LLM call afresh (records and the
+#                                        generation cache are still written)
+#   Train/training.sh --rehearse       # every stage end to end on a tiny
+#                                        model, capped generation/training,
+#                                        under output/rehearsal/, no uploads
+#   Train/training.sh --proxy --data DIR --label NAME
+#                                      # data ablation instead of a run: train
+#                                        a small proxy on a sample of DIR and
+#                                        score it on the functional benchmark,
+#                                        ≤ 1 h (scripts/proxy_ablation.py)
+#   Train/training.sh --forge [--rounds N] [--tasks N] [--train-student] [--approve]
+#                                      # the self-improving loop (GitLab #946):
+#                                        `aro ask` attempts tasks, the toolchain
+#                                        judges, verified rows train a proxy
+#                                        (and with --train-student the 8B
+#                                        student, gated on the served path;
+#                                        --approve promotes). Runs the ARO
+#                                        application Train/scripts/forge;
+#                                        ARO_FORGE_ENGINE=python runs the same
+#                                        steps from Python. Every other flag
+#                                        (--k, --model, --max-tokens, …) goes to
+#                                        `python -m forge start --help`.
+#
+# A rerun skips (⏭️ cached) every stage whose code, config, environment and
+# declared inputs (lib/stage_graph.py) are unchanged since it last succeeded
+# and whose outputs are still there; see output/work/.stage_state/.
 #   Train/training.sh --no-execute     # generate the meta script but don't
 #                                        run it (smoke test the wiring without
 #                                        burning GPU time)
@@ -28,18 +61,20 @@
 # buffered inside nbconvert until the whole run ends.
 #
 # Outputs:
-#   Train/script/run/outputs/00_META_PIPELINE.gen.py           generated script
-#   Train/script/run/outputs/<NN>_*.ipynb                       per-step executed
+#   Train/logs/stages/00_META_PIPELINE.gen.py           generated script
+#   Train/logs/stages/<NN>_*.ipynb                       per-step executed
 #                                                                notebooks
-#   Train/script/run/outputs/<NN>_*.log                         per-step full logs
+#   Train/logs/stages/<NN>_*.log                         per-step full logs
 #   Per-notebook progress streams live to your terminal.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-NB_DIR="${SCRIPT_DIR}/script"
+NB_DIR="${SCRIPT_DIR}/notebooks"          # pipeline stages 00–27
+LIB_DIR="${SCRIPT_DIR}/lib"               # config + shared modules
+TOOLS_DIR="${SCRIPT_DIR}/scripts"         # standalone stages + helper CLIs
 META_NB="${NB_DIR}/00_META_PIPELINE.ipynb"
-OUT_DIR="${NB_DIR}/run/outputs"
+OUT_DIR="${SCRIPT_DIR}/logs/stages"
 
 if [[ ! -f "${META_NB}" ]]; then
   echo "error: META_PIPELINE not found at ${META_NB}" >&2
@@ -50,6 +85,8 @@ mkdir -p "${OUT_DIR}"
 
 # Parse our own flags before handing the remainder to nbconvert.
 EXECUTE=1
+PROXY=0
+FORGE=0
 SKIP=""
 FROM=""
 EXACT=""
@@ -77,6 +114,36 @@ while [[ $# -gt 0 ]]; do
       STOP_ON_FAILURE="False"
       shift
       ;;
+    --rehearse)
+      # paths.REHEARSAL: tiny teacher and student, capped tokens/iterations,
+      # its own output tree, PUBLISH_ALLOWED false. Always fresh, and the
+      # release gate grades the core suite, not the 1,000-task release one.
+      export ARO_TRAIN_REHEARSAL=1 ARO_TRAIN_FRESH=1 ARO_GATE_SUITE=core
+      unset HF_TOKEN
+      shift
+      ;;
+    --fresh)
+      export ARO_TRAIN_FRESH=1
+      shift
+      ;;
+    --force)
+      # Same "11" / "11_synthetic…" forms as --skip, comma-separated.
+      export ARO_TRAIN_FORCE="$2"
+      shift 2
+      ;;
+    --proxy)
+      PROXY=1
+      shift
+      ;;
+    --forge)
+      FORGE=1
+      shift
+      ;;
+    --no-cache)
+      export ARO_TRAIN_NO_CACHE=1
+      export ARO_TRAIN_GEN_CACHE=off
+      shift
+      ;;
     --no-execute)
       EXECUTE=0
       shift
@@ -87,7 +154,7 @@ while [[ $# -gt 0 ]]; do
       break
       ;;
     -h|--help)
-      sed -n '2,35p' "$0"
+      sed -n '2,68p' "$0"
       exit 0
       ;;
     *)
@@ -123,6 +190,56 @@ fi
 
 PYTHON="${VENV_DIR}/bin/python"
 
+# ── Which aro ────────────────────────────────────────────────────────────
+# Most stages shell out to a bare `aro`, and on a developer machine the first
+# one on PATH is the installed release — so the corpus, the gates and the
+# training pairs were checked against last month's language rather than this
+# checkout's. Resolve it once, the way aro_oracle.aro_bin() does (ARO_BIN, then
+# this repo's own build, then PATH), make it absolute (the sandbox runs stages
+# from a temp directory, where a relative path names nothing), and put its
+# directory first on PATH so every bare `aro` agrees.
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ -z "${ARO_BIN:-}" ]]; then
+  for candidate in "${REPO_ROOT}/.build/release/aro" "${REPO_ROOT}/.build/debug/aro"; do
+    if [[ -x "${candidate}" ]]; then ARO_BIN="${candidate}"; break; fi
+  done
+fi
+if [[ -z "${ARO_BIN:-}" ]]; then
+  ARO_BIN="$(command -v aro || true)"
+fi
+if [[ -z "${ARO_BIN}" || ! -x "${ARO_BIN}" ]]; then
+  echo "error: no aro binary — build one (make aro) or set ARO_BIN" >&2
+  exit 2
+fi
+ARO_BIN="$(cd "$(dirname "${ARO_BIN}")" && pwd)/$(basename "${ARO_BIN}")"
+export ARO_BIN
+export PATH="$(dirname "${ARO_BIN}"):${PATH}"
+echo "==> aro: ${ARO_BIN} ($("${ARO_BIN}" --version 2>/dev/null | head -1))"
+
+# `aro ask` runs the model on the GPU through MLX, which needs its compiled
+# Metal shaders beside the binary. SwiftPM does not compile .metal files, so a
+# local build has none until tools/build-metallib.sh runs; without it every
+# served-path evaluation in stages 26/27 fails ("MLX Metal shader library not
+# found") hours into the run. Build it now, for a binary of this checkout.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  ARO_BIN_DIR="$(dirname "${ARO_BIN}")"
+  if [[ ! -f "${ARO_BIN_DIR}/mlx-swift_Cmlx.bundle/default.metallib" \
+        && ! -f "${ARO_BIN_DIR}/mlx.metallib" \
+        && ! -f "${ARO_BIN_DIR}/../share/aro/mlx.metallib" ]]; then
+    if [[ "${ARO_BIN_DIR}" == "${REPO_ROOT}/.build/"* ]]; then
+      echo "==> building MLX Metal shaders for ${ARO_BIN}"
+      MODE="$(basename "${ARO_BIN_DIR}")"
+      (cd "${REPO_ROOT}" && bash tools/build-metallib.sh "${MODE}" "${ARO_BIN_DIR}")
+    else
+      echo "warning: no mlx.metallib beside ${ARO_BIN}; aro ask cannot run a model" >&2
+    fi
+  fi
+fi
+
+# Every child process — the meta script, each stage kernel, the tools they
+# shell out to — imports the library by bare name (`import config`).
+export PYTHONPATH="${LIB_DIR}:${TOOLS_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+
 # Always upgrade pip first — old pips silently drop newer wheel formats
 # and confuse the error reporting later in the install.
 "${PYTHON}" -m pip install --quiet --upgrade pip >/dev/null 2>&1 || true
@@ -140,13 +257,48 @@ fi
 # Cannot calculate VJP with respect to indices" — after validation has already
 # run clean, which makes it look like a data problem. Re-apply the missing
 # stop_gradient to the freshly installed package. Idempotent, and a no-op once
-# upstream fixes it; see Train/tools/patch_mlx_lm.py.
-"${PYTHON}" "${SCRIPT_DIR}/tools/patch_mlx_lm.py"
+# upstream fixes it; see Train/scripts/patch_mlx_lm.py.
+"${PYTHON}" "${TOOLS_DIR}/patch_mlx_lm.py"
+
+# ── Proxy ablation (GitLab #945) ──────────────────────────────────────────
+# Not a pipeline run: no teacher, no preflight, no 60 GB prefetch. The rest of
+# the command line (--data, --label, --iters, --baseline, --compare, …) goes
+# to the script. `${A[@]+…}`: bash 3.2 (macOS) treats an empty array as unset.
+if [[ "${PROXY}" -eq 1 ]]; then
+  echo "==> proxy ablation (scripts/proxy_ablation.py)"
+  exec "${PYTHON}" -u "${TOOLS_DIR}/proxy_ablation.py" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+fi
+
+# ── The forge (GitLab #946) ───────────────────────────────────────────────
+# Not a pipeline run either: no preflight and no 60 GB prefetch, because the
+# rounds load only the candidate (and, with --teacher, the teacher) — the
+# steps that train (--train-student) and package (--approve) call this script
+# again with --exact 22 / --exact 27, and those runs do their own checks.
+# `--rounds` is the ARO application's; everything else is the round
+# configuration `python -m forge start` reads, passed after `--`.
+if [[ "${FORGE}" -eq 1 ]]; then
+  FORGE_ROUNDS=1
+  FORGE_ARGS=()
+  set -- ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --rounds) FORGE_ROUNDS="$2"; shift 2 ;;
+      *) FORGE_ARGS+=("$1"); shift ;;
+    esac
+  done
+  export ARO_FORGE_PYTHON="${PYTHON}"
+  if [[ "${ARO_FORGE_ENGINE:-aro}" == "python" ]]; then
+    echo "==> forge (python -m forge round): ${FORGE_ROUNDS} round(s)"
+    exec "${PYTHON}" -u -m forge round --rounds "${FORGE_ROUNDS}" ${FORGE_ARGS[@]+"${FORGE_ARGS[@]}"}
+  fi
+  echo "==> forge (aro run Train/scripts/forge): ${FORGE_ROUNDS} round(s)"
+  exec "${ARO_BIN}" run "${TOOLS_DIR}/forge" --rounds "${FORGE_ROUNDS}" -- ${FORGE_ARGS[@]+"${FORGE_ARGS[@]}"}
+fi
 
 # ── mlx preflight (GitLab #793) ───────────────────────────────────────────
 # LoRA on the 30B MoE teacher used to die inside its first validation pass
 # because the metallib mlx shipped had no float32 `steel_gather_mm_rhs_nax`
-# kernel (Train/ISSUE-MLX.md). The workaround was a source build of mlx with a
+# kernel (Train/docs/ISSUE-MLX.md). The workaround was a source build of mlx with a
 # one-line patch — which the `pip install --upgrade` just above was free to
 # replace, silently, with a wheel that would crash again hours later.
 #
@@ -160,13 +312,13 @@ fi
 if [[ "${ARO_TRAIN_SKIP_MLX_PREFLIGHT:-0}" != "1" ]]; then
   echo "==> mlx preflight"
   set +e
-  "${PYTHON}" "${NB_DIR}/mlx_preflight.py"
+  "${PYTHON}" "${TOOLS_DIR}/mlx_preflight.py"
   PREFLIGHT_STATUS=$?
   set -e
   if [[ ${PREFLIGHT_STATUS} -eq 1 ]]; then
     echo
     echo "Refusing to start: this mlx build cannot train the MoE teacher." >&2
-    echo "See ${SCRIPT_DIR}/ISSUE-MLX.md. Override with ARO_TRAIN_SKIP_MLX_PREFLIGHT=1." >&2
+    echo "See ${SCRIPT_DIR}/docs/ISSUE-MLX.md. Override with ARO_TRAIN_SKIP_MLX_PREFLIGHT=1." >&2
     exit 3
   fi
 fi
@@ -177,7 +329,7 @@ fi
 # slow 60 GB fetch is killed as a hang.
 if [[ "${ARO_TRAIN_SKIP_MODEL_PREFETCH:-0}" != "1" ]]; then
   echo "==> model prefetch"
-  if ! (cd "${NB_DIR}" && "${PYTHON}" model_prefetch.py); then
+  if ! (cd "${NB_DIR}" && "${PYTHON}" "${TOOLS_DIR}/model_prefetch.py"); then
     echo "Refusing to start: the model could not be downloaded." >&2
     echo "Re-run to resume, or set ARO_TRAIN_SKIP_MODEL_PREFETCH=1." >&2
     exit 4
@@ -210,7 +362,7 @@ export KERNEL_NAME="${KERNEL_NAME:-aro-train}"
 # was invisible until the entire run finished — which looked like the pipeline
 # "just stopping". Converting the meta notebook to a script and running it with
 # `python -u` streams each line live. The CHILD notebooks are still executed
-# from inside the orchestrator, through script/nb_exec.py — which streams each
+# from inside the orchestrator, through lib/nb_exec.py — which streams each
 # cell's output the same way for the same reason, since the stall watchdog that
 # decides whether a stage is wedged has nothing but that log to read. Their full
 # output lands in ${OUT_DIR}/<NN>_*.log and their executed copies in ${OUT_DIR}.
@@ -224,6 +376,8 @@ echo "    logs:      ${OUT_DIR}/<NN>_*.log  (per child notebook)"
 echo "    from:      ${ARO_TRAIN_FROM:-(start)}"
 echo "    exact:     ${ARO_TRAIN_EXACT:-(all)}"
 echo "    skip:      ${ARO_TRAIN_SKIP:-(none)}"
+echo "    force:     ${ARO_TRAIN_FORCE:-(none)}"
+echo "    cache:     $([[ "${ARO_TRAIN_NO_CACHE:-0}" == "1" ]] && echo off || echo on)"
 echo "    stop-on-failure: ${ARO_TRAIN_STOP_ON_FAILURE:-True (default)}"
 echo "    kernel:    ${KERNEL_NAME}"
 echo
@@ -233,7 +387,7 @@ if [[ "${EXECUTE}" -eq 0 ]]; then
   exit 0
 fi
 
-# Run from the notebook directory (Train/script), NOT training.sh's own dir.
+# Run from the notebook directory (Train/notebooks), NOT training.sh's own dir.
 # The meta notebook derives SCRIPT_DIR/OUTPUT_DIR and the child-notebook paths
 # from `Path('.')`, i.e. the process cwd. `nbconvert --execute` used to set the
 # kernel cwd to the notebook's directory for us; running as a script we must cd
@@ -245,10 +399,10 @@ META_STATUS=$?
 
 # Post-training PDF report: a management summary, the charts that best describe
 # training quality (each explained by the local Qwen model), and a conclusion,
-# saved to Train/Reports/. Best-effort — never fails the run.
+# saved to Train/logs/reports/. Best-effort — never fails the run.
 echo
-echo "==> Generating post-training report (Train/Reports/)"
-"${PYTHON}" "${NB_DIR}/generate_training_report.py" \
+echo "==> Generating post-training report (Train/logs/reports/)"
+"${PYTHON}" "${TOOLS_DIR}/generate_training_report.py" \
   || echo "  (report generation skipped/failed — see output above)"
 
 exit ${META_STATUS}

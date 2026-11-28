@@ -61,6 +61,44 @@ public enum ToolScope {
         return (attached, withheld)
     }
 
+    // MARK: - Relevance (GitLab #937)
+
+    /// Tools that only one kind of request can use, and the words that make
+    /// a request that kind.
+    ///
+    /// Every attached tool is a schema in the first turn, and the first turn
+    /// was ~6–7k tokens before the user had said anything: most of the cold
+    /// prefill and about 85 % of an 8 192-token window. A question about ARO
+    /// does not need `write_openapi`'s schema; a request to scaffold a plugin
+    /// says "plugin". These are the tools whose use a request names — every
+    /// other tool is always attached, because "when in doubt, attach" still
+    /// holds for anything a model might need without being told.
+    static let namedByRequest: [String: [String]] = [
+        "create_plugin": ["plugin"],
+        "write_openapi": ["openapi", "contract", "endpoint", "route", "http", "api", "swagger"],
+        "generate_docs": ["readme", "doc"],
+        "aro_mcp_aro_plugins": ["plugin"],
+        "aro_mcp_aro_examples": ["example"],
+        "aro_mcp_aro_qualifiers": ["qualifier"],
+        "aro_mcp_aro_graph_diff": ["diff", "graph", "revision", "branch", "commit", "merge"],
+    ]
+
+    /// The tools relevant to a conversation whose user turns are `requests`.
+    ///
+    /// Judged on every user turn so far, not just the latest: a tool, once
+    /// attached, stays attached for the conversation, so a follow-up ("now
+    /// write the README") keeps what it already had and the tools block at
+    /// the head of the prompt — which a prompt cache keys on — changes only
+    /// when a request genuinely asks for more.
+    public static func relevant(_ tools: [AskToolDescriptor],
+                                to requests: [String]) -> [AskToolDescriptor] {
+        let text = requests.joined(separator: "\n").lowercased()
+        return tools.filter { tool in
+            guard let words = namedByRequest[tool.name] else { return true }
+            return words.contains { text.contains($0) }
+        }
+    }
+
     /// The line the prompt gains when tools were withheld.
     ///
     /// Said rather than silent: a model that finds no way to write should

@@ -16,7 +16,7 @@ Branch: `train/data-quality` (from `main` @ 0f5625de)
 - **`Train/.gitignore` excludes `data/`, `models/`, `release/` and several
   generated `script/*.jsonl`** — so the corpus the issues quote is NOT in the
   repo. It lives only in the main checkout at
-  `/Users/kris/Projects/ARO/ARO-Lang/Train/data/`. Analysis reads from there;
+  `/Users/kris/Projects/ARO/ARO-Lang/Train/output/work/`. Analysis reads from there;
   fixes must land in committed code (scripts/tests/CI), not in the ignored data.
 
 ## Branch name deviation
@@ -27,7 +27,7 @@ origin, not merged into main). I did not touch it. My work is on
 
 ## #779 — stale catalogs (VERIFIED, numbers corrected)
 
-Measured `Train/script/aro_action_catalog.json` against `aro actions list
+Measured `Train/lib/aro_action_catalog.json` against `aro actions list
 --format json` (installed binary 0.12.0):
 
 | | committed | runtime |
@@ -47,7 +47,7 @@ an extra `with`; `store` has an extra `in`; `extract` wrongly owns `parse`
 ("Expected preposition, but got the keyword 'in'"). So the catalog was
 teaching a form the runtime rejects.
 
-**Fix:** new `Train/script/aro_oracle.py` (binary resolution honouring
+**Fix:** new `Train/lib/aro_oracle.py` (binary resolution honouring
 `ARO_BIN`, `aro_version()`, registry access, `check_block()`); all three
 extractors prefer `aro actions --format json` and keep the Swift scan as the
 fallback; all three gained `--check`; `config.build_verb_preposition_map()`
@@ -57,10 +57,10 @@ build:linux`, `ARO_BIN=aro-dist/aro`) runs the three `--check`s.
 
 Commands:
 ```
-python3 Train/script/extract_action_catalog.py    # 70 -> 71 actions
-python3 Train/script/extract_action_verbs.py      # 128 -> 130 verbs
-python3 Train/script/extract_qualifier_catalog.py # 33 -> 34 qualifiers
-python3 Train/script/extract_action_catalog.py --check   # passes
+python3 Train/lib/extract_action_catalog.py    # 70 -> 71 actions
+python3 Train/lib/extract_action_verbs.py      # 128 -> 130 verbs
+python3 Train/lib/extract_qualifier_catalog.py # 33 -> 34 qualifiers
+python3 Train/lib/extract_action_catalog.py --check   # passes
 ```
 
 ## #783 — nothing re-validates the corpus (VERIFIED; the central mechanism)
@@ -68,7 +68,7 @@ python3 Train/script/extract_action_catalog.py --check   # passes
 Confirmed: `_metadata.aro_lang_commit` is stamped at save, `data/04_validated/`
 is empty, and the validation notebook only runs inside a full pipeline run.
 
-Built `Train/script/revalidate_corpus.py` + `Train/script/aro_oracle.py`.
+Built `Train/lib/revalidate_corpus.py` + `Train/lib/aro_oracle.py`.
 Oracle design notes (probed against 0.12.0 by hand before writing):
 - `aro check <dir>` demands an Application-Start → useless for snippets.
 - `aro check --syntax -` takes fragments, feature-set bodies and whole
@@ -98,7 +98,7 @@ By notebook: NB00_git 456/3580 failing (87.3%), NB08 64/3228, NB04 57/1140,
 03_material 20/1065, 03_material_runner 17/178, NB00_fix 14/142, NB06 12/194,
 NB07 0/480.
 
-`Train/Material/curated.jsonl` (committed): 1069 pairs, 24 failing, 97.8%.
+`Train/data/corpus/material/curated.jsonl` (committed): 1069 pairs, 24 failing, 97.8%.
 
 CI: `train:tests` (test stage, python:3.12-slim, pytest) and `train:corpus`
 (integration stage, ARO_BIN from build:linux, `--fail-under 97`).
@@ -164,7 +164,7 @@ Servers are detected by shape (Keepalive / Listen / Start the <http-server> …)
 Fix: `config.infer_task_type()` (the guess moved out of the assembly notebook
 into testable code), `config.ensure_task_type()` called by both save paths and
 raising `MissingTaskType` (`ARO_TRAIN_REQUIRE_TASK_TYPE=0` to relax),
-`config.task_type_census()`, and `Train/script/backfill_task_types.py`.
+`config.task_type_census()`, and `Train/scripts/backfill_task_types.py`.
 
 Backfill result (run on a COPY at /tmp/claude-501/tt/kp.jsonl — see note
 below):
@@ -182,7 +182,7 @@ of the 116 were labelled — the key mis-labelling was that an answer shaped
 `## openapi.yaml` + `## main.aro` was filed as `code_generation`; inference
 now reads the answer's shape before the source tag.
 
-**Not written to the shared corpus.** `Train/data/` lives only in the main
+**Not written to the shared corpus.** `Train/output/work/` lives only in the main
 checkout and sibling training branches are running against it; rewriting a
 10 007-line file while another process appends would lose rows. The backfill
 was verified end to end on a copy. `--write` is the operator's one-off step.
@@ -210,7 +210,7 @@ byte-identical pairs**, which is a bigger problem than the 9× paraphrase.
 the corpus already on disk so a rerun cannot reintroduce anything):
 exact (instruction, output) once; `ARO_TRAIN_MAX_PER_INSTRUCTION` (3);
 `ARO_TRAIN_MAX_PER_OUTPUT` (3) — the output-side cap that did not exist.
-Plus `Train/script/dedup_corpus.py` for corpora that already exist.
+Plus `Train/scripts/dedup_corpus.py` for corpora that already exist.
 
 Before/after, `dedup_corpus.py` at caps 3/3:
 ```
@@ -244,7 +244,7 @@ deeper problem is the same one in a different place: every row carried its own
 `path@sha`, so `SOURCE_SOFT_CAP_SHARE = 0.30` saw three thousand sources of
 one row each and never fired on a source holding 36% of the corpus.
 
-**Fix:** `Train/script/33_git_diff_pairs.py` — the generator, in the
+**Fix:** `Train/scripts/33_git_diff_pairs.py` — the generator, in the
 repository. Whole files at both SHAs (`git show <sha>:<path>`), both run
 through `aro check`, pair kept only when the NEW side checks green, labelled
 `correction` when the old side failed and `code_transformation` otherwise, the
@@ -281,7 +281,7 @@ times, and the grammar is wrong too ("a EXPORT", "a OWN").
 **Fix:** `config.thinking_trace_is_templated()` / `validate_thinking_row()` —
 a gate that checks presence, the template fingerprint and the system prompt,
 which a 40-character threshold cannot — and
-`Train/script/34_thinking_pairs.py`, which builds traces by breaking a
+`Train/scripts/34_thinking_pairs.py`, which builds traces by breaking a
 validated program in one known way, asking the oracle, and writing the think
 block from the real diagnostic. Invented verbs are graded against the catalog
 rather than `aro check` (which accepts them) and the trace says so.
@@ -292,7 +292,7 @@ data/26_thinking/mlx/train.jsonl   2 348 rows,     0 usable (0.0%)
                                    2 348 no system prompt
                                    1 192 no <think>
                                    1 156 templated
-34_thinking_pairs.py over Train/Material/curated.jsonl
+34_thinking_pairs.py over Train/data/corpus/material/curated.jsonl
                                    1 007 rows, 1 007 usable (100%)
                                    categories: invalid_verb 382,
                                    missing_period 344, unknown_qualifier 162,
@@ -311,7 +311,7 @@ data/dpo/failure_pairs.jsonl     5 rows out of 2 685 recorded failures  ✓
                                issue's "no origin" applies to the raw file)
 ```
 
-**Fix:** `Train/script/35_preference_pairs.py`. Both sides are the same
+**Fix:** `Train/scripts/35_preference_pairs.py`. Both sides are the same
 program; the rejected one has exactly one thing wrong and carries the oracle's
 own complaint. Reuses 34's mutation table, so the two stages agree on what
 "one thing wrong" means. `--audit FILE` reports any preference file's length
@@ -331,15 +331,15 @@ training stage, which belongs to `train/training-eval`, not to data quality.
 
 ## #809 — the highest-weighted source predates the language (VERIFIED; dates corrected)
 
-Dates from git, not mtimes: the 191 `Train/Material/*.json` probe files are
+Dates from git, not mtimes: the 191 `Train/data/corpus/material/*.json` probe files are
 from **2026-05-23** (issue ✓); `curated.jsonl` was last expanded **2026-08-07**
 (issue said 2026-08-25).
 
-Confirmed the `Compare` claim precisely. `Train/release/aro_system_prompt.txt`
+Confirmed the `Compare` claim precisely. `Train/output/release/aro_system_prompt.txt`
 line 92 carries `Compare the <first-length> against the <second-length>.` —
 the two-operand form GitLab #469 made unrunnable. Current CLAUDE.md has the
 corrected form, so the shipped prompt is stale against its own source.
-`Train/Material/curated.jsonl` also carried a Q&A row asserting "The Compare
+`Train/data/corpus/material/curated.jsonl` also carried a Q&A row asserting "The Compare
 action currently mis-binds its operand and is unusable" — advice that was true
 before #469 and now steers the model away from a working action.
 
@@ -349,7 +349,7 @@ keyword* (Sources/AROParser/Lexer.swift), and Examples/Conditionals runs on
 that exact line. Added `aro_oracle.LANGUAGE_KEYWORDS` from the lexer's own
 table; the corpus's unknown-verb count drops 172 → 164 as a result.
 
-**Repairs to `Train/Material/curated.jsonl` + `Train/tools/curate_material.py`**
+**Repairs to `Train/data/corpus/material/curated.jsonl` + `Train/scripts/curate_material.py`**
 (every replacement probed against the binary first):
 | was | now | why |
 |---|---|---|
@@ -365,7 +365,7 @@ table; the corpus's unknown-verb count drops 172 → 164 as a result.
 | the "Compare is unusable" Q&A row | the #469 form, verified green | |
 
 ```
-Train/Material/curated.jsonl   before: 1069 pairs, 24 failing, 97.75%
+Train/data/corpus/material/curated.jsonl   before: 1069 pairs, 24 failing, 97.75%
                                after : 1069 pairs,  0 failing, 100.0%
                                with --run: 2 fail, both environmental
                                (a git branch that does not exist, a CLI
@@ -396,5 +396,5 @@ f1e86685  train: put the git-history miner in the repository, and make it check 
 aa3f5189  train: re-validate the corpus against the binary that will judge it (#783)
 f21917f5  train: generate the action catalogs from the binary, not from a source scan (#779)
 ```
-`python3 -m pytest Train/script/tests -q` → 260 passed (81 new).
+`python3 -m pytest Train/lib/tests -q` → 260 passed (81 new).
 Diff: 29 files, +5 119 / -280, all inside Train/ plus 3 CI jobs.

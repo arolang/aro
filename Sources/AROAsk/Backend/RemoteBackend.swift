@@ -21,10 +21,17 @@ public actor RemoteBackend: LMBackend {
     private var lastUsage: LMUsage?
 
     public func chat(request: LMChatRequest) async throws -> LMChatResponse.Choice.Message {
-        let (message, usage) = try await client.chatWithUsage(request)
+        let started = Date()
+        let (message, usage, timings) = try await client.chatWithTimings(request)
         lastUsage = usage
+        lastTelemetry = .fromServer(backend: name, model: modelIdentifier, revision: nil,
+                                    usage: usage, timings: timings,
+                                    totalSeconds: Date().timeIntervalSince(started))
         return message
     }
 
+    private var lastTelemetry: LMRoundTelemetry?
+
     public func usageOfLastChat() async -> LMUsage? { lastUsage }
+    public func telemetryOfLastChat() async -> LMRoundTelemetry? { lastTelemetry }
 }

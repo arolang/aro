@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate (or verify) the training pipeline's stage table from the pipeline.
 
-`Train/script/00_META_PIPELINE.ipynb` owns the stage list: its `NOTEBOOKS`
+`Train/notebooks/00_META_PIPELINE.ipynb` owns the stage list: its `NOTEBOOKS`
 constant is what actually runs, in the order it actually runs. Everything else
 kept a copy, and every copy was wrong in a different way (GitLab #802):
 
@@ -22,7 +22,7 @@ Three things are verified, because a generated table alone would not have
 caught any of the above:
 
   1. every stage in `NOTEBOOKS` has a notebook file, and every numbered
-     notebook under `Train/script/` is in `NOTEBOOKS` — a renumber that adds or
+     notebook under `Train/notebooks/` is in `NOTEBOOKS` — a renumber that adds or
      drops a file fails here rather than silently running less;
   2. each notebook's own first markdown heading carries its filename's number;
   3. the generated blocks in the README and the book appendix are current.
@@ -39,8 +39,9 @@ import re
 import sys
 from pathlib import Path
 
-META = Path("Train/script/00_META_PIPELINE.ipynb")
-SCRIPT_DIR = Path("Train/script")
+META = Path("Train/notebooks/00_META_PIPELINE.ipynb")
+NOTEBOOK_DIR = Path("Train/notebooks")   # notebook stages
+SCRIPT_DIR = Path("Train/scripts")      # script stages (stage_runner runs <name>.py)
 README = Path("Train/README.md")
 APPENDIX = Path("Book/AROByHallucination/AppendixA-TrainingPipeline.md")
 
@@ -73,7 +74,7 @@ def check_inventory(rows: list[tuple[str, str, str]]) -> list[str]:
     listed = {name for _num, name, _desc in rows}
 
     for num, name, _desc in rows:
-        notebook = SCRIPT_DIR / f"{name}.ipynb"
+        notebook = NOTEBOOK_DIR / f"{name}.ipynb"
         script = SCRIPT_DIR / f"{name}.py"
         if not notebook.is_file() and not script.is_file():
             problems.append(f"stage {num} runs {name}, and neither "
@@ -92,7 +93,7 @@ def check_inventory(rows: list[tuple[str, str, str]]) -> list[str]:
     # (28, 30, 31, 33, 34, 35) are standalone on purpose and are documented as
     # such; demanding they all join the pipeline would be a different decision
     # than this one.
-    for path in sorted(SCRIPT_DIR.glob("[0-9][0-9]_*.ipynb")):
+    for path in sorted(NOTEBOOK_DIR.glob("[0-9][0-9]_*.ipynb")):
         if path.stem != "00_META_PIPELINE" and path.stem not in listed:
             problems.append(f"{path.name} exists but the meta pipeline never runs it")
     return problems
@@ -113,7 +114,7 @@ def fix_headings(rows: list[tuple[str, str, str]], write: bool) -> list[str]:
     """Make each notebook's own heading carry its filename's number."""
     problems = []
     for num, name, _desc in rows:
-        path = SCRIPT_DIR / f"{name}.ipynb"
+        path = NOTEBOOK_DIR / f"{name}.ipynb"
         if not path.is_file():
             continue
         heading = notebook_heading(path)
@@ -157,7 +158,7 @@ def render(rows: list[tuple[str, str, str]]) -> str:
         "|---|-------|--------------|",
     ]
     for num, name, desc in rows:
-        suffix = "" if (SCRIPT_DIR / f"{name}.ipynb").is_file() else ".py"
+        suffix = "" if (NOTEBOOK_DIR / f"{name}.ipynb").is_file() else ".py"
         lines.append(f"| {num} | `{name}{suffix}` | {desc} |")
     lines += ["", END]
     return "\n".join(lines)

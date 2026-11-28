@@ -101,7 +101,7 @@ A few of these are worth a paragraph of their own.
 
 ## 3.5 Flags
 
-`aro ask` has seven flags, and you will probably only ever use two of them.
+`aro ask` has seven everyday flags, and you will probably only ever use two of them. The machine-facing ones — `--json`, `--batch`, `--max-tokens` and `--max-rounds`, for scripts that drive many turns — are described in ARO-0092.
 
 - **`--model <id>`** — override the default model. Only useful if you have trained your own variant.
 - **`--yes`** — auto-approve every shell tool call. Use this in scripts and in CI. Never use it when you are about to walk away from the terminal.

@@ -4,6 +4,7 @@
 // ============================================================
 
 import Foundation
+import Crypto
 
 /// Configuration for a single `aro ask` invocation.
 public struct AskSessionConfig: Sendable {
@@ -34,6 +35,23 @@ public struct AskSessionConfig: Sendable {
     /// `list_dir` round-trip. Off by default — enabled by editor embedders
     /// (SOLARO); the plain CLI keeps its existing prompt shape.
     public var injectProjectContext: Bool
+    /// Print the answer as it is generated (GitLab #935): the visible text
+    /// of each answer and retry, without `<think>` or `<tool_call>` spans.
+    /// The CLI turns it on for a terminal; embedders get the same text as
+    /// `AskEvent.textDelta`.
+    public var streamOutput: Bool = false
+    /// Generate on a running `aro ask --serve` for this model when there is
+    /// one (GitLab #936). The CLI sets it for one-shots unless
+    /// `--no-resident`; the REPL and embedders load the model themselves.
+    public var useResidentModel: Bool = false
+    /// Append one JSON line per generation to this file (GitLab #942).
+    /// `$ARO_ASK_TELEMETRY_LOG` does the same when this is nil.
+    public var telemetryLog: URL?
+    /// Ceiling on every generation of the turn, below the budget's own
+    /// (`--max-tokens`). A machine driving hundreds of turns — the training
+    /// loop's actor (GitLab #946) — needs a bounded run more than a complete
+    /// answer; nil leaves the budget to decide.
+    public var maxOutputTokens: Int?
 
     public init(
         workingDirectory: URL,
@@ -47,7 +65,9 @@ public struct AskSessionConfig: Sendable {
         readOnly: Bool = false,
         focusFile: URL? = nil,
         quiet: Bool = false,
-        injectProjectContext: Bool = false
+        injectProjectContext: Bool = false,
+        telemetryLog: URL? = nil,
+        streamOutput: Bool = false
     ) {
         self.workingDirectory = workingDirectory
         self.model = model
@@ -61,6 +81,8 @@ public struct AskSessionConfig: Sendable {
         self.focusFile = focusFile
         self.quiet = quiet
         self.injectProjectContext = injectProjectContext
+        self.telemetryLog = telemetryLog
+        self.streamOutput = streamOutput
     }
 }
 
@@ -74,6 +96,10 @@ public enum AskEvent: Sendable {
     /// (write_file, edit_file, write_openapi, generate_docs) touched,
     /// nil for read-only tools or failures.
     case toolCallFinished(name: String, output: String, failed: Bool, modifiedPath: String?)
+    /// Visible answer text as it is generated, when the session streams
+    /// (GitLab #935). The final answer `ask()` returns may differ: a retry or
+    /// a repair can replace what was streamed.
+    case textDelta(String)
 }
 
 /// Optional host hooks that let an embedder (SOLARO) route file writes for
@@ -126,6 +152,11 @@ public actor AskSession {
     /// (GitLab #878).
     private let tally = SessionTally()
     private var focusFile: URL?
+    /// The system prompt this session sends, resolved once (GitLab #920).
+    public let systemPrompt: String
+    /// Where it came from: an override file, a verified model bundle, or the
+    /// built-in training prompt.
+    public let systemPromptSource: String
     private var eventSink: (@Sendable (AskEvent) -> Void)?
     private var editorHooks: AskEditorHooks?
 
@@ -135,6 +166,10 @@ public actor AskSession {
     public init(config: AskSessionConfig, approver: (any ToolApprover)? = nil) {
         self.config = config
         self.focusFile = config.focusFile
+        let resolved = AskContext.resolveSystemPrompt(
+            model: config.model, workingDirectory: config.workingDirectory)
+        self.systemPrompt = resolved.text
+        self.systemPromptSource = resolved.source
         self.contextStore = ContextStore(workingDirectory: config.workingDirectory)
         self.registry = ToolRegistry()
         let indexURL = config.workingDirectory
@@ -168,20 +203,30 @@ public actor AskSession {
         async let vectorReady: Void = vectorStore.load()
         async let mcpReady: Void = (config.skipMCP ? () : startMCPBridges())
         async let resolvedEntry = modelManager.entry(for: config.model)
-        async let resolvedDir = modelManager.modelDirectory(for: config.model)
+        // The file for THIS platform's format: config.json for MLX, the .gguf
+        // for llama-server, which cannot open a config.json (GitLab #940).
+        async let resolvedFile = modelManager.primaryFileURL(for: config.model)
 
         try await vectorReady
         await mcpReady
         let entry = try await resolvedEntry
-        let dir = await resolvedDir
-        let modelFile = dir.appendingPathComponent(entry.primaryFile)
-        let selected = try await BackendFactory.detect(
-            modelIdentifier: config.model,
-            modelPath: modelFile
-        )
+        let modelFile = await resolvedFile
+        // A resident server already holds this model (GitLab #936): generate
+        // there instead of loading it again. Everything else stays here.
+        let selected: any LMBackend
+        if config.useResidentModel, let resident = ResidentModel.connect(model: config.model) {
+            selected = resident
+            if !config.quiet { TerminalUI.printStatus("using the resident model server") }
+        } else {
+            selected = try await BackendFactory.detect(
+                modelIdentifier: config.model,
+                modelPath: modelFile
+            )
+        }
+        self.contextLength = entry.contextLength ?? 8192
+        await selected.setContextWindow(contextLength)
         try await selected.start()
         self.backend = selected
-        self.contextLength = entry.contextLength ?? 8192
         await budget.setWindow(contextLength)
     }
 
@@ -218,7 +263,12 @@ public actor AskSession {
             let bridge = MCPClientBridge(command: server.command, args: server.args)
             do {
                 try await bridge.start()
-                let tools = try await bridge.listTools()
+                // An `aro mcp` tool that does what a built-in already does is
+                // a second schema for one capability, under a prefix the
+                // trained prompt tells the model never to use (GitLab #937).
+                let builtIns = Set(await registry.list().map(\.name))
+                let tools = MCPClientBridge.withoutDuplicates(
+                    try await bridge.listTools(), of: builtIns)
                 await registry.register(tools)
                 mcpBridges.append(bridge)
             } catch {
@@ -229,7 +279,34 @@ public actor AskSession {
 
     public func shutdown() async {
         if let b = backend { await b.stop() }
+        await shutdownTools()
+    }
+
+    /// Stop the MCP bridges and leave the backend running — for a backend
+    /// that outlives this session (`--json --batch`, GitLab #946).
+    public func shutdownTools() async {
         for bridge in mcpBridges { await bridge.stop() }
+        mcpBridges = []
+    }
+
+    /// Run against a backend that is already started, instead of resolving
+    /// one from the model manager. Used by tests, which drive the session
+    /// with a scripted backend, and by callers that own the backend's
+    /// lifetime themselves.
+    public func installBackend(_ backend: any LMBackend, contextLength: Int = 8192) async {
+        self.backend = backend
+        self.contextLength = contextLength
+        await backend.setContextWindow(contextLength)
+        await budget.setWindow(contextLength)
+    }
+
+    /// How a finished answer's ARO is validated. `aro check` in a subprocess
+    /// unless replaced — tests replace it with the in-process compiler so a
+    /// repair can be exercised without an `aro` binary on the PATH.
+    private var codeChecker: (@Sendable (String) -> (Bool, String))?
+
+    func setCodeChecker(_ checker: (@Sendable (String) -> (Bool, String))?) {
+        codeChecker = checker
     }
 
     // MARK: - Embedder hooks (focus file + progress events)
@@ -253,9 +330,140 @@ public actor AskSession {
         await tally.current()
     }
 
-    /// The tally as one line.
+    /// The tally as one line, and the latency totals as another (GitLab #942).
     public func statisticsSummary() async -> String {
-        await tally.summary()
+        await tally.summary() + "\n" + TelemetryTotals(rounds).summary
+    }
+
+    /// The backend this session generates on, once prepared — so a batch
+    /// can hand one loaded model to the next session (GitLab #946).
+    public func currentBackend() -> (backend: any LMBackend, contextLength: Int)? {
+        backend.map { ($0, contextLength) }
+    }
+
+    /// Every generation this session made, in order (GitLab #942).
+    public func telemetry() -> [LMRoundTelemetry] { rounds }
+
+    // MARK: - Measured generations (GitLab #942)
+
+    private var rounds: [LMRoundTelemetry] = []
+
+    // MARK: - The turn as data (GitLab #946)
+
+    private var turnMessages: [AskMessage] = []
+    /// The whole conversation at the snapshot, for rendering.
+    private var turnHistory: [AskMessage] = []
+    private var turnToolCalls: [AskToolCallRecord] = []
+    private var turnRepair: AskRepairRecord?
+
+    /// Record the turn's messages: from its user request to the end.
+    private func snapshotTurn(_ messages: [AskMessage], prompt: String) {
+        let start = messages.lastIndex { $0.role == "user" && $0.content == prompt } ?? 0
+        turnMessages = Array(messages[start...])
+        turnHistory = messages
+    }
+
+    /// Run one turn and return it as data, failure included — the machine
+    /// interface `aro ask --json` prints (GitLab #946).
+    public func askRecorded(_ prompt: String, events: [String] = []) async -> AskRunRecord {
+        let roundsBefore = rounds.count
+        var reply: String?
+        var failure: String?
+        do {
+            reply = try await ask(prompt)
+        } catch {
+            failure = "\(error)"
+        }
+        let telemetry = Array(rounds[roundsBefore...])
+        var rendered: String?
+        if let backend {
+            let tools = await toolScope(for: prompt).attached.map(\.toolDefinition)
+            let request = LMChatRequest(
+                model: config.model, messages: await requestMessages(from: turnHistory),
+                tools: tools.isEmpty ? nil : tools)
+            rendered = await backend.renderedPrompt(for: request, addGenerationPrompt: false)
+        }
+        let firstAnswer = turnRepair?.original
+            ?? turnMessages.last(where: { $0.role == "assistant" })?.content
+        let digest = SHA256.hash(data: Data(systemPrompt.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        let backendName = backend?.name ?? "none"
+        return AskRunRecord(
+            prompt: prompt, model: config.model, backend: backendName,
+            systemPrompt: AskPromptIdentity(source: systemPromptSource, sha256: digest,
+                                            hash: String(digest.prefix(16))),
+            reply: reply, firstAnswer: firstAnswer,
+            messages: turnMessages, toolCalls: turnToolCalls,
+            trajectory: turnToolCalls.map(AskTrajectoryStep.init),
+            selfRepair: turnRepair,
+            repairs: (turnRepair?.attempts ?? []).enumerated().map {
+                AskRepairStep(attempt: $0.offset + 1, diagnostic: $0.element.error,
+                              reply: $0.element.reply)
+            },
+            renderedTrajectory: rendered, events: events,
+            telemetry: AskRunTelemetry(backend: backendName, rounds: telemetry),
+            tally: await tally.current(), error: failure)
+    }
+    /// What the latest streamed generation showed (GitLab #935).
+    private var lastStreamed = ""
+
+    /// Whether `answer` is what the reader already watched stream in, so the
+    /// CLI need not print it again. A retry or a repair that changed it —
+    /// even by the whitespace normalisation — means it is printed whole.
+    public func answerWasStreamed(_ answer: String) -> Bool {
+        let shown = lastStreamed.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !shown.isEmpty && shown == answer.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    private var currentRound = 0
+    private lazy var telemetryLog = TelemetryLog.fromEnvironment(override: config.telemetryLog)
+
+    /// `backend.chat`, with what it cost recorded.
+    ///
+    /// The backend's own measurement where it has one (MLX times prefill and
+    /// decode itself; llama-server reports its timings), wall time and the
+    /// usage counts otherwise.
+    private func measuredChat(_ backend: any LMBackend, _ request: LMChatRequest,
+                              kind: String) async throws -> LMChatResponse.Choice.Message {
+        let started = Date()
+        // Answers and retries stream; repairs, summaries and /fix do not —
+        // their output is shown as a preview, or not at all (GitLab #935).
+        let streams = config.streamOutput && (kind == "answer" || kind.hasPrefix("retry"))
+        var printer: StreamPrinter?
+        if streams {
+            let quiet = config.quiet
+            let sink = eventSink
+            printer = StreamPrinter(started: started) { visible in
+                if !quiet { TerminalUI.printStreamed(visible) }
+                sink?(.textDelta(visible))
+            }
+        }
+        var onText: (@Sendable (String) -> Void)?
+        if let printer { onText = { @Sendable delta in printer.feed(delta) } }
+        let reply = try await backend.chat(request: request, onText: onText)
+        if let printer {
+            lastStreamed = printer.finish()
+            if !lastStreamed.isEmpty, !config.quiet { TerminalUI.printStreamed("\n") }
+        } else if kind == "answer" {
+            lastStreamed = ""
+        }
+        let wall = Date().timeIntervalSince(started)
+        var row: LMRoundTelemetry
+        if let measured = await backend.telemetryOfLastChat() {
+            row = measured
+        } else {
+            let usage = await backend.usageOfLastChat()
+            row = LMRoundTelemetry(backend: backend.name, model: backend.modelIdentifier,
+                                   promptTokens: usage?.promptTokens,
+                                   generatedTokens: usage?.completionTokens,
+                                   totalSeconds: wall)
+        }
+        row.kind = kind
+        row.round = kind.hasPrefix("fix") || kind == "summary" ? nil : currentRound
+        if let seen = printer?.secondsToFirstVisible { row.timeToFirstVisibleTokenSeconds = seen }
+        row.totalSeconds = wall
+        rounds.append(row)
+        telemetryLog?.append(row)
+        return reply
     }
 
     /// Receive status + tool-activity events while `ask()` runs. Used by
@@ -410,36 +618,89 @@ public actor AskSession {
     }
 
     /// Convert stored messages to request messages, inserting the transient
-    /// OPEN PROJECT and OPEN FILE context blocks right after the system prompt.
+    /// OPEN PROJECT and OPEN FILE context blocks before the latest user turn.
     private func requestMessages(from messages: [AskMessage]) async -> [LMChatRequest.Message] {
         var out = messages.map { $0.toRequestMessage() }
-        // Replace the prompt's tool list with the tools actually attached
-        // (GitLab #867). The stored system message keeps the shipped text —
-        // `.context` is a record of the conversation, not of what the harness
-        // did to it — and the substitution happens on the way out, once per
-        // request, so MCP tools that only exist at runtime are listed too.
-        if let first = out.first, first.role == "system", let text = first.content {
+        // The session's prompt, sent as it is (GitLab #920). Not the one
+        // frozen into `.context` when the conversation began — an old
+        // conversation would otherwise be served whatever prompt was current
+        // then — and nothing is appended to it: the model is trained on this
+        // exact string, and the template's own tools block is the true list
+        // of what is attached (#867's guarantee, without a second list in
+        // the system prompt).
+        if let first = out.first, first.role == "system" {
             let scope = ToolScope.apply(
                 to: await registry.list(),
                 situation: ToolScope.Situation(readOnly: config.readOnly))
-            var prompt = ToolPromptCatalogue.substituted(into: text, tools: scope.attached)
+            // A prompt in the older layout, with an AVAILABLE TOOLS section,
+            // still has that section rewritten to the tools attached.
+            out[0].content = ToolPromptCatalogue.hasSection(systemPrompt)
+                ? ToolPromptCatalogue.substituted(into: systemPrompt, tools: scope.attached)
+                : systemPrompt
             // A model that finds no way to write should know it is a policy,
             // so it answers with what to change rather than hunting for a
-            // tool that is not there (#875).
+            // tool that is not there (#875). A message of its own, so the
+            // trained prompt above stays byte-identical.
             if let notice = ToolScope.withheldNotice(scope.withheld) {
-                prompt += "\n\n" + notice + "\n"
+                out.insert(LMChatRequest.Message(role: "system", content: notice), at: 1)
             }
-            out[0].content = prompt
         }
         var context: [LMChatRequest.Message] = []
         if config.injectProjectContext, let project = projectContextMessage() {
             context.append(project)
         }
         if let focus = await focusFileMessage() { context.append(focus) }
+        // After the stable history, not at its head (GitLab #934): a prompt
+        // cache reuses the longest unchanged prefix, so a block that changes
+        // whenever the user edits a file belongs as late as it can go. Just
+        // before the latest user turn, it stays put across that turn's tool
+        // rounds; at index 1 it invalidated the whole history on every edit.
         if !context.isEmpty {
-            out.insert(contentsOf: context, at: out.isEmpty ? 0 : 1)
+            let at = out.lastIndex(where: { $0.role == "user" }) ?? out.count
+            out.insert(contentsOf: context, at: max(at, out.isEmpty ? 0 : 1))
         }
         return out
+    }
+
+    /// The tools a request for `prompt` is given, and the names withheld.
+    /// One function so `ask` and `firstRequest` cannot disagree.
+    ///
+    /// Two filters: the session's policy (`--read-only`, which the model is
+    /// told about), then relevance to what this conversation has asked for
+    /// (GitLab #937), which it is not — a tool nobody asked for is simply not
+    /// in this request's schema.
+    private func toolScope(for prompt: String) async -> (attached: [AskToolDescriptor], withheld: [String]) {
+        let policy = ToolScope.apply(
+            to: await registry.list(),
+            situation: ToolScope.Situation(readOnly: config.readOnly))
+        // Every user turn so far (a missing or unreadable `.context` is a
+        // conversation that starts here), plus this one.
+        let earlier = ((try? contextStore.load())?.messages ?? [])
+            .filter { $0.role == "user" }.compactMap(\.content)
+        let attached = ToolScope.relevant(policy.attached, to: earlier + [prompt])
+        return (attached, policy.withheld)
+    }
+
+    /// The first request `ask(prompt)` would send, built the same way and
+    /// sent nowhere. Nothing is persisted.
+    ///
+    /// `aro ask --dump-request` prints it, which is how the prompt the model
+    /// is actually served can be compared with the one it was trained on
+    /// (GitLab #920) and how the first-turn prefix is measured (GitLab #937)
+    /// without loading a model.
+    public func firstRequest(for prompt: String) async throws -> LMChatRequest {
+        var context = try contextStore.load() ?? AskContext(model: config.model)
+        context.messages.append(AskMessage(role: "user", content: prompt))
+        let tools = await toolScope(for: prompt).attached.map(\.toolDefinition)
+        return LMChatRequest(
+            model: config.model,
+            messages: await requestMessages(from: context.messages),
+            tools: tools.isEmpty ? nil : tools,
+            temperature: config.temperature,
+            stream: false,
+            topP: config.topP,
+            topK: config.topK
+        )
     }
 
     // MARK: - Chat loop (post-inference tool-calling middleware)
@@ -454,17 +715,28 @@ public actor AskSession {
         context.messages.append(AskMessage(role: "user", content: prompt))
         try contextStore.save(context)
 
+        // What this turn did, for `--json` (GitLab #946).
+        turnMessages = []
+        turnHistory = []
+        turnToolCalls = []
+        turnRepair = nil
+        var snapshotTaken = false
+        defer {
+            if !snapshotTaken { snapshotTurn(context.messages, prompt: prompt) }
+        }
+
         // Auto-compact: summarize old turns when context grows too large
         try await compactIfNeeded(&context)
 
         // Which of the registered tools this request is given (#875).
-        let allTools = await registry.list()
-        let scope = ToolScope.apply(
-            to: allTools, situation: ToolScope.Situation(readOnly: config.readOnly))
+        let scope = await toolScope(for: prompt)
         let tools = scope.attached.map(\.toolDefinition)
         if let notice = ToolScope.withheldNotice(scope.withheld) {
             emitStatus(notice)
         }
+        // The schemas ride along in every request; the budget prices them
+        // in from round one (GitLab #941).
+        await budget.setOverhead(characters: TokenBudget.toolCharacters(tools))
 
         // Per-tool failure tracking + session-wide failure ceiling.
         // A flaky or broken tool would otherwise drive the model into
@@ -493,6 +765,7 @@ public actor AskSession {
         let sessionFailureLimit = 20
 
         for round in 0..<config.maxToolCallRounds {
+            currentRound = round
             // Keep the conversation inside the window on EVERY round, not
             // once before the loop (GitLab #869). `compactIfNeeded` above
             // runs when the conversation is smallest; everything that
@@ -525,13 +798,6 @@ public actor AskSession {
                 }
             }
 
-            // What is left for the answer after the prompt (GitLab #869).
-            // nil means "even the floor does not fit" — the compaction above
-            // has already had its turn, so the honest thing is to let the
-            // backend's own default stand and let it say what it says.
-            let allowance = await budget.outputAllowance(
-                for: context.messages, requested: Self.requestedOutputTokens)
-
             // A lookup this turn owes and has not made (GitLab #873). Named
             // in `tool_choice`, which takes the third option away: the model
             // may not answer instead of calling it. Only a *confirmed*
@@ -552,18 +818,24 @@ public actor AskSession {
                 emitStatus("requiring \(forced.preferred) — \(forced.reason)")
             }
 
-            let request = LMChatRequest(
+            var request = LMChatRequest(
                 model: config.model,
                 messages: await requestMessages(from: context.messages),
                 tools: tools.isEmpty ? nil : tools,
                 temperature: config.temperature,
                 stream: false,
-                maxTokens: allowance,
                 topP: config.topP,
                 topK: config.topK,
                 forcedToolCall: forced?.preferred
             )
-            var reply = try await backend.chat(request: request)
+            // What is left for the answer after the prompt, counted on the
+            // request as it will be sent, tool schemas included (GitLab
+            // #869, #941). When not even the floor is left, the conversation
+            // is shrunk — tool results first, then a summary — and when that
+            // is not enough the request is refused with a reason. It is never
+            // sent without a ceiling.
+            request = try await fitToWindow(request, context: &context)
+            var reply = try await measuredChat(backend, request, kind: "answer")
 
             // What that request actually cost, from whoever counted it
             // (GitLab #870). The MLX backend counts exactly; an
@@ -571,7 +843,7 @@ public actor AskSession {
             // backend that does neither returns nil and the estimate stands.
             await budget.observe(
                 usage: await backend.usageOfLastChat(),
-                promptCharacters: TokenBudget.characters(in: context.messages))
+                promptCharacters: TokenBudget.characters(in: request))
 
             // Verbose mode: dump the raw model output (including `<think>`)
             // to stderr so the user can see what the model was reasoning
@@ -600,6 +872,9 @@ public actor AskSession {
             // followed by four good paragraphs is an answer with a preamble,
             // and regenerating it costs the reader the wait and gains
             // nothing (GitLab #872).
+            // The corrective retries below. A retry the window cannot take
+            // leaves the block with `break retries` (GitLab #941).
+            retries: do {
             if stripped.truncatedDuringThinking
                 && stripped.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && (reply.toolCalls ?? []).isEmpty
@@ -617,7 +892,7 @@ public actor AskSession {
                         )
                     }
                 }
-                let retryRequest = LMChatRequest(
+                let retryRequestUnsized = LMChatRequest(
                     model: config.model,
                     messages: await requestMessages(from: retryMessages),
                     tools: tools.isEmpty ? nil : tools,
@@ -626,7 +901,13 @@ public actor AskSession {
                     topP: config.topP,
                     topK: config.topK
                 )
-                let retryReply = try await backend.chat(request: retryRequest)
+                // A retry the window cannot take is skipped, not sent
+                // uncapped (GitLab #941); the reply in hand stands.
+                guard let retryRequest = await sized(retryRequestUnsized) else {
+                    emitStatus("context window is full — not retrying")
+                    break retries
+                }
+                let retryReply = try await measuredChat(backend, retryRequest, kind: "retry:no-think")
                 if Self.isVerbose, let raw = retryReply.content, !raw.isEmpty {
                     FileHandle.standardError.write(Data(
                         "\n=== model raw output (retry) ===\n\(raw)\n=== end raw ===\n\n".utf8
@@ -673,7 +954,7 @@ public actor AskSession {
                         content: "/no_think " + directivePrefix + base
                     )
                 }
-                let directiveRequest = LMChatRequest(
+                let directiveRequestUnsized = LMChatRequest(
                     model: config.model,
                     messages: await requestMessages(from: directiveMessages),
                     tools: tools.isEmpty ? nil : tools,
@@ -682,7 +963,13 @@ public actor AskSession {
                     topP: config.topP,
                     topK: config.topK
                 )
-                let directiveReply = try await backend.chat(request: directiveRequest)
+                // A retry the window cannot take is skipped, not sent
+                // uncapped (GitLab #941); the reply in hand stands.
+                guard let directiveRequest = await sized(directiveRequestUnsized) else {
+                    emitStatus("context window is full — not retrying")
+                    break retries
+                }
+                let directiveReply = try await measuredChat(backend, directiveRequest, kind: "retry:code-only")
                 if Self.isVerbose, let raw = directiveReply.content, !raw.isEmpty {
                     FileHandle.standardError.write(Data(
                         "\n=== model raw output (directive retry) ===\n\(raw)\n=== end raw ===\n\n".utf8
@@ -729,7 +1016,7 @@ public actor AskSession {
                     protocol so it actually executes, then use its result to answer.
                     """
                 ))
-                let nudgeRequest = LMChatRequest(
+                let nudgeRequestUnsized = LMChatRequest(
                     model: config.model,
                     messages: await requestMessages(from: nudgeMessages),
                     tools: tools.isEmpty ? nil : tools,
@@ -738,7 +1025,13 @@ public actor AskSession {
                     topP: config.topP,
                     topK: config.topK
                 )
-                let nudgeReply = try await backend.chat(request: nudgeRequest)
+                // A retry the window cannot take is skipped, not sent
+                // uncapped (GitLab #941); the reply in hand stands.
+                guard let nudgeRequest = await sized(nudgeRequestUnsized) else {
+                    emitStatus("context window is full — not retrying")
+                    break retries
+                }
+                let nudgeReply = try await measuredChat(backend, nudgeRequest, kind: "retry:tool-call-nudge")
                 if Self.isVerbose, let raw = nudgeReply.content, !raw.isEmpty {
                     FileHandle.standardError.write(Data(
                         "\n=== model raw output (tool-call nudge) ===\n\(raw)\n=== end raw ===\n\n".utf8
@@ -755,6 +1048,8 @@ public actor AskSession {
                     reply = nudgeReply
                     stripped = nudgeStripped
                 }
+            }
+
             }
 
             if stripped.truncatedDuringThinking {
@@ -854,6 +1149,10 @@ public actor AskSession {
                 }
 
                 let finalText = stripped.text
+                // The trajectory up to the first final answer; repair turns
+                // are recorded apart from it.
+                snapshotTurn(context.messages, prompt: prompt)
+                snapshotTaken = true
                 let validated = try await selfRepairIfNeeded(
                     text: finalText,
                     originalUserRequest: prompt,
@@ -922,6 +1221,10 @@ public actor AskSession {
                     toolConsecutiveFailures[name] = 0
                 }
                 toolCallsMade.append(name)
+                turnToolCalls.append(AskToolCallRecord(
+                    round: round, id: call.id, name: name,
+                    arguments: call.function.arguments,
+                    output: ToolResultEnvelope.visible(output), failed: failed))
                 await tally.record(toolCall: true, toolFailure: failed)
                 if ToolRequirement.wroteARO(tool: name, argumentsJSON: call.function.arguments) {
                     wroteAROFile = true
@@ -1107,7 +1410,7 @@ public actor AskSession {
     /// spaced comparisons (`count < 3`) are left untouched. Applied here
     /// rather than in a single backend so every backend — MLX, llama-server,
     /// remote, OpenAI — gets the same correction. Mirrors
-    /// `Train/script/config.py::_normalize_aro_whitespace`.
+    /// `Train/lib/config.py::_normalize_aro_whitespace`.
     private static let missingSpaceBeforeAngle: NSRegularExpression = {
         // Force-try is fine — the pattern is a compile-time literal.
         try! NSRegularExpression(pattern: #"(\w)<([A-Za-z])"#)
@@ -1134,6 +1437,7 @@ public actor AskSession {
 
     /// Run `aro check` on code. Returns (passed, errorMessage).
     private func runAroCheck(_ code: String) -> (Bool, String) {
+        if let codeChecker { return codeChecker(code) }
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         do {
@@ -1202,8 +1506,20 @@ public actor AskSession {
         }
 
         let combined = blocks.joined(separator: "\n\n")
-        let (passed, _) = runAroCheck(combined)
+        let (passed, originalError) = runAroCheck(combined)
         if passed { return text }
+
+        // The answer that failed, captured before anything is appended
+        // (GitLab #930). The repair turns below are appended after the
+        // original assistant message, so reading the "broken" side off the
+        // slice that starts here took the first *repair attempt* for the
+        // answer that failed, and a repair that worked first time — one
+        // assistant message, broken == fixed — was never logged at all.
+        let original = text
+        var repairedAfter: Int?
+        turnRepair = AskRepairRecord(original: original, originalError: originalError,
+                                     attempts: [], succeeded: false)
+        defer { turnRepair?.succeeded = repairedAfter != nil }
 
         let preRepairCount = context.messages.count
         let totalAttempts = Self.repairTempOffsets.count
@@ -1222,6 +1538,7 @@ public actor AskSession {
 
             if ok {
                 emitStatus("aro check passed (after \(attempt - 1) repair\(attempt == 2 ? "" : "s"))")
+                if attempt > 1 { repairedAfter = attempt - 1 }
                 break
             }
 
@@ -1278,7 +1595,7 @@ public actor AskSession {
             let temp = min(1.5, config.temperature + Self.repairTempOffsets[attempt - 1])
             await tally.recordRepair("aro-check")
 
-            let request = LMChatRequest(
+            let unsized = LMChatRequest(
                 model: config.model,
                 messages: await requestMessages(from: context.messages),
                 tools: tools.isEmpty ? nil : tools,
@@ -1287,8 +1604,13 @@ public actor AskSession {
                 topP: SamplingDefaults.aroCoding.topP,
                 topK: SamplingDefaults.aroCoding.topK
             )
-            let reply = try await backend.chat(request: request)
+            guard let request = await sized(unsized) else {
+                emitStatus("context window is full — returning the last output unrepaired")
+                break
+            }
+            let reply = try await measuredChat(backend, request, kind: "repair")
             let repairStripped = stripThinking(reply.content ?? "").text
+            turnRepair?.attempts.append(.init(error: error, reply: repairStripped))
             // Never overwrite currentText with empty content — if the
             // repair model goes into think-stall (`<think></think>` and
             // EOS), we still want to surface the prior best attempt
@@ -1308,12 +1630,17 @@ public actor AskSession {
             try contextStore.save(context)
         }
 
-        // Save repair conversation to .context.repairs.jsonl for training data.
-        // Each entry: the original broken output, the error, and the final fix.
-        let repairMessages = Array(context.messages[preRepairCount...])
-        if repairMessages.count > 1 {
-            saveRepairLog(repairMessages)
+        // Every repair that ended in code `aro check` accepts is a
+        // preference pair: the answer that failed, the diagnostic, the
+        // answer that passed (GitLab #930). A repair that gave up is not —
+        // its "fixed" side still fails, and the export would drop it.
+        if let attempts = repairedAfter,
+           let entry = Self.repairLogEntry(original: original, error: originalError,
+                                           fixed: currentText, attempts: attempts) {
+            saveRepairLog(entry)
         }
+
+        let repairMessages = Array(context.messages[preRepairCount...])
 
         // Collapse repair loop: remove intermediate repair turns from context,
         // keep only the final (corrected) assistant message.
@@ -1326,31 +1653,33 @@ public actor AskSession {
         return currentText
     }
 
-    /// Append a repair conversation to `.context.repairs.jsonl` for training.
-    /// Each line is a JSON object with the broken code, error, and fix — usable
-    /// as debugging training pairs and DPO negatives.
-    private func saveRepairLog(_ messages: [AskMessage]) {
-        let logURL = config.workingDirectory.appendingPathComponent(".context.repairs.jsonl")
-        let assistantMsgs = messages.filter { $0.role == "assistant" }
-        let userMsgs = messages.filter { $0.role == "user" }
-        guard let broken = assistantMsgs.first?.content,
-              let fixed = assistantMsgs.last?.content,
-              broken != fixed else { return }
+    /// The log line for one successful repair, or nil when there is no pair
+    /// to record — the two sides are the same answer, or one is empty.
+    ///
+    /// `original` is the answer the user was given first and `aro check`
+    /// rejected; `fixed` is the one that passed. `error` is the diagnostic
+    /// that rejected the original, which is what the export classifies by.
+    static func repairLogEntry(original: String, error: String,
+                               fixed: String, attempts: Int) -> RepairLogEntry? {
+        let broken = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        let repaired = fixed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !broken.isEmpty, !repaired.isEmpty, broken != repaired else { return nil }
+        return RepairLogEntry(
+            brokenOutput: original,
+            errorPrompt: error,
+            fixedOutput: fixed,
+            attempts: attempts,
+            timestamp: ISO8601DateFormatter().string(from: Date()))
+    }
 
-        // Extract the aro check error from the first repair prompt
-        let firstError = userMsgs.first?.content ?? ""
-
-        let entry: [String: Any] = [
-            "broken_output": broken,
-            "error_prompt": firstError,
-            "fixed_output": fixed,
-            "attempts": assistantMsgs.count,
-            "timestamp": ISO8601DateFormatter().string(from: Date()),
-        ]
-
+    /// Append one repair to `.context.repairs.jsonl`, the file
+    /// `aro ask --export-training` reads (GitLab #800).
+    private func saveRepairLog(_ entry: RepairLogEntry) {
+        let logURL = config.workingDirectory.appendingPathComponent(RepairLogExport.logFileName)
         do {
-            let data = try JSONSerialization.data(withJSONObject: entry)
-            let line = String(decoding: data, as: UTF8.self) + "\n"
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
+            let line = String(decoding: try encoder.encode(entry), as: UTF8.self) + "\n"
             if FileManager.default.fileExists(atPath: logURL.path) {
                 let handle = try FileHandle(forWritingTo: logURL)
                 handle.seekToEndOfFile()
@@ -1360,8 +1689,59 @@ public actor AskSession {
                 try Data(line.utf8).write(to: logURL)
             }
         } catch {
-            // Non-fatal — don't interrupt the user's session for a log write failure
+            // A repair log is training data the user may export later; failing
+            // to write it must not interrupt the session that produced it.
+            FileHandle.standardError.write(Data(
+                "[aro ask] Warning: could not append to \(logURL.path): \(error)\n".utf8))
         }
+    }
+
+    // MARK: - Fitting a request into the window (GitLab #941)
+
+    /// The request with its output ceiling set, or nil when the window
+    /// cannot take even the floor.
+    private func sized(_ request: LMChatRequest,
+                       requested: Int = AskSession.requestedOutputTokens) async -> LMChatRequest? {
+        let ceiling = config.maxOutputTokens.map { min($0, requested) } ?? requested
+        guard case .fits(let maxTokens) = await budget.allowance(
+            for: request, requested: request.maxTokens.map { min($0, ceiling) } ?? ceiling)
+        else { return nil }
+        var out = request
+        out.maxTokens = maxTokens
+        return out
+    }
+
+    /// The main request, made to fit: sized as it is, or after shrinking the
+    /// conversation, or refused with the numbers.
+    private func fitToWindow(_ request: LMChatRequest,
+                             context: inout AskContext) async throws -> LMChatRequest {
+        if let fitted = await sized(request) { return fitted }
+
+        // Cheap and lossless first: elide old tool results down to their
+        // provenance (#868) until the floor fits again.
+        let ratio = await budget.charsPerToken
+        let overhead = await budget.overheadCharacters
+        let target = contextLength - TokenBudget.safetyMargin - 512
+        let report = ToolResultCompactor.compactUntilFits(&context.messages, fits: { msgs in
+            TokenBudget.tokens(in: msgs, charsPerToken: ratio)
+                + Int(Double(overhead) / ratio) < target
+        })
+        if report.didAnything {
+            await tally.record(compacted: report.compacted)
+            emitStatus("context window is full — elided \(report.compacted) earlier tool result(s)")
+        }
+        var retry = request
+        retry.messages = await requestMessages(from: context.messages)
+        if let fitted = await sized(retry) { return fitted }
+
+        // Then the lossy step: summarise older turns.
+        try await compactIfNeeded(&context, force: true)
+        retry.messages = await requestMessages(from: context.messages)
+        if let fitted = await sized(retry) { return fitted }
+
+        throw AskSessionError.contextFull(
+            promptTokens: await budget.promptTokens(forCharacters: TokenBudget.characters(in: retry)),
+            window: contextLength)
     }
 
     // MARK: - Auto context compaction
@@ -1385,11 +1765,11 @@ public actor AskSession {
     /// When the conversation exceeds 70% of the context window, summarize
     /// older turns into a single message so the model stays sharp.
     /// Keeps: system prompt (index 0), summary, and the most recent turns.
-    private func compactIfNeeded(_ context: inout AskContext) async throws {
+    private func compactIfNeeded(_ context: inout AskContext, force: Bool = false) async throws {
         guard let backend = backend else { return }
         let tokens = await estimateTokens(context.messages)
         let threshold = contextLength * 70 / 100
-        guard tokens > threshold else { return }
+        guard force || tokens > threshold else { return }
 
         // Keep the system prompt and the last few messages (recent context).
         // Everything in between gets summarized.
@@ -1427,7 +1807,8 @@ public actor AskSession {
             topK: SamplingDefaults.aroCoding.topK
         )
 
-        let summaryReply = try await backend.chat(request: summaryRequest)
+        guard let sizedSummary = await sized(summaryRequest, requested: 1024) else { return }
+        let summaryReply = try await measuredChat(backend, sizedSummary, kind: "summary")
         let summary = summaryReply.content ?? "(summary unavailable)"
 
         emitStatus("Context compacted: \(toSummarize.count) messages → summary")
@@ -1615,7 +1996,7 @@ public actor AskSession {
             let request = LMChatRequest(
                 model: config.model,
                 messages: [
-                    LMChatRequest.Message(role: "system", content: AskContext.defaultSystemPrompt),
+                    LMChatRequest.Message(role: "system", content: systemPrompt),
                     LMChatRequest.Message(role: "user", content: handlerPrompt),
                 ],
                 tools: nil,
@@ -1625,7 +2006,8 @@ public actor AskSession {
                 topK: SamplingDefaults.aroCoding.topK
             )
 
-            guard let reply = try? await backend.chat(request: request),
+            guard let fitted = await sized(request),
+                  let reply = try? await measuredChat(backend, fitted, kind: "fix:handler"),
                   let handler = extractAroBlocks(reply.content ?? "").first?
                     .trimmingCharacters(in: .whitespacesAndNewlines),
                   !handler.isEmpty
@@ -1732,7 +2114,7 @@ public actor AskSession {
             let request = LMChatRequest(
                 model: config.model,
                 messages: [
-                    LMChatRequest.Message(role: "system", content: AskContext.defaultSystemPrompt),
+                    LMChatRequest.Message(role: "system", content: systemPrompt),
                     LMChatRequest.Message(role: "user", content: fixPrompt),
                 ],
                 tools: nil,
@@ -1747,7 +2129,13 @@ public actor AskSession {
                 topK: SamplingDefaults.aroCoding.topK
             )
 
-            let reply = try await backend.chat(request: request)
+            guard let fitted = await sized(request) else {
+                throw AskSessionError.contextFull(
+                    promptTokens: await budget.promptTokens(
+                        forCharacters: TokenBudget.characters(in: request)),
+                    window: contextLength)
+            }
+            let reply = try await measuredChat(backend, fitted, kind: "fix")
             let output = reply.content ?? ""
 
             // Parse fixed files from output
@@ -1804,11 +2192,12 @@ public actor AskSession {
                 }
 
                 // Save the repair pair for training
-                saveRepairLog([
-                    AskMessage(role: "assistant", content: originalSource),
-                    AskMessage(role: "user", content: "aro check \(initial.summary): \(lastError)"),
-                    AskMessage(role: "assistant", content: output),
-                ])
+                if let entry = Self.repairLogEntry(
+                    original: originalSource,
+                    error: "aro check \(initial.summary): \(String(error.prefix(4000)))",
+                    fixed: output, attempts: attempt) {
+                    saveRepairLog(entry)
+                }
 
                 let fixed = fixedFiles.keys.sorted().joined(separator: ", ")
                 let remaining = verify.isClean
@@ -2111,5 +2500,21 @@ extension AskMessage {
             toolCallId: toolCallId,
             toolCalls: toolCallsValue
         )
+    }
+}
+
+/// Failures of the session itself, as opposed to a backend's or a tool's.
+public enum AskSessionError: Error, CustomStringConvertible {
+    /// The prompt leaves no room for an answer, even after compaction
+    /// (GitLab #941).
+    case contextFull(promptTokens: Int, window: Int)
+
+    public var description: String {
+        switch self {
+        case .contextFull(let prompt, let window):
+            return "The conversation no longer fits the model's \(window)-token context window "
+                 + "(about \(prompt) tokens before the answer, even after compaction). "
+                 + "Start a new conversation with /clean, or ask with fewer files open."
+        }
     }
 }
