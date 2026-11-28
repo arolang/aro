@@ -74,23 +74,60 @@ struct StaticLinuxSDKTests {
         #expect(found.triple == triple)
     }
 
-    @Test("An installed artifact bundle is found")
+    @Test("An installed artifact bundle is found through its swift-sdk.json")
     func installedBundleFound() throws {
-        let triple = "x86_64-swift-linux-musl"
-        let bundle = "/home/u/.swiftpm/swift-sdks/swift-6.3.2-RELEASE_static-linux-0.0.1.artifactbundle"
+        // The real 0.1.0 layout: the sysroot is `musl-1.2.5.sdk/aarch64`,
+        // not a directory named after the triple, and only the manifest
+        // says so. Guessing the layout found nothing in a real bundle.
+        let triple = "aarch64-swift-linux-musl"
+        let bundle = "/home/u/.swiftpm/swift-sdks/swift-6.3.3-RELEASE_static-linux-0.1.0.artifactbundle"
+        let sdkDir = "\(bundle)/swift-6.3.3-RELEASE_static-linux-0.1.0/swift-linux-musl"
+        let manifest = """
+            {"schemaVersion":"4.0","targetTriples":{"aarch64-swift-linux-musl":{
+              "sdkRootPath":"musl-1.2.5.sdk/aarch64",
+              "swiftStaticResourcesPath":"musl-1.2.5.sdk/aarch64/usr/lib/swift_static"}}}
+            """
         let sdk = StaticLinuxSDK.locate(
             triple: triple,
             environment: ["HOME": "/home/u"],
             directoryExists: dirs(
                 "/home/u/.swiftpm/swift-sdks",
-                "\(bundle)/swift-linux-musl/\(triple)",
-                "\(bundle)/swift-linux-musl/\(triple)/usr/lib/swift_static/linux-static"),
+                "\(sdkDir)/musl-1.2.5.sdk/aarch64",
+                "\(sdkDir)/musl-1.2.5.sdk/aarch64/usr/lib/swift_static/linux-static"),
             contentsOfDirectory: { path in
-                path == "/home/u/.swiftpm/swift-sdks"
-                    ? ["swift-6.3.2-RELEASE_static-linux-0.0.1.artifactbundle"]
-                    : []
-            })
-        #expect(sdk != nil)
+                switch path {
+                case "/home/u/.swiftpm/swift-sdks":
+                    return ["swift-6.3.3-RELEASE_static-linux-0.1.0.artifactbundle"]
+                case bundle:
+                    return ["swift-6.3.3-RELEASE_static-linux-0.1.0", "info.json"]
+                default:
+                    return []
+                }
+            },
+            readFile: { $0 == "\(sdkDir)/swift-sdk.json" ? Data(manifest.utf8) : nil })
+        let found = try #require(sdk)
+        #expect(found.sysroot == "\(sdkDir)/musl-1.2.5.sdk/aarch64")
+        #expect(found.swiftrtObject.hasSuffix("/linux-static/aarch64/swiftrt.o"))
+        #expect(found.clangResourceDirectory.hasSuffix("/usr/lib/swift/clang"))
+    }
+
+    @Test("A bundle installed on macOS is found (cross builds, #615)")
+    func macOSInstallLocationSearched() {
+        let roots = StaticLinuxSDK.installedBundleRoots(
+            environment: ["HOME": "/Users/u"],
+            directoryExists: { $0 == "/Users/u/Library/org.swift.swiftpm/swift-sdks" },
+            contentsOfDirectory: { _ in ["swift-6.3.3-RELEASE_static-linux-0.1.0.artifactbundle"] })
+        #expect(roots == ["/Users/u/Library/org.swift.swiftpm/swift-sdks/swift-6.3.3-RELEASE_static-linux-0.1.0.artifactbundle"])
+    }
+
+    @Test("Arch-qualified targets name their own triple (#614)")
+    func archQualifiedTargets() {
+        #expect(BuildTarget(rawValue: "x86_64-linux-musl")?.triple == "x86_64-swift-linux-musl")
+        #expect(BuildTarget(rawValue: "aarch64-linux-musl")?.triple == "aarch64-swift-linux-musl")
+        #expect(BuildTarget(rawValue: "arm64-linux-musl") == .linuxMuslAarch64)
+        #expect(BuildTarget.linuxMuslX86_64.llvmTriple == "x86_64-unknown-linux-musl")
+        #expect(BuildTarget.native.llvmTriple == nil)
+        #expect(BuildTarget.linuxMuslX86_64.isMusl && BuildTarget.linuxMuslAarch64.isMusl)
     }
 
     @Test("A missing SDK returns nil rather than a guess")
@@ -156,16 +193,35 @@ struct StaticLinuxSDKTests {
         #expect(args.contains("-L/sdk/t/lib"))
     }
 
-    @Test("musl links no libdl")
-    func noLibdlUnderMusl() {
-        // musl has no separate libdl and naming it fails the link.
-        // Its absence is also why a fully-static binary cannot dlopen
-        // a plugin — see #459.
-        #expect(!StaticLinuxSDK.systemLibraries.contains("-ldl"))
+    @Test("musl links libc++, never libstdc++ (#457)")
+    func muslUsesLibcxx() {
+        // The SDK ships libc++ and no libstdc++; naming the latter failed
+        // the link.
+        #expect(StaticLinuxSDK.systemLibraries.contains("-lc++"))
+        #expect(!StaticLinuxSDK.systemLibraries.contains("-lstdc++"))
+    }
+
+    @Test("musl links full Foundation, not just FoundationEssentials (#622)")
+    func muslLinksFullFoundation() {
+        for name in ["Foundation", "FoundationNetworking", "FoundationEssentials", "_FoundationICU"] {
+            #expect(StaticLinuxSDK.swiftArchives.contains(name))
+        }
+        for flag in ["-lcurl", "-lssl", "-lcrypto"] {
+            #expect(StaticLinuxSDK.systemLibraries.contains(flag))
+        }
+    }
+
+    @Test("Only archives the SDK ships are offered, inside one group")
+    func libraryArgumentsFilteredAndGrouped() {
+        let sdk = StaticLinuxSDKPaths(sysroot: "/s", swiftStaticLibraryPath: "/s/lib/linux-static",
+                                      triple: "aarch64-swift-linux-musl")
+        let present: Set<String> = ["/s/lib/linux-static/libswiftCore.a", "/s/usr/lib/libz.a"]
+        let args = StaticLinuxSDK.libraryArguments(for: sdk, fileExists: { present.contains($0) })
+        #expect(args == ["-Wl,--start-group", "-lswiftCore", "-lz", "-Wl,--end-group"])
     }
 
     @Test("musl still links the C++ and zlib archives BoringSSL needs",
-          arguments: ["-lstdc++", "-lz", "-lpthread", "-lm"])
+          arguments: ["-lc++", "-lz", "-lpthread", "-lm"])
     func muslKeepsRequiredLibraries(flag: String) {
         #expect(StaticLinuxSDK.systemLibraries.contains(flag))
     }
@@ -192,5 +248,14 @@ struct StaticLinuxSDKTests {
 
         // `swift sdk install <url>` on its own is the form that fails.
         #expect(!command.contains("swift sdk install https://"))
+    }
+
+    @Test("The bundle name follows swift.org's own versioning",
+          arguments: [("6.1.3", "0.0.1"), ("6.2.3", "0.0.1"), ("6.2.4", "0.1.0"),
+                      ("6.3", "0.1.0"), ("6.3.2", "0.1.0"), ("6.4.1", "0.1.0")])
+    func bundleVersion(swift: String, bundle: String) {
+        #expect(StaticLinuxSDK.bundleVersion(swiftVersion: swift) == bundle)
+        #expect(StaticLinuxSDK.installCommand(swiftVersion: swift)
+            .contains("swift-\(swift)-RELEASE_static-linux-\(bundle).artifactbundle.tar.gz"))
     }
 }

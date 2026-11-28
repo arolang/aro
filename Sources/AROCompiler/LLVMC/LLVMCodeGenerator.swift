@@ -145,6 +145,10 @@ public final class LLVMCodeGenerator {
 
     // MARK: - Initialization
 
+    /// The triple to emit for, when it is not the host's — the musl
+    /// target (GitLab #606, #615). nil emits for the host, as always.
+    public var targetTriple: String?
+
     public init() {}
 
     // MARK: - Main Entry Point
@@ -259,6 +263,18 @@ public final class LLVMCodeGenerator {
     // MARK: - Module Setup
 
     private func setupModuleTarget() {
+        // An explicit target wins: a musl object carries the musl triple,
+        // never the host's gnu or darwin one (GitLab #606).
+        if let targetTriple {
+            // A cross triple whose target this process never initialised
+            // leaves the module unstamped; the emitter passes the same
+            // triple to `llc -mtriple` / `clang -target`, which decides the
+            // object either way.
+            if let target = try? Target(triple: targetTriple) {
+                ctx.module.target = target
+            }
+            return
+        }
         // Set target triple based on platform
         // The version comes from `MacOSDeploymentTarget`, not a literal: it
         // has to match the runtime archive this object is linked against, and

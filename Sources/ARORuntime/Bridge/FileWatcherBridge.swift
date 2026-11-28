@@ -324,7 +324,11 @@ public func aro_file_watcher_destroy(_ watcherPtr: UnsafeMutableRawPointer?) {
 // Linux Implementation using inotify
 // ============================================================
 
+#if canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 /// File watcher handle using inotify (Linux)
 final class FileWatcherHandle: @unchecked Sendable {

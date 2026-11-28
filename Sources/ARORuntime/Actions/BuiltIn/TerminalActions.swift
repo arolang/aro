@@ -3,11 +3,9 @@
 // ARO Runtime - Terminal Action Implementations (ARO-0052)
 // ============================================================
 
-#if canImport(FoundationEssentials)
-import FoundationEssentials
-#else
+// Full Foundation: `FileHandle` / `Thread` are not in FoundationEssentials,
+// and the Static Linux SDK links full Foundation statically (GitLab #622).
 import Foundation
-#endif
 import AROParser
 
 // MARK: - Prompt Action

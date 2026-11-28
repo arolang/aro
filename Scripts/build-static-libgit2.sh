@@ -33,6 +33,16 @@
 #
 # Usage:
 #   Scripts/build-static-libgit2.sh [--version 1.9.6] [--prefix Vendor/libgit2]
+#   Scripts/build-static-libgit2.sh --musl [--arch aarch64|x86_64] [--sdk <musl sysroot>] [--prefix …]
+#
+# --musl builds the archive `aro build --target linux-musl` links: the
+# same configuration, compiled by clang against the Swift Static Linux
+# SDK's musl sysroot instead of the host's glibc. Without --sdk the
+# sysroot is found under ~/.swiftpm/swift-sdks for the host CPU. The
+# default prefix is then Vendor/libgit2-musl/<arch>, so the glibc and
+# musl archives — and two architectures — never overwrite each other.
+# --arch cross-builds for the other CPU (GitLab #614, #615); it works on
+# macOS too, given clang and the SDK.
 #
 # Output: <prefix>/lib/libgit2.a, where the linker looks by default
 # (Libgit2Locator.vendoredRelativePath). Override the search with
@@ -42,6 +52,9 @@ set -euo pipefail
 
 VERSION=""
 PREFIX=""
+MUSL=0
+MUSL_SYSROOT=""
+MUSL_ARCH=""
 JOBS="$( (command -v nproc >/dev/null && nproc) || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
 while [ $# -gt 0 ]; do
@@ -49,13 +62,67 @@ while [ $# -gt 0 ]; do
     --version) VERSION="$2"; shift 2 ;;
     --prefix)  PREFIX="$2"; shift 2 ;;
     --jobs)    JOBS="$2"; shift 2 ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    --musl)    MUSL=1; shift ;;
+    --sdk)     MUSL_SYSROOT="$2"; shift 2 ;;
+    --arch)    MUSL_ARCH="$2"; shift 2 ;;
+    -h|--help) sed -n '2,46p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PREFIX="${PREFIX:-$REPO_ROOT/Vendor/libgit2}"
+if [ "$MUSL" = 1 ]; then
+  if [ -z "$MUSL_ARCH" ]; then
+    case "$(uname -m)" in
+      x86_64|amd64)  MUSL_ARCH=x86_64 ;;
+      aarch64|arm64) MUSL_ARCH=aarch64 ;;
+      *) echo "error: no Static Linux SDK architecture for $(uname -m); pass --arch" >&2; exit 1 ;;
+    esac
+  fi
+  case "$MUSL_ARCH" in arm64) MUSL_ARCH=aarch64 ;; amd64) MUSL_ARCH=x86_64 ;; esac
+  PREFIX="${PREFIX:-$REPO_ROOT/Vendor/libgit2-musl/$MUSL_ARCH}"
+else
+  PREFIX="${PREFIX:-$REPO_ROOT/Vendor/libgit2}"
+fi
+
+# The musl target: clang, pointed at the Static Linux SDK's sysroot. The
+# archive is linked into a `-static` executable by `aro build --target
+# linux-musl`, so it must be compiled against musl's headers — a glibc
+# archive references symbols (`__errno_location`'s glibc variants,
+# `fcntl64`, …) that musl does not define.
+CMAKE_CROSS=()
+if [ "$MUSL" = 1 ]; then
+  if [ -z "$MUSL_SYSROOT" ]; then
+    for root in "${ARO_SWIFT_SDK:-}" "$HOME/.swiftpm/swift-sdks" "$HOME/.config/swiftpm/swift-sdks" \
+                "$HOME/Library/org.swift.swiftpm/swift-sdks"; do
+      [ -n "$root" ] && [ -d "$root" ] || continue
+      found="$(find "$root" -maxdepth 6 -type d -path "*musl*.sdk/$MUSL_ARCH" 2>/dev/null | head -1)"
+      if [ -n "$found" ]; then MUSL_SYSROOT="$found"; break; fi
+    done
+  fi
+  [ -n "$MUSL_SYSROOT" ] && [ -d "$MUSL_SYSROOT/usr/include" ] || {
+    echo "error: no musl sysroot found — install the Swift Static Linux SDK, or pass --sdk" >&2
+    exit 1
+  }
+  command -v clang >/dev/null || { echo "error: --musl needs clang" >&2; exit 1; }
+  MUSL_FLAGS="--target=${MUSL_ARCH}-unknown-linux-musl --sysroot=$MUSL_SYSROOT"
+  echo "musl sysroot: $MUSL_SYSROOT"
+  CMAKE_CROSS=(
+    -DCMAKE_SYSTEM_NAME=Linux
+    -DCMAKE_SYSTEM_PROCESSOR="$MUSL_ARCH"
+    -DCMAKE_C_COMPILER=clang
+    -DCMAKE_C_FLAGS="$MUSL_FLAGS"
+    -DCMAKE_SYSROOT="$MUSL_SYSROOT"
+    -DCMAKE_FIND_ROOT_PATH="$MUSL_SYSROOT"
+    -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY
+    -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY
+    -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY
+    # Configure-time checks compile, they do not link: linking a test
+    # executable against the SDK would need its crt objects and a linker
+    # that knows the target, neither of which the archive itself needs.
+    -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
+  )
+fi
 
 # Pinned, not discovered (GitLab #611).
 #
@@ -127,6 +194,7 @@ esac
 
 echo "==> configuring (TLS: $TLS_BACKEND)"
 cmake -S "$SRC" -B "$SRC/build" \
+  ${CMAKE_CROSS[@]+"${CMAKE_CROSS[@]}"} \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \
   -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
@@ -163,5 +231,10 @@ fi
 echo
 echo "✅ $ARCHIVE ($(du -h "$ARCHIVE" | cut -f1))"
 echo
-echo "   aro build picks this up automatically from the repository root."
-echo "   Elsewhere: export ARO_LIBGIT2_STATIC=$ARCHIVE"
+if [ "$MUSL" = 1 ]; then
+  echo "   aro build --target linux-musl picks this up from the repository root."
+  echo "   Elsewhere: export ARO_LIBGIT2_STATIC_MUSL=$ARCHIVE"
+else
+  echo "   aro build picks this up automatically from the repository root."
+  echo "   Elsewhere: export ARO_LIBGIT2_STATIC=$ARCHIVE"
+fi

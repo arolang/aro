@@ -141,6 +141,8 @@ struct CompilationStrategy: Sendable {
 
         do {
             let codeGenerator = LLVMCodeGenerator()
+            // A musl object carries the musl triple (GitLab #606).
+            codeGenerator.targetTriple = request.buildTarget.llvmTriple
             llvmResult = try codeGenerator.generate(
                 program: request.mergedProgram,
                 openAPISpecJSON: request.openAPISpecJSON,
@@ -204,7 +206,8 @@ struct CompilationStrategy: Sendable {
         let optLevel: LLVMEmitter.OptimizationLevel = (effectiveOptimize || effectiveSize) ? .o2 : .none
 
         do {
-            try emitter.emitObject(irPath: request.llPath.path, to: request.objectPath, optimize: optLevel)
+            try emitter.emitObject(irPath: request.llPath.path, to: request.objectPath, optimize: optLevel,
+                                   targetTriple: request.buildTarget.llvmTriple)
             if request.verbose {
                 print("  Object file created")
             }
@@ -215,9 +218,28 @@ struct CompilationStrategy: Sendable {
         }
 
         // Find the ARORuntime library (contains C-callable bridge via @_cdecl)
-        guard let runtimeLibPath = findARORuntimeLibrary() else {
+        //
+        // `--target linux-musl` needs the runtime compiled for musl. The
+        // glibc archive would link against the SDK's libc and fail on
+        // glibc-only symbols — or link and misbehave — so it is never a
+        // fallback here.
+        let runtimeLibrary = request.buildTarget.isMusl
+            ? Self.findMuslRuntimeLibrary(triple: request.buildTarget.triple ?? "")
+            : Self.findARORuntimeLibrary()
+        guard let runtimeLibPath = runtimeLibrary else {
             AROLogger.error("Runtime library not found", subsystem: "build")
-            print("Error: ARORuntime library not found.")
+            if request.buildTarget.isMusl {
+                print("""
+                    Error: no musl build of the ARO runtime was found.
+
+                    --target linux-musl links libARORuntime.a compiled for musl. Build it with:
+                      swift build -c release --swift-sdk \(request.buildTarget.triple ?? "<arch>-swift-linux-musl") --product ARORuntime
+
+                    or point ARO_MUSL_LIB_PATH at one (an installed aro looks in lib/aro/\(request.buildTarget.triple ?? "<triple>")/).
+                    """)
+            } else {
+                print("Error: ARORuntime library not found.")
+            }
             throw ExitCode.failure
         }
 
@@ -337,6 +359,27 @@ struct CompilationStrategy: Sendable {
         }
         #endif
 
+        // macOS `--dynamic`: the same deployment unit as Linux's — the binary
+        // plus its non-system dylibs beside it, referenced through
+        // `@executable_path` (GitLab #603). Before signing, which must stay
+        // last.
+        #if os(macOS)
+        if effectiveLinkMode == .dynamicLink && !request.buildTarget.isMusl {
+            do {
+                let bundled = try MacOSDylibBundler.bundle(
+                    binary: request.binaryPath.path,
+                    into: request.binaryPath.deletingLastPathComponent().path,
+                    verbose: request.verbose)
+                if request.verbose {
+                    print("  \(bundled.count) dylib(s) bundled beside the binary: \(bundled.joined(separator: ", "))")
+                }
+            } catch {
+                print("Error: \(error)")
+                throw ExitCode.failure
+            }
+        }
+        #endif
+
         // Code signing (macOS only).
         //
         // This is the LAST step that touches the binary, and has to stay that
@@ -345,7 +388,7 @@ struct CompilationStrategy: Sendable {
         // the `--dynamic` bundling pass — invalidates it, and Gatekeeper
         // reports the result as damaged rather than unsigned (GitLab #617).
         #if os(macOS)
-        if let signIdentity = request.sign {
+        if let signIdentity = request.sign, !request.buildTarget.isMusl {
             if request.verbose {
                 print("Signing binary with identity: \(signIdentity)...")
             }
@@ -386,7 +429,7 @@ struct CompilationStrategy: Sendable {
     /// `ToolResolver` is the probe at the end (GitLab #733): the hand-rolled
     /// loop that followed used to classify each candidate as absolute or
     /// relative with a three-branch `if` whose last two branches were identical.
-    private func findARORuntimeLibrary() -> String? {
+    static func findARORuntimeLibrary() -> String? {
         let fm = FileManager.default
 
         // Environment variable override: ARO_LIB_PATH points directly to the library file
@@ -457,6 +500,34 @@ struct CompilationStrategy: Sendable {
 
         // Relative candidates (the `.build/…` development locations) resolve
         // against the working directory; absolute ones are taken as given.
+        return ToolResolver.firstExistingPath(searchPaths)
+    }
+
+    /// Locate `libARORuntime.a` compiled for musl (`--target linux-musl`).
+    ///
+    /// A separate search from `findARORuntimeLibrary`, never a fallback to
+    /// it: the two archives are for different C libraries, and handing the
+    /// glibc one to a musl link is the mistake this exists to prevent.
+    static func findMuslRuntimeLibrary(triple: String) -> String? {
+        let fm = FileManager.default
+        if let envPath = ProcessInfo.processInfo.environment["ARO_MUSL_LIB_PATH"],
+           !envPath.isEmpty, fm.fileExists(atPath: envPath) {
+            return envPath
+        }
+        let executableDir = URL(fileURLWithPath: CommandLine.arguments[0])
+            .resolvingSymlinksInPath().deletingLastPathComponent()
+        let prefix = executableDir.deletingLastPathComponent()
+        var searchPaths: [String] = [
+            // A release lays it out per triple, beside the libgit2 archive.
+            prefix.appendingPathComponent("lib/aro/\(triple)/libARORuntime.a").path,
+            executableDir.appendingPathComponent("lib/aro/\(triple)/libARORuntime.a").path,
+            executableDir.appendingPathComponent("\(triple)/libARORuntime.a").path,
+        ]
+        // A development tree: `swift build --swift-sdk <triple>`.
+        for config in ["release", "debug"] {
+            searchPaths.append(".build/\(triple)/\(config)/libARORuntime.a")
+            searchPaths.append(executableDir.appendingPathComponent("../../\(triple)/\(config)/libARORuntime.a").standardized.path)
+        }
         return ToolResolver.firstExistingPath(searchPaths)
     }
 

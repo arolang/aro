@@ -24,12 +24,25 @@ import Testing
 @Suite("Windows CRT selection (#461)")
 struct WindowsCRTTests {
 
-    @Test("--static links the static CRT")
-    func staticModeUsesStaticCRT() {
+    @Test("--static keeps the DLL CRT while the Swift runtime is DLL-only (#613)")
+    func staticModeKeepsDLLCRTWhileRuntimeIsDLL() {
+        // `/MT` in an .exe that loads `/MD` Swift DLLs is two CRTs and two
+        // heaps at run time. The static CRT is only correct once the Swift
+        // runtime itself links statically.
         let libs = WindowsCRT.libraries(linkMode: .staticLink)
-        #expect(libs.contains("-llibcmt"))
-        #expect(libs.contains("-llibucrt"))
-        #expect(libs.contains("-llibvcruntime"))
+        if WindowsCRT.requiresSwiftRuntimeDLLs {
+            #expect(libs == WindowsCRT.dynamicCRT)
+            #expect(WindowsCRT.staticUnsupportedReason != nil)
+        } else {
+            #expect(libs == WindowsCRT.staticCRT)
+        }
+    }
+
+    @Test("The static CRT list is the /MT set, for the day it applies")
+    func staticCRTListShape() {
+        #expect(WindowsCRT.staticCRT.contains("-llibcmt"))
+        #expect(WindowsCRT.staticCRT.contains("-llibucrt"))
+        #expect(WindowsCRT.staticCRT.contains("-llibvcruntime"))
     }
 
     @Test("--dynamic links the DLL CRT")

@@ -16,6 +16,8 @@ import Foundation
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 public enum DAPTCPListener {
@@ -80,5 +82,5 @@ public enum DAPTCPListener {
 #if canImport(Darwin)
 fileprivate let SOCK_STREAM_VALUE: Int32 = SOCK_STREAM
 #else
-fileprivate let SOCK_STREAM_VALUE: Int32 = Int32(SOCK_STREAM.rawValue)
+fileprivate let SOCK_STREAM_VALUE: Int32 = libcSockStream
 #endif

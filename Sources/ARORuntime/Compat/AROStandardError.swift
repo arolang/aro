@@ -75,7 +75,7 @@ public enum AROStandardError {
         #if canImport(Darwin)
         return Darwin.write(fd, buffer, count)
         #elseif canImport(Glibc)
-        return Glibc.write(fd, buffer, count)
+        return libcWrite(fd, buffer, count)
         #elseif canImport(Musl)
         return Musl.write(fd, buffer, count)
         #else

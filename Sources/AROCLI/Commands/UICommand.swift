@@ -10,6 +10,8 @@ import Foundation
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 /// Pure helpers for SOLARO launcher discovery — extracted so the resolution

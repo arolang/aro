@@ -44,23 +44,27 @@ func systemSend(_ fd: Int32, _ buf: UnsafeRawPointer!, _ len: Int, _ flags: Int3
 // SocketServer / DAPTCPListener / MetricsSocketServer (the C symbol there is
 // the `__socket_type` enum, not an Int32).
 let aroSockStreamType: Int32 = SOCK_STREAM
-#elseif canImport(Glibc)
+#elseif canImport(Glibc) || canImport(Musl)
+#if canImport(Glibc)
 import Glibc
+#else
+import Musl
+#endif
 
 // #313: widened from `private` to internal — shared with NativeHTTPServer in ServiceBridge.swift.
 @inline(__always)
 func systemClose(_ fd: Int32) -> Int32 {
-    Glibc.close(fd)
+    libcClose(fd)
 }
 
 @inline(__always)
 func systemSend(_ fd: Int32, _ buf: UnsafeRawPointer!, _ len: Int, _ flags: Int32) -> Int {
-    Glibc.send(fd, buf, len, flags)
+    libcSend(fd, buf, len, flags)
 }
 
 // #313: on Glibc SOCK_STREAM is the `__socket_type` enum; normalise to Int32.
 // See the Darwin branch above for why this must NOT be named `SOCK_STREAM`.
-let aroSockStreamType: Int32 = Int32(SOCK_STREAM.rawValue)
+let aroSockStreamType: Int32 = libcSockStream
 #endif
 
 /// Native TCP Socket Server using BSD sockets

@@ -284,7 +284,9 @@ public struct AskCommand: AsyncParsableCommand {
             guard !raw.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
             guard let line = try? JSONDecoder().decode(Line.self, from: Data(raw.utf8)) else {
                 print(#"{"error":"not a request: expected {\"prompt\": …}","schema":1}"#)
-                fflush(stdout)
+                // `fflush(nil)` flushes every output stream; naming the libc
+                // `stdout` global is a Swift 6 concurrency error on Linux.
+                fflush(nil)
                 continue
             }
             var config = base
@@ -311,7 +313,7 @@ public struct AskCommand: AsyncParsableCommand {
             // the batch's.
             await session.shutdownTools()
             print(String(decoding: try encoder.encode(record), as: UTF8.self))
-            fflush(stdout)
+            fflush(nil)
         }
     }
 

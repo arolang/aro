@@ -83,8 +83,12 @@ sub build_example {
 
     # --keep-intermediate preserves LLVM IR so CI can publish it for debugging.
     my ($in, $out, $err) = ('', '', '');
+    # ARO_BUILD_TARGET runs the compiled half against another link target —
+    # `linux-musl` puts every example through the fully static build
+    # (GitLab #454, #620) with the same expected output as the native one.
+    my @target = $ENV{ARO_BUILD_TARGET} ? ('--target', $ENV{ARO_BUILD_TARGET}) : ();
     my $handle = eval {
-        start([$aro_bin, 'build', $dir, '--keep-intermediate'],
+        start([$aro_bin, 'build', $dir, '--keep-intermediate', @target],
               \$in, \$out, \$err, timeout($timeout));
     };
 

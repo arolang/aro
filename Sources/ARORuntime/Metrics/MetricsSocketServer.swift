@@ -19,6 +19,8 @@ import Foundation
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 /// Wire DTO mirroring `MetricsSnapshot` with a stable, IDE-friendly
@@ -150,7 +152,7 @@ public final class MetricsSocketServer: @unchecked Sendable {
         // SHUT_RDWR is `Int`; on Darwin both are `Int32`. Use platform
         // shims so the same source compiles on both.
         #if canImport(Glibc)
-        let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+        let fd = socket(AF_UNIX, libcSockStream, 0)
         #else
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         #endif

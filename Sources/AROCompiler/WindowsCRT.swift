@@ -65,11 +65,30 @@ public enum WindowsCRT {
     ]
 
     /// The CRT libraries for a link mode.
+    ///
+    /// The DLL CRT in **both** modes while the Swift runtime is DLL-only
+    /// (GitLab #613). `swiftCore.dll` and its siblings are built `/MD`; an
+    /// `.exe` linked `/MT` that loads them carries two CRTs, two heaps and
+    /// two sets of stdio state — exactly the mixing the `staticCRT` comment
+    /// warns about, moved from link time to run time where it is harder to
+    /// see. The static CRT becomes the answer for `--static` on the day the
+    /// toolchain ships static Swift archives for Windows, which is when
+    /// `requiresSwiftRuntimeDLLs` turns false.
     public static func libraries(linkMode: CCompiler.LinkMode) -> [String] {
         switch linkMode {
-        case .staticLink:  return staticCRT
+        case .staticLink:  return requiresSwiftRuntimeDLLs ? dynamicCRT : staticCRT
         case .dynamicLink: return dynamicCRT
         }
+    }
+
+    /// Why `--static` cannot produce a self-contained `.exe`, or nil once
+    /// it can. The CLI reports it rather than linking something that
+    /// still needs the Swift runtime DLLs and calling it static.
+    public static var staticUnsupportedReason: String? {
+        guard requiresSwiftRuntimeDLLs else { return nil }
+        return "--static is not supported on Windows: the Swift toolchain ships its "
+            + "runtime only as DLLs (swiftCore.dll, …), so no .exe can be self-contained. "
+            + "Use --dynamic, which copies them beside the .exe."
     }
 
     /// Whether a `.exe` still needs the Swift runtime DLLs on PATH.

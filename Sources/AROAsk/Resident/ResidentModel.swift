@@ -26,6 +26,8 @@ import Foundation
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 /// The wire format: one JSON object per line.
@@ -175,13 +177,16 @@ public actor ResidentBackend: LMBackend {
         var wire = ResidentWire.Request(chat: request, window: window, stream: false)
         wire.op = .render
         wire.addGenerationPrompt = addGenerationPrompt
+        // A `let` copy for the thread: capturing the `var` is a Swift 6
+        // sendability error on Linux.
+        let request = wire
         let path = socketPath
         return await withCheckedContinuation { cont in
             Thread.detachNewThread {
                 guard let fd = UnixSocket.connect(path: path) else { return cont.resume(returning: nil) }
                 defer { close(fd) }
                 let reader = SocketLineReader(fd: fd)
-                guard (try? UnixSocket.writeJSON(fd, wire)) != nil,
+                guard (try? UnixSocket.writeJSON(fd, request)) != nil,
                       let line = try? reader.readLine(),
                       let reply = try? JSONDecoder().decode(ResidentWire.Response.self, from: line)
                 else { return cont.resume(returning: nil) }

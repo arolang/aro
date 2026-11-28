@@ -86,8 +86,8 @@ public actor TerminalService: Sendable {
         // fflush(nil) flushes all open output streams; avoids referencing the C global 'stdout'
         #if canImport(Darwin)
         Darwin.fflush(nil)
-        #elseif canImport(Glibc)
-        Glibc.fflush(nil)
+        #elseif canImport(Glibc) || canImport(Musl)
+        libcFlushAll()
         #endif
     }
 

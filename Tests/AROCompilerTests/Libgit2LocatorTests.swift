@@ -229,12 +229,14 @@ struct Libgit2LocatorTests {
         #expect(!args.contains { $0.contains("rpath") })
     }
 
-    @Test("The dynamic fallback still emits its rpath")
-    func dynamicLinkLineCarriesRpath() {
+    @Test("A dynamic link searches the host's directory but embeds no rpath into it (#602, #603)")
+    func dynamicLinkLineCarriesNoHostRpath() {
+        // The `--dynamic` unit is the binary plus what is bundled beside it;
+        // an rpath into /opt/homebrew/lib is a leak and a load-order surface.
         let args = Libgit2Locator.linkerArguments(
             for: .dynamicLibrary(searchPath: "/opt/homebrew/lib"))
         #expect(args.contains("-L/opt/homebrew/lib"))
-        #expect(args.contains("-Wl,-rpath,/opt/homebrew/lib"))
+        #expect(!args.contains { $0.contains("rpath") })
     }
 
     @Test("A dynamic fallback with nothing to point at emits nothing")

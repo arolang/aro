@@ -45,10 +45,11 @@ struct BuildCommand: AsyncParsableCommand {
     @Option(
         name: .long,
         help: """
-            Link target: 'native' (default) or 'linux-musl' for a fully static \
-            Linux binary via the Swift Static Linux SDK. --target linux-musl \
-            requires the SDK; the build fails with the install command rather \
-            than quietly producing a glibc-linked binary (GitLab #454).
+            Link target: 'native' (default), or a fully static Linux binary via \
+            the Swift Static Linux SDK: 'linux-musl' (this CPU), \
+            'x86_64-linux-musl' or 'aarch64-linux-musl'. Works from macOS too. \
+            Needs the SDK, a musl libARORuntime.a and libgit2.a, and ld.lld; \
+            `--check-toolchain` lists what is missing (GitLab #454, #615).
             """
     )
     // Spelled as a literal, not `BuildTarget.native.rawValue`: AROCompiler
@@ -58,6 +59,9 @@ struct BuildCommand: AsyncParsableCommand {
 
     @Flag(name: .shortAndLong, help: "Enable verbose logging")
     var verbose: Bool = false
+
+    @Flag(name: .customLong("check-toolchain"), help: "List the tools and archives a build for --target needs, where each was found, and how to get the missing ones; then exit (1 if a required piece is missing).")
+    var checkToolchain: Bool = false
 
     @Flag(name: .long, help: "Keep intermediate files (.ll, .o)")
     var keepIntermediate: Bool = false
@@ -97,17 +101,17 @@ struct BuildCommand: AsyncParsableCommand {
         let resolvedPath = URL(fileURLWithPath: path)
         let startTime = Date()
 
-        // Object files come out of LLVM configured for the host, so a
-        // musl link from macOS would emit Mach-O objects into an ELF
-        // link and fail somewhere unhelpful. Say the real thing here.
-        #if os(macOS)
-        if try resolveTarget().isMusl {
-            print("Error: --target linux-musl must be built on Linux.")
-            print("       The object files are produced for the host architecture and format;")
-            print("       cross-compiling them from macOS is not supported (GitLab #454).")
-            throw ExitCode.failure
+        #if !os(Windows)
+        if checkToolchain {
+            guard ToolchainCheck.run(target: try resolveTarget()) else { throw ExitCode.failure }
+            return
         }
         #endif
+
+        // `--target *-linux-musl` cross-builds from any host (GitLab #615):
+        // the object is emitted for the target triple and linked with lld
+        // against the Static Linux SDK, so nothing here depends on the host's
+        // object format.
 
         if verbose {
             AROLogger.setLevel(.debug)

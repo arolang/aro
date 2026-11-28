@@ -140,6 +140,46 @@ public enum Libgit2Locator {
         return .dynamicLibrary(searchPath: dynamicSearchPath(fileExists: fileExists))
     }
 
+    /// Environment override for the musl archive (`--target *-linux-musl`).
+    public static let muslOverrideEnvVar = "ARO_LIBGIT2_STATIC_MUSL"
+
+    /// The archive a musl link uses, or nil.
+    ///
+    /// There is no shared-library fallback here and no glibc fallback
+    /// either: a musl `-static` link can use neither, and a glibc archive
+    /// links against symbols musl does not define. The caller turns nil
+    /// into an error naming `Scripts/build-static-libgit2.sh --musl`.
+    public static func resolveMusl(
+        architecture: String,
+        searchRoots: [String] = [],
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> Libgit2Linkage? {
+        if let override = environment[muslOverrideEnvVar], !override.isEmpty, fileExists(override) {
+            return muslLinkage(forArchive: override)
+        }
+        let triple = "\(architecture)-swift-linux-musl"
+        var seen = Set<String>()
+        for root in searchRoots {
+            for relative in [
+                "Vendor/libgit2-musl/\(architecture)/lib/libgit2.a",   // build-static-libgit2.sh --musl
+                "../lib/aro/\(triple)/libgit2.a",                      // installed toolchain
+                "lib/aro/\(triple)/libgit2.a",
+            ] {
+                let path = URL(fileURLWithPath: "\(root)/\(relative)").standardized.path
+                guard seen.insert(path).inserted else { continue }
+                if fileExists(path) { return muslLinkage(forArchive: path) }
+            }
+        }
+        return nil
+    }
+
+    private static func muslLinkage(forArchive archive: String) -> Libgit2Linkage {
+        .staticArchive(
+            searchPath: URL(fileURLWithPath: archive).deletingLastPathComponent().path,
+            archive: archive, systemFrameworks: [], systemLibraries: [])
+    }
+
     /// Every archive path worth trying, in order, for the given roots.
     static func candidateArchives(searchRoots: [String]) -> [String] {
         var paths: [String] = []
@@ -273,7 +313,12 @@ public enum Libgit2Locator {
             return args
         case let .dynamicLibrary(searchPath):
             guard let searchPath else { return [] }
-            return ["-L\(searchPath)", "-Wl,-rpath,\(searchPath)"]
+            // No rpath into the host's library directory (GitLab #602): the
+            // `--dynamic` deployment unit is the binary plus the libraries
+            // bundled beside it — `$ORIGIN` on Linux, `@executable_path` on
+            // macOS (GitLab #603) — and an rpath into `/opt/homebrew/lib` is
+            // both a leak and a load-order surface.
+            return ["-L\(searchPath)"]
         }
     }
 }

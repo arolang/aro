@@ -989,25 +989,69 @@ static:deps:app:
   artifacts:
     when: always
     expire_in: 1 week
+    paths:
+      - Examples/HelloWorld/HelloWorld
     reports:
       metrics: binary-size.txt
 
 # =============================================================================
-# Fully static via musl (GitLab #454, #457, #458)
+# Fully static via musl (GitLab #454, #457, #458, #606, #614, #622)
 # =============================================================================
-# The epic's headline acceptance, checked the way it is written:
-# `ldd` prints "not a dynamic executable", and the binary runs on
-# alpine and debian:bookworm-slim with *nothing* installed.
+# The epic's headline acceptance, checked the way it is written: `ldd` prints
+# "not a dynamic executable", and the binary runs on alpine and
+# debian:bookworm-slim with *nothing* installed.
 #
-# This is the only place the musl path can be exercised — it needs a Linux
-# host and a ~2 GB SDK. It runs allow_failure until the Foundation removal
-# under it is complete (#452, #453): the SDK ships FoundationEssentials
-# archives, and the runtime still reaches for parts of full Foundation that
-# are not in them. Recording that beats not running it.
+# Two things this used to get wrong, both fixed:
+#
+# - It concluded swift.org had published no Static Linux SDK for 6.3. It had;
+#   the URL asked for bundle version 0.0.1, and every SDK since Swift 6.2.4 is
+#   0.1.0. The URL and its checksum now come from swift.org's own release
+#   index, so neither is guessed.
+# - It blamed the expected failure on the FoundationEssentials migration
+#   (#452, #453). The SDK ships full Foundation — Networking and XML, with
+#   static libcurl, libxml2, OpenSSL and zlib behind them (#622) — so what was
+#   actually missing was a musl build of the runtime archive and of libgit2
+#   (#606). Both are built here, from the same toolchain as the SDK.
+#
+# The aarch64 half is a cross build on this x86_64 runner (#614): the SDK
+# carries both architectures, and `aro build --target aarch64-linux-musl`
+# emits for the target triple. The result runs under qemu-user, which a fully
+# static binary needs nothing else for.
+.static-musl-setup: &static-musl-setup
+  - apt-get update -qq
+  - apt-get install -y -qq cmake pkg-config curl ca-certificates wget gnupg python3 libgit2-dev libzmq5 file >/dev/null
+  - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+  - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
+  - apt-get update -qq && apt-get install -y -qq libllvm20 llvm-20 >/dev/null
+  - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
+  # llc from LLVM 20; clang and ld.lld from the Swift toolchain, which is the
+  # release the SDK was built for.
+  - export PATH="$PATH:/usr/lib/llvm-20/bin"
+  - chmod +x Scripts/*.sh
+  - |
+    SWIFT_VER="$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9][0-9.]*\).*/\1/p' | head -1)"
+    read -r SDK_URL SDK_SUM < <(python3 - "$SWIFT_VER" <<'PY'
+    import json, sys, urllib.request
+    want = sys.argv[1]
+    for r in json.load(urllib.request.urlopen("https://www.swift.org/api/v1/install/releases.json")):
+        if r["name"] != want:
+            continue
+        for p in r["platforms"]:
+            if p.get("platform") == "static-sdk":
+                v = p["version"]
+                print(f"https://download.swift.org/swift-{want}-release/static-sdk/swift-{want}-RELEASE/"
+                      f"swift-{want}-RELEASE_static-linux-{v}.artifactbundle.tar.gz", p["checksum"])
+                sys.exit(0)
+    sys.exit(f"no Static Linux SDK listed for Swift {want}")
+    PY
+    )
+    echo "Swift ${SWIFT_VER}: ${SDK_URL}"
+    swift sdk install "$SDK_URL" --checksum "$SDK_SUM"
+    swift sdk list
+
 static:musl:
   stage: build
   image: swift:6.3-jammy
-  allow_failure: true
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == "main"
@@ -1015,77 +1059,54 @@ static:musl:
   needs:
     - job: build:linux
       artifacts: true
-  before_script:
-    # libgit2 and LLVM are runtime dependencies of the `aro` binary
-    # itself, not just of what it builds. Without them the toolchain
-    # cannot start: "error while loading shared libraries:
-    # libgit2.so.1.1". `integration:linux` installs the same set for the
-    # same reason.
-    - apt-get update -qq
-    # `libzmq5` belongs with the other three: `aro` links it for the
-    # Jupyter kernel's ZMQ transport, so without it the binary does not
-    # start — "error while loading shared libraries: libzmq.so.5" — and
-    # the job exits 127 before it has built anything. `static:deps:app`
-    # learned this in GitLab #610; this job was never given the fix.
-    - apt-get install -y -qq cmake libssl-dev curl ca-certificates wget gnupg libgit2-dev libzmq5 >/dev/null
-    - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-    - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
-    # llvm-20 and clang-20, not just libllvm20: `aro build` shells out to
-    # `llc` and links with clang, so the shared library alone gets as far
-    # as "llc not found. Please install LLVM".
-    - apt-get update -qq && apt-get install -y -qq libllvm20 llvm-20 clang-20 >/dev/null
-    - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
-    - export PATH="/usr/lib/llvm-20/bin:$PATH"
-    - chmod +x Scripts/build-static-libgit2.sh Scripts/check-dynamic-deps.sh
-    - ./Scripts/build-static-libgit2.sh
-    # Download first, then install from the local file. `swift sdk install`
-    # refuses a remote URL without `--checksum`, and the checksum is
-    # per-release: hard-coding one here means this job breaks silently on
-    # the next Swift bump. A local bundle needs no checksum.
-    #
-    # The version comes from the toolchain rather than being written out,
-    # because the two must match: a Static Linux SDK is the stdlib built
-    # for musl by *that* compiler, and pairing it with another one fails
-    # on the module format. The URL was pinned to 6.3.2 by hand and 404s —
-    # swift.org has published no Static Linux SDK for the 6.3 series at
-    # all (6.0.3, 6.1 and 6.2 are there; 6.3, 6.3.1 and 6.3.2 are not).
-    - |
-      SWIFT_VER="$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9][0-9.]*\).*/\1/p' | head -1)"
-      SDK_URL="https://download.swift.org/swift-${SWIFT_VER}-release/static-sdk/swift-${SWIFT_VER}-RELEASE/swift-${SWIFT_VER}-RELEASE_static-linux-0.0.1.artifactbundle.tar.gz"
-      echo "toolchain is Swift ${SWIFT_VER}; looking for its Static Linux SDK"
-      if wget -q -O /tmp/static-sdk.tar.gz "$SDK_URL"; then
-        swift sdk install /tmp/static-sdk.tar.gz || echo "SDK install failed — the build step will report it"
-      else
-        echo "no Static Linux SDK published for Swift ${SWIFT_VER} ($SDK_URL)"
-      fi
-      swift sdk list || true
+  before_script: *static-musl-setup
   script:
-    # No SDK, nothing to test. This is upstream — swift.org has not
-    # published a Static Linux SDK for this toolchain — so the job says
-    # so and stops, rather than failing for something no change to this
-    # repository can fix. The moment one is published the build runs and
-    # the gate is live again, which is why this is a skip rather than a
-    # deleted job (GitLab #454).
+    - mkdir -p aro-musl-dist/lib/aro
     - |
-      if ! swift sdk list 2>/dev/null | grep -q 'static-linux'; then
-        echo "SKIP: no Static Linux SDK for this toolchain — see the note above."
-        exit 0
-      fi
-      ./aro-dist/aro build Examples/HelloWorld --target linux-musl
-      ./Scripts/check-dynamic-deps.sh Examples/HelloWorld/HelloWorld --platform linux --profile static
+      for ARCH in x86_64 aarch64; do
+        TRIPLE="${ARCH}-swift-linux-musl"
+        ./Scripts/build-static-libgit2.sh --musl --arch "$ARCH"
+        PKG_CONFIG_PATH="$PWD/Vendor/libgit2-musl/$ARCH/lib/pkgconfig" \
+        PKG_CONFIG_LIBDIR="$PWD/Vendor/libgit2-musl/$ARCH/lib/pkgconfig" \
+          swift build -c release --swift-sdk "$TRIPLE" --product ARORuntime \
+            -Xswiftc -function-sections -Xcc -ffunction-sections -Xcc -fdata-sections
+        mkdir -p "aro-musl-dist/lib/aro/$TRIPLE"
+        cp ".build/$TRIPLE/release/libARORuntime.a" "aro-musl-dist/lib/aro/$TRIPLE/"
+        cp "Vendor/libgit2-musl/$ARCH/lib/libgit2.a" "aro-musl-dist/lib/aro/$TRIPLE/"
+        # The link-only SDK, so application CI needs no Swift toolchain (#458).
+        ./Scripts/package-musl-sdk.sh --out aro-musl-dist/lib/aro/swift-sdk --arch "$ARCH"
+      done
+    # From here on, only what a user of the release would have: the toolchain
+    # binary plus aro-musl-dist laid out beside it.
+    - cp aro-dist/aro aro-musl-dist/aro-bin && mkdir -p aro-musl-dist/bin && mv aro-musl-dist/aro-bin aro-musl-dist/bin/aro
+    - export ARO_SWIFT_SDK="$PWD/aro-musl-dist/lib/aro/swift-sdk"
+    - |
+      for TARGET in x86_64-linux-musl aarch64-linux-musl; do
+        ./aro-musl-dist/bin/aro build --check-toolchain --target "$TARGET" Examples/HelloWorld
+        for EX in HelloWorld HTTPServer Computations; do
+          ./aro-musl-dist/bin/aro build "Examples/$EX" --target "$TARGET"
+          mkdir -p "musl-out/$TARGET"
+          mv "Examples/$EX/$EX" "musl-out/$TARGET/$EX"
+          file "musl-out/$TARGET/$EX"
+          ./Scripts/check-dynamic-deps.sh "musl-out/$TARGET/$EX" --platform linux --profile static
+        done
+      done
+    - echo "aro_build_binary_bytes{example=\"HelloWorld\",profile=\"musl\"} $(stat -c %s musl-out/x86_64-linux-musl/HelloWorld)" > binary-size.txt
+    - cat binary-size.txt
   artifacts:
     when: always
+    expire_in: 30 days
     paths:
-      - Examples/HelloWorld/HelloWorld
-    expire_in: 7 days
+      - musl-out/
+      - aro-musl-dist/lib/
+    reports:
+      metrics: binary-size.txt
 
-# Runs the musl binary where it is supposed to work: a container with no
-# Swift, no glibc, nothing. This is the acceptance criterion of #450, and
-# it is not provable anywhere else.
+# The binaries where they are supposed to work: no Swift, no glibc, nothing
+# installed. This is the acceptance criterion of #450.
 static:musl:alpine:
   stage: integration
   image: alpine:3.20
-  allow_failure: true
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == "main"
@@ -1094,19 +1115,49 @@ static:musl:alpine:
     - job: static:musl
       artifacts: true
   script:
-    # `static:musl` skips when the toolchain has no Static Linux SDK, and
-    # then produces no binary — so this job's `./…/HelloWorld` was "not
-    # found" and exited 127, reporting a missing file where the real
-    # answer is "there was nothing to build". Cascading the skip keeps
-    # the acceptance criterion honest: when a binary exists, running it
-    # in a container with no Swift and no glibc is still the test, and it
-    # still has to pass.
-    - |
-      if [ ! -x ./Examples/HelloWorld/HelloWorld ]; then
-        echo "SKIP: static:musl produced no binary (no Static Linux SDK for this toolchain)."
-        exit 0
-      fi
-      ./Examples/HelloWorld/HelloWorld
+    - B=musl-out/x86_64-linux-musl
+    - $B/HelloWorld | tee out.txt && grep -q "Hello" out.txt
+    - $B/Computations > /dev/null
+    # A server, not just a print: route dispatch in a binary with no dynamic
+    # symbol table is what #607 fixed.
+    - ($B/HTTPServer > server.log 2>&1 &) ; sleep 3
+    - wget -qO- http://127.0.0.1:8080/health
+    # The arm64 cross build, under qemu-user (#614).
+    - apk add --no-cache qemu-aarch64 >/dev/null
+    - qemu-aarch64 musl-out/aarch64-linux-musl/HelloWorld | grep -q "Hello"
+
+static:musl:debian:
+  stage: integration
+  image: debian:bookworm-slim
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: static:musl
+      artifacts: true
+  script:
+    - musl-out/x86_64-linux-musl/HelloWorld | grep -q "Hello"
+    - musl-out/x86_64-linux-musl/Computations > /dev/null
+
+# The glibc `--static` output in a container with no Swift installed (#619).
+# `static:deps:app` runs it inside swift:6.3-jammy, which has every Swift .so
+# present, so "it ran" proved nothing about what it needs.
+static:deps:app:debian:
+  stage: integration
+  image: debian:bookworm-slim
+  allow_failure: true
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: static:deps:app
+      artifacts: true
+  script:
+    # The glibc contract keeps libcurl dynamic (ARO-0093 §Linux).
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends libcurl4 ca-certificates >/dev/null
+    - ./Examples/HelloWorld/HelloWorld | grep -q "Hello"
 
 # SOLARO Linux job was removed (ADR-001 follow-up 2026-06): SOLARO is
 # now a native SwiftUI/AppKit macOS app — see .github/workflows/build.yml

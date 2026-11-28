@@ -3,11 +3,9 @@
 // ARO Runtime - Socket Server (SwiftNIO)
 // ============================================================
 
-#if canImport(FoundationEssentials)
-import FoundationEssentials
-#else
+// Full Foundation: `FileHandle` / `Thread` are not in FoundationEssentials,
+// and the Static Linux SDK links full Foundation statically (GitLab #622).
 import Foundation
-#endif
 
 // MARK: - Socket Types (Available on all platforms)
 
@@ -492,7 +490,7 @@ public final class AROSocketClient: @unchecked Sendable {
         #if canImport(Darwin)
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         #else
-        let fd = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
+        let fd = socket(AF_INET, libcSockStream, 0)
         #endif
         guard fd >= 0 else {
             throw SocketError.connectionFailed("socket() failed (errno \(errno))")
@@ -511,7 +509,7 @@ public final class AROSocketClient: @unchecked Sendable {
         #if canImport(Darwin)
         hints.ai_socktype = SOCK_STREAM
         #else
-        hints.ai_socktype = Int32(SOCK_STREAM.rawValue)
+        hints.ai_socktype = libcSockStream
         #endif
         var res: UnsafeMutablePointer<addrinfo>? = nil
         let gaiStatus = getaddrinfo(host, "\(port)", &hints, &res)
@@ -527,7 +525,7 @@ public final class AROSocketClient: @unchecked Sendable {
         #if canImport(Darwin)
         connectResult = Darwin.connect(fd, addrRes.pointee.ai_addr, addrRes.pointee.ai_addrlen)
         #else
-        connectResult = Glibc.connect(fd, addrRes.pointee.ai_addr, addrRes.pointee.ai_addrlen)
+        connectResult = libcConnect(fd, addrRes.pointee.ai_addr, addrRes.pointee.ai_addrlen)
         #endif
 
         if connectResult != 0 {
@@ -650,7 +648,7 @@ public final class AROSocketClient: @unchecked Sendable {
         #if canImport(Darwin)
         return Darwin.close(fd)
         #else
-        return Glibc.close(fd)
+        return libcClose(fd)
         #endif
     }
 
@@ -658,7 +656,7 @@ public final class AROSocketClient: @unchecked Sendable {
         #if canImport(Darwin)
         return Darwin.send(fd, buf, len, flags)
         #else
-        return Glibc.send(fd, buf, len, flags)
+        return libcSend(fd, buf, len, flags)
         #endif
     }
 }

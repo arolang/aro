@@ -21,6 +21,8 @@ import Foundation
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 import AROParser
 
@@ -57,7 +59,7 @@ public final class FeatureSetExecutor: Sendable {
     /// computation is idempotent and the alternative, a lock held across an
     /// `await`, is not.
     final class AsyncOnce<Value: Sendable>: @unchecked Sendable {
-        private let lock = NSLock()
+        private let lock = AROLock()
         private var stored: Value?
 
         private func read() -> Value? {
