@@ -44,6 +44,9 @@ enum ResidentWire {
         var topP: Double?
         var topK: Int?
         var forcedToolCall: String?
+        /// Carried across the socket so a seeded one-shot replays on the
+        /// server exactly as it would in-process (GitLab #953).
+        var seed: UInt64?
 
         init(op: Op, model: String) {
             self.op = op
@@ -62,12 +65,15 @@ enum ResidentWire {
             topP = request.topP
             topK = request.topK
             forcedToolCall = request.forcedToolCall
+            seed = request.seed
         }
 
         var chatRequest: LMChatRequest {
-            LMChatRequest(model: model, messages: messages ?? [], tools: tools,
+            var request = LMChatRequest(model: model, messages: messages ?? [], tools: tools,
                           temperature: temperature, stream: false, maxTokens: maxTokens,
                           topP: topP, topK: topK, forcedToolCall: forcedToolCall)
+            request.seed = seed
+            return request
         }
     }
 

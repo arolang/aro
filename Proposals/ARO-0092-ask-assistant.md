@@ -49,6 +49,7 @@ aro ask /docs ./MyApp
 | `--temperature <t>` | Sampling temperature, default `0.2` |
 | `--max-tokens <n>` | Cap every generation of the turn at `n` tokens (default: what the context budget allows, up to 16 384); an answer may be cut short |
 | `--max-rounds <n>` | At most `n` tool-call rounds per turn, default `25` |
+| `--seed <n>` | Sample from seed `n` instead of the clock (§2.7); `$ARO_ASK_SEED` does the same, and the flag wins |
 | `--verbose` | Print backend chatter and the raw output, `<think>` blocks included |
 | `--no-think` | Disable the model's thinking mode for this turn |
 | `--file <path>` | Treat this file as "the open file"; its content is injected into every request |
@@ -189,6 +190,61 @@ drops its prompt cache under memory pressure and exits when the pressure turns
 critical. It is opt-in — nothing runs unless it was started — and
 `--no-resident` (or `ARO_ASK_NO_RESIDENT=1`) loads in-process regardless. The
 REPL and embedders load the model themselves.
+
+### 2.7 Reproducible sampling
+
+Unseeded, every request is sampled from a random state seeded by the clock, so
+the same prompt does not produce the same tokens twice. `--seed <n>` (or
+`ARO_ASK_SEED=<n>`) fixes that: with a seed, the same prompt, model and
+settings on the same backend sample the same tokens (GitLab #953).
+
+```
+              --seed 7 / ARO_ASK_SEED=7
+                        |
+                        v
+   AskSessionConfig.seed ---> SeededBackend --- stamps seed on EVERY request
+                                   |               (turn rounds, self-repair
+                                   |                retries, compaction)
+                                   v
+                        LMChatRequest { ..., seed: 7 }
+                          |                       |
+                 native MLX                llama-server / remote
+                          |                       |
+   a fresh sampler for this request,     "seed": 7 in the request body
+   its RandomState reseeded to 7          (OpenAI `seed`)
+```
+
+The seed is a property of the **request**, not of the process. Each request
+starts its sampler from the seed it carries, so its tokens depend on nothing
+that ran earlier in the same process: no request counter, no random state
+shared between requests. Any one request can therefore be replayed on its own,
+which is what a batch line or a request to a long-lived server needs. Every
+request of a run carries the same seed. The self-repair loop still varies the
+*temperature* between attempts, so a retry does not reproduce the failure it is
+retrying. A caller that wants k different samples varies the seed itself
+(`n`, `n+1`, …).
+
+Rules:
+
+- The flag wins over the environment. An empty `ARO_ASK_SEED` is unset; any
+  other value that is not an integer in `0 … 4294967294` is a usage error, not
+  an unseeded run. The ceiling is llama.cpp's: its seed is a `uint32` whose top
+  value means "use the clock", so a larger seed would be truncated or silently
+  random, and would mean different things on macOS and Linux.
+- Without a seed nothing changes. The request carries no `seed` field, and each
+  backend samples exactly as before.
+- A seed reproduces a run on **one** backend. MLX and llama.cpp sample with
+  different random generators, so the same seed draws different tokens on each.
+- Temperature `0` is greedy decoding and needs no seed.
+
+On MLX, the library's samplers each hold their own `RandomState`, and every
+draw runs inside that state. A global `MLXRandom.seed` cannot reach it, and
+neither can an outer `withRandomState`. The native backend builds the same
+sampler from the same parameters and reseeds that state, then drives the same
+token loop. The sampling chain is the library's (top-p, then min-p, then
+top-k), not a copy of it. If a dependency update stops exposing the state, a
+seeded run fails with an error rather than sampling unseeded, and the unit
+tests fail before that.
 
 ## 3. Tools
 

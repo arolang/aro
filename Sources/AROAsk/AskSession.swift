@@ -52,6 +52,10 @@ public struct AskSessionConfig: Sendable {
     /// loop's actor (GitLab #946) — needs a bounded run more than a complete
     /// answer; nil leaves the budget to decide.
     public var maxOutputTokens: Int?
+    /// Sample every request from this seed instead of the clock (GitLab
+    /// #953). `nil` — the default — samples as before. Each request carries
+    /// it, so each is reproducible on its own; see `SamplingSeed`.
+    public var seed: UInt64?
 
     public init(
         workingDirectory: URL,
@@ -67,7 +71,8 @@ public struct AskSessionConfig: Sendable {
         quiet: Bool = false,
         injectProjectContext: Bool = false,
         telemetryLog: URL? = nil,
-        streamOutput: Bool = false
+        streamOutput: Bool = false,
+        seed: UInt64? = nil
     ) {
         self.workingDirectory = workingDirectory
         self.model = model
@@ -83,6 +88,7 @@ public struct AskSessionConfig: Sendable {
         self.injectProjectContext = injectProjectContext
         self.telemetryLog = telemetryLog
         self.streamOutput = streamOutput
+        self.seed = seed
     }
 }
 
@@ -226,7 +232,8 @@ public actor AskSession {
         self.contextLength = entry.contextLength ?? 8192
         await selected.setContextWindow(contextLength)
         try await selected.start()
-        self.backend = selected
+        // The seed rides on every request from here on (GitLab #953).
+        self.backend = config.seed.map { SeededBackend(base: selected, seed: $0) as any LMBackend } ?? selected
         await budget.setWindow(contextLength)
     }
 

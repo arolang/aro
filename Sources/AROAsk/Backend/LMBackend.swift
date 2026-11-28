@@ -86,9 +86,16 @@ public struct LMChatRequest: Encodable, Sendable {
     /// prose instruction in the prompt stands, so this degrades rather than
     /// fails.
     public var forcedToolCall: String?
+    /// The seed this request is sampled with (GitLab #953). `nil` leaves the
+    /// backend's clock-seeded sampler, which is what every request did
+    /// before. Rendered as OpenAI's `seed`, which llama-server and vLLM
+    /// honour; the native MLX backend starts this request's sampler from it.
+    /// Per request, so a request is reproducible on its own — see
+    /// `SamplingSeed`.
+    public var seed: UInt64? = nil
 
     enum CodingKeys: String, CodingKey {
-        case model, messages, tools, temperature, stream
+        case model, messages, tools, temperature, stream, seed
         case maxTokens = "max_tokens"
         case topP = "top_p"
         case topK = "top_k"
@@ -107,6 +114,7 @@ public struct LMChatRequest: Encodable, Sendable {
         try c.encodeIfPresent(maxTokens, forKey: .maxTokens)
         try c.encodeIfPresent(topP, forKey: .topP)
         try c.encodeIfPresent(topK, forKey: .topK)
+        try c.encodeIfPresent(seed, forKey: .seed)
         if let forced = forcedToolCall {
             var choice = c.nestedContainer(keyedBy: ToolChoiceKeys.self, forKey: .toolChoice)
             try choice.encode("function", forKey: .type)

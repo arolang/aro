@@ -103,6 +103,10 @@ aro ask --dump-request "write a greeter"
                          # The first request, as JSON, without loading a
                          # model: the exact system prompt and tool schemas
                          # the model is served (GitLab #920, #937)
+aro ask --seed 7 "…"     # Sample from a seed, not the clock: same prompt +
+                         # model + settings → same tokens (ARO_ASK_SEED=7 does
+                         # the same; the flag wins). Carried on EVERY request,
+                         # so each one replays on its own (GitLab #953)
 aro ask --export-training Train/data/corpus/seeds/ask_feedback
                          # Opt-in: turn this project's .context.repairs.jsonl
                          # into training seeds. Re-validates each pair against

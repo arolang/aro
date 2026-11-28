@@ -149,6 +149,75 @@ final class UncheckedModelBox: @unchecked Sendable {
     init(_ value: any LanguageModel) { self.value = value }
 }
 
+/// The library's own sampler, started from a fixed seed (GitLab #953).
+///
+/// `TopPSampler` and `CategoricalSampler` each hold a `RandomState` created
+/// with `RandomState()` — seeded from `DispatchTime.now()` — and run every
+/// draw inside `withRandomState(that state)`. That task-local wins over
+/// `MLXRandom.seed(_:)` and over any state an outer `withRandomState` sets, so
+/// no amount of seeding from outside reaches it.
+///
+/// What is reachable is the state itself: it is a class, so the sampler's
+/// copy is a reference, and `RandomState.seed(_:)` is public. This finds it
+/// by reflection and reseeds it. That keeps the *library's* sampler — the
+/// same top-p → min-p → top-k chain an unseeded run uses — rather than a
+/// re-implementation that would drift from it as the dependency (tracked on
+/// `main`) moves. The cost is that it depends on the sampler storing its
+/// state as a stored property; if a release stops doing that, `make` throws
+/// rather than sampling unseeded, and `SamplingSeedTests` fails first.
+enum SeededMLXSampler {
+
+    struct Unseedable: Error, CustomStringConvertible {
+        let samplerType: String
+        var description: String {
+            "--seed: the MLX sampler \(samplerType) holds no RandomState this "
+                + "build knows how to reseed, so the run would not be reproducible. "
+                + "The mlx-swift-lm dependency has changed how it samples (GitLab #953)."
+        }
+    }
+
+    /// A sampler for `parameters` whose draws start from `seed`.
+    static func make(parameters: GenerateParameters, seed: UInt64) throws -> any LogitSampler {
+        try seeded(parameters.sampler(), seed: seed)
+    }
+
+    /// `sampler`, reseeded — or an error if there is nothing in it to reseed.
+    static func seeded(_ sampler: any LogitSampler, seed: UInt64) throws -> any LogitSampler {
+        // Temperature 0 is argmax: nothing random to seed.
+        if sampler is ArgMaxSampler { return sampler }
+        guard reseed(sampler, seed: seed) > 0 else {
+            throw Unseedable(samplerType: String(describing: type(of: sampler)))
+        }
+        return sampler
+    }
+
+    /// Reseed every `RandomState` the sampler stores; how many there were.
+    static func reseed(_ sampler: any LogitSampler, seed: UInt64) -> Int {
+        var count = 0
+        for child in Mirror(reflecting: sampler).children {
+            if let state = child.value as? MLXRandom.RandomState {
+                state.seed(seed)
+                count += 1
+            }
+        }
+        return count
+    }
+
+    /// Reseed the sampler an iterator built for itself — the speculative
+    /// iterator, whose initialiser takes no sampler. The sampler is a stored
+    /// property holding the `RandomState` by reference, so reseeding the
+    /// reflected copy reseeds the iterator's own.
+    static func reseedIterator(_ iterator: Any, seed: UInt64) throws {
+        for child in Mirror(reflecting: iterator).children {
+            if let sampler = child.value as? any LogitSampler {
+                _ = try seeded(sampler, seed: seed)
+                return
+            }
+        }
+        throw Unseedable(samplerType: String(describing: type(of: iterator)))
+    }
+}
+
 /// Native MLX backend that loads and runs the model in-process using Apple's
 /// MLX framework. No Python, no subprocess, no HTTP server.
 ///
@@ -282,6 +351,8 @@ public actor NativeMLXBackend: LMBackend {
         )
         genParams.topK = request.topK ?? SamplingDefaults.aroCoding.topK
         let requestedMaxTokens = request.maxTokens ?? 16384
+        // Carried on the request, so each one replays on its own (GitLab #953).
+        let seed = request.seed
         let window = contextWindow
         let baseParameters = genParams
         // One generation at a time owns the cache; a concurrent one (an
@@ -352,9 +423,29 @@ public actor NativeMLXBackend: LMBackend {
             var iterator: any TokenIteratorProtocol
             if let speculative {
                 // The draft proposes, the main model verifies (GitLab #939).
-                iterator = try SpeculativeTokenIterator(
+                // Its initialiser builds its own sampler and takes none, so a
+                // seed is applied to the stored sampler afterwards (GitLab
+                // #953). A text model's prefill returns tokens and samples
+                // nothing; one whose prefill returns logits will have drawn
+                // that first token before the reseed.
+                let speculativeIterator = try SpeculativeTokenIterator(
                     input: input, mainModel: context.model, draftModel: speculative.value,
                     mainCache: layers, parameters: parameters, numDraftTokens: numDraftTokens)
+                if let seed {
+                    try SeededMLXSampler.reseedIterator(speculativeIterator, seed: seed)
+                }
+                iterator = speculativeIterator
+            } else if let seed {
+                // `TokenIterator.init` samples the first token, so the
+                // sampler has to be seeded before it is handed in (GitLab
+                // #953): the same top-p → min-p → top-k chain an unseeded run
+                // uses, started from `seed`.
+                iterator = try TokenIterator(
+                    input: input, model: context.model, cache: layers,
+                    processor: parameters.processor(),
+                    sampler: SeededMLXSampler.make(parameters: parameters, seed: seed),
+                    prefillStepSize: parameters.prefillStepSize,
+                    maxTokens: parameters.maxTokens)
             } else {
                 iterator = try TokenIterator(
                     input: input, model: context.model, cache: layers, parameters: parameters)

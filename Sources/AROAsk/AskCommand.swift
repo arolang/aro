@@ -108,6 +108,8 @@ public struct AskCommand: AsyncParsableCommand {
 
     @Option(name: .long, help: "At most this many tool-call rounds per turn (default 25).")
     public var maxRounds: Int?
+    @Option(name: .long, help: "Sample from this seed instead of the clock, so the same prompt, model and settings sample the same tokens. Every request carries it. 0-4294967294; $ARO_ASK_SEED does the same, and the flag wins.")
+    public var seed: UInt64?
 
     @Flag(name: [.short, .long], help: "Print backend chatter (model loading, runner stdout/stderr) and the raw model output including <think> blocks. Sets ARO_ASK_VERBOSE.")
     public var verbose: Bool = false
@@ -129,6 +131,24 @@ public struct AskCommand: AsyncParsableCommand {
 
     @Flag(name: .long, help: "Print the first request this prompt would send — messages and tool schemas, as JSON — and exit without loading a model.")
     public var dumpRequest: Bool = false
+
+    public func validate() throws {
+        // Refused at parse time, before a model loads: a run asked to be
+        // reproducible that silently is not is worse than no run (GitLab #953).
+        do {
+            _ = try SamplingSeed.resolve(flag: seed, environment: ProcessInfo.processInfo.environment)
+        } catch let error as SamplingSeed.InvalidSeed {
+            throw ValidationError(error.description)
+        }
+    }
+
+    /// The seed this invocation samples with — `--seed`, else `$ARO_ASK_SEED`.
+    private var effectiveSeed: UInt64? {
+        // `try?` is safe here: `validate()` ran the same resolution before
+        // `run()` and turned an invalid value into a usage error, so a throw
+        // cannot reach this point.
+        try? SamplingSeed.resolve(flag: seed, environment: ProcessInfo.processInfo.environment)
+    }
 
     public func run() async throws {
         // Backends read ARO_ASK_VERBOSE from the environment to decide
@@ -779,7 +799,8 @@ public struct AskCommand: AsyncParsableCommand {
             },
             // Streamed to a terminal; a pipe gets the final answer only, as
             // before, so a script reading stdout sees one answer.
-            streamOutput: isatty(STDOUT_FILENO) != 0 && !noStream && !json
+            streamOutput: isatty(STDOUT_FILENO) != 0 && !noStream && !json,
+            seed: effectiveSeed
         )
         // Bounds for a machine driving many turns (GitLab #946); a value
         // below one would make every request unanswerable, so it is ignored.
