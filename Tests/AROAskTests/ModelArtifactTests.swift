@@ -184,8 +184,13 @@ struct DraftModelConfigTests {
             format: .mlx,
             environment: ["ARO_ASK_DRAFT_MODEL": dir.appendingPathComponent("config.json").path],
             warn: { _ in })
-        // config.json names the directory; the directory exists.
-        #expect(mlx?.path.standardizedFileURL == dir.standardizedFileURL)
+        // config.json names the directory; the directory exists. Compared as
+        // paths: corelibs Foundation gives a directory URL a trailing slash
+        // where Darwin does not, so URL equality failed on Linux only.
+        func normalized(_ url: URL?) -> String? {
+            url.map { String($0.standardizedFileURL.path.reversed().drop { $0 == "/" }.reversed()) }
+        }
+        #expect(normalized(mlx?.path) == normalized(dir))
     }
 
     @Test("Draft length is clamped")
