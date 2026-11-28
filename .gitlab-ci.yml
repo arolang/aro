@@ -1168,7 +1168,10 @@ static:musl:debian:
 # present, so "it ran" proved nothing about what it needs.
 static:deps:app:debian:
   stage: integration
-  image: debian:bookworm-slim
+  # The same glibc the binary was built against (noble, 2.39) and no Swift:
+  # a glibc build needs at least the glibc of its build host — bookworm's 2.36
+  # failed on GLIBC_2.38 — which is the reason the musl target exists.
+  image: ubuntu:24.04
   allow_failure: true
   rules:
     - if: $CI_COMMIT_TAG
@@ -1179,7 +1182,7 @@ static:deps:app:debian:
       artifacts: true
   script:
     # The glibc contract keeps libcurl dynamic (ARO-0093 §Linux).
-    - apt-get update -qq && apt-get install -y -qq --no-install-recommends libcurl4 ca-certificates >/dev/null
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends libcurl4t64 ca-certificates >/dev/null
     - ./Examples/HelloWorld/HelloWorld | grep -q "Hello"
 
 # SOLARO Linux job was removed (ADR-001 follow-up 2026-06): SOLARO is
