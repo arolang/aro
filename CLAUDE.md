@@ -39,13 +39,34 @@ aro diff --graph main..my-branch --html report.html   # Same comparison, two gra
 aro build ./MyApp     # Compile to native binary (LLVM IR + object file)
 aro build ./MyApp --verbose --optimize  # Verbose build with optimizations
 aro build ./MyApp --static   # Default. Swift runtime, Foundation and libgit2 linked in.
-                             # Linux: the C runtime, libcurl and libz stay dynamic —
-                             #   `--target linux-musl` has no dynamic dependencies at all.
-                             # macOS: the Swift runtime is /usr/lib/swift, part of the OS;
-                             #   Apple ships no static one. See ARO-0093 §macOS.
+                             # Linux (glibc): libc, libm, libpthread, libdl, libcurl stay
+                             #   dynamic; libstdc++/libz are archived when the host has them (GitLab #626).
+                             # macOS: system-only deps, minimum macOS N; the Swift runtime is
+                             #   /usr/lib/swift, part of the OS. See ARO-0093 §macOS.
 aro build ./MyApp --dynamic  # Smaller binary; resolves Swift/libgit2 from the host.
                              # Linux also copies libswift*.so next to it; rpath=$ORIGIN.
+                             # macOS copies libgit2 + its non-system deps beside it as
+                             #   @executable_path/…, re-signs ad hoc; no host rpath (GitLab #602, GitLab #603).
                              # Mutually exclusive with --static and with --target linux-musl.
+aro build ./MyApp --target linux-musl   # FULLY static (ldd: "not a dynamic executable"),
+                             # runs on scratch/alpine/debian-slim. Full Foundation links
+                             # statically from the Swift Static Linux SDK (GitLab #622).
+aro build ./MyApp --target aarch64-linux-musl   # Or x86_64-; aliases arm64-/amd64-.
+                             # Cross builds work, from macOS too: llc -mtriple=<arch>-unknown-
+                             # linux-musl + clang/ld.lld (`brew install lld`; ARO_LLD,
+                             # ARO_MUSL_CC override) (GitLab #614, GitLab #615). Needs, FOR THE TARGET, never
+                             # glibc stand-ins (GitLab #606): the SDK (swift-<ver>-RELEASE_static-linux-
+                             # 0.1.0 bundle since 6.2.4, or ARO_SWIFT_SDK), a musl libARORuntime.a
+                             # (ARO_MUSL_LIB_PATH; `swift build -c release --swift-sdk
+                             # <arch>-swift-linux-musl --product ARORuntime`) and a musl libgit2.a
+                             # (`Scripts/build-static-libgit2.sh --musl --arch <arch>`).
+                             # Native plugins are rebuilt for the target; Python is refused.
+aro build --check-toolchain --target linux-musl ./MyApp   # List every tool/archive that
+                             # build needs, where each was found, how to get the rest;
+                             # exits 1 if a required piece is missing (GitLab #609).
+ARO_BIN=.build/debug/aro ARO_BUILD_TARGET=linux-musl \
+  perl Tests/IntegrationTestsRunner/run-tests.pl   # Every example's compiled half
+                             # through the musl target, same expected output.
 aro build ./MyApp --sign "Developer ID Application: You (TEAMID)" --notarize <profile>
                              # macOS distribution: --sign implies the hardened runtime,
                              # --notarize submits the zip and waits. A bare executable
@@ -688,6 +709,13 @@ Python installation it would have depended on; `--dynamic` builds it with a warn
 saying the same, because that mode never promised a single file.
 `ARO_ALLOW_EMBEDDED_PYTHON=1` builds anyway, for people who build on the machine that
 will run it.
+
+**`--target *-linux-musl` rebuilds native plugins for the target** (GitLab #459) —
+Swift with `swift build --swift-sdk <triple>`, Rust with `cargo rustc --target
+<arch>-unknown-linux-musl --crate-type=staticlib` (needs `rustup target add`), C with
+clang `--target … --sysroot=<sdk>`. Host-built objects are never reused. Python plugins
+are refused outright, and a plugin installed after the build needs a `--dynamic` build
+for the native target, since a musl binary has no `dlopen`.
 
 Whether a compiled binary may `dlopen` a plugin at all is recorded at link time —
 the generated `main` calls `aro_set_build_link_mode`, and `DynamicLoading` answers

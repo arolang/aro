@@ -1,7 +1,7 @@
 # ARO-0093: Standalone Binary Contract
 
 **Status:** Draft
-**Tracking:** GitLab #450 (epic), #460 (this document), #462 (CI gate)
+**Tracking:** GitLab #450 (epic), #460 (this document), #462 (CI gate), #627 (documentation pass)
 
 ## Summary
 
@@ -25,20 +25,23 @@ build happened to work on the machine that ran it.
 ### Linux — *two bars, and both are met*
 
 **`--target linux-musl` — fully static.** No dynamic dependencies
-at all; `ldd` prints `not a dynamic executable`, and the binary
-runs on `alpine` or `scratch` with nothing installed. Achieved
-through the Swift Static Linux SDK: static libc, static Swift
-runtime, and static archives for the remaining C libraries. Full
-Foundation is not musl-static-safe, which is why the runtime moved
-to `FoundationEssentials` (#450 children 1–3).
+at all: `ldd` prints `not a dynamic executable`, and the binary
+runs on `FROM scratch`, `alpine:3.20` and `debian:bookworm-slim`
+with nothing installed. It is linked against the Swift Static Linux
+SDK — musl libc, the Swift runtime and **full Foundation**
+(Networking and XML included), each as an archive, together with
+the C libraries Foundation reaches. It can be built from macOS or
+from the other CPU. §The musl target has the details.
 
 Verification: `Scripts/check-dynamic-deps.sh <binary> --profile static`.
 
-**`--static` on glibc — the C runtime and two libraries.** Swift
-and Foundation are linked in; what remains dynamic is libc, libm,
-libpthread, libdl, libstdc++, libgcc_s, libz and libcurl. It runs
-on `debian:bookworm-slim` with `libcurl4` and `ca-certificates`,
-which is what `docker/runtime/Dockerfile` now is.
+**`--static` on glibc — the C runtime and libcurl.** Swift,
+Foundation and libgit2 are linked in, and so are libstdc++ and libz
+when the host has their archives (GitLab #626). What remains
+dynamic is libc, libm, libpthread, libdl and libcurl. It runs on
+`debian:bookworm-slim` with `libcurl4` and `ca-certificates`;
+`docker/runtime/Dockerfile` is that image (`libcurl4`,
+`ca-certificates`, `libstdc++6`, `libatomic1`, no Swift).
 
 This section used to say Foundation could not be part of that,
 and it was wrong (GitLab #600). The claim — repeated into the
@@ -59,8 +62,12 @@ link. The flags were emitted *after* `-Wl,-Bdynamic`; they are
 inside the bracket now, and a `--static` link carries no rpath into
 the build machine's toolchain.
 
-The consequence is that the FoundationEssentials migration is a
-prerequisite for **musl**, not for a standalone glibc build.
+The same correction applies to musl, where this document made the
+claim a second time: that full Foundation is not musl-static-safe,
+so the `FoundationEssentials` migration was a prerequisite for the
+musl target. It is not (GitLab #622) — the Static Linux SDK ships
+full Foundation too. The migration (#451–#453, #621, #623) is
+quality work, not a blocker for any static binary.
 
 Verification: `Scripts/check-dynamic-deps.sh <binary> --profile standalone`,
 and running the output in `debian:bookworm-slim` with no Swift
@@ -145,7 +152,10 @@ So the rule is: **no absolute search path, with one exception.**
   did the build.
 - `@executable_path` / `$ORIGIN` — only in `--dynamic`, whose
   deployment unit is a directory by definition.
-- Everything else — a finding.
+- Everything else — a finding. That includes `--dynamic`: it no
+  longer embeds a host search path such as `/opt/homebrew/lib`,
+  because what it needs travels beside the binary instead (§The
+  other flag).
 
 `check-dynamic-deps.sh` reads `otool -l` (macOS) and `readelf -d`
 (Linux, both `RPATH` and `RUNPATH`) and fails on anything outside
@@ -213,29 +223,32 @@ until `swift_static` exists on Windows, and
 `check-dynamic-deps.sh --platform windows` via
 `llvm-readobj --coff-imports`.
 
-#### The design, once it runs — *static CRT, dynamic Swift runtime*
+#### The design, once it runs — *DLL CRT, DLL Swift runtime*
 
-`aro build --static` links the **static C runtime** (`/MT`:
-`libucrt`, `libvcruntime`, `libcmt`), so the `.exe` does not need
-the Visual C++ redistributable installed on the target. `--dynamic`
-links the DLL CRT. The two forms are alternatives and never mixed —
-combining them is the classic MSVC failure, duplicate symbols if
-you are lucky and a heap allocated by one runtime and freed by the
-other if you are not.
+**A fully static Windows binary is not possible with the current
+Swift toolchain** (#461). It distributes its runtime as DLLs, with
+no `swift_static` equivalent to link against, so every `.exe`
+requires `swiftCore.dll` and its siblings whatever the flags say.
+That is a toolchain limitation rather than a flag we have failed to
+pass.
 
-**This is not a fully static binary, and #461 is not closed by
-it.** The Swift toolchain on Windows distributes its runtime as
-DLLs, with no `swift_static` equivalent to link against, so the
-`.exe` still requires `swiftCore.dll` and its siblings on `PATH`
-whichever CRT is chosen. That half is a toolchain limitation rather
-than a flag we have failed to pass, and pretending otherwise would
-make `--static` mean something different on Windows than it does
-everywhere else in this document.
+It also decides the C runtime. MSVC ships the CRT twice — import
+libraries for the DLLs (`/MD`) and static archives (`/MT`:
+`libucrt`, `libvcruntime`, `libcmt`) — and the two are never mixed.
+An earlier draft linked `/MT` for `--static`, which looked like one
+redistributable fewer. But `swiftCore.dll` is built `/MD`, so an
+`/MT` `.exe` that loads it carries two CRTs, two heaps and two sets
+of stdio state: the classic duplicate-symbol mixing moved from link
+time to run time, where it is harder to see (GitLab #613). So
+`WindowsCRT` keeps the **DLL CRT in both modes** while the Swift
+runtime is DLL-only.
 
-What the CRT half buys is real: one class of "works on my machine"
-removed, for a flag that was already being accepted and quietly
-ignored. `WindowsCRT.requiresSwiftRuntimeDLLs` states the remaining
-gap in code so this claim and the linker cannot drift apart.
+`WindowsCRT.requiresSwiftRuntimeDLLs` states the gap in code, and
+`WindowsCRT.staticUnsupportedReason` is the message `--static`
+reports instead of linking something that still needs the runtime
+DLLs and calling it static. Both change in one place — and `/MT`
+becomes the right answer for `--static` — on the day the toolchain
+ships static Swift archives for Windows.
 
 ## The other flag: `--dynamic`
 
@@ -253,23 +266,30 @@ Measured on macOS (arm64, a one-feature-set application):
 | Mode | Size | Non-system dependencies |
 |---|---:|---|
 | default (static) | 38 944 712 B | none |
-| `--dynamic` | 29 817 016 B | `/opt/homebrew/opt/libgit2/lib/libgit2.1.9.dylib` |
+| `--dynamic` | 29 817 016 B | libgit2 (bundled beside the binary, below) |
 
 What the flag changes differs per platform, because what is
 available to link against differs:
 
 - **macOS — libgit2, and only libgit2.** The Swift runtime is
   Apple's, lives in `/usr/lib/swift`, and is dynamic in both modes;
-  macOS ships no static Swift to choose instead. So the entire
-  observable difference is which file the autolinked `-lgit2`
-  resolves to: 8.7 MB of archive, and one line in `otool -L`.
+  macOS ships no static Swift to choose instead. So the observable
+  difference is which file the autolinked `-lgit2` resolves to: 8.7
+  MB of archive, or a dylib. That dylib — and every non-system
+  dylib it depends on in turn — is copied beside the executable,
+  its references are rewritten to `@executable_path/…`, and the
+  result is re-signed ad hoc (GitLab #603). The output is a
+  directory, as on Linux; no Homebrew path is named and no host
+  rpath is embedded (GitLab #602).
 - **Linux — the Swift runtime as well.** `--dynamic` links
   `libswiftCore.so` and its siblings rather than the
   `swift_static/linux` archives, embeds `rpath=$ORIGIN`, and copies
   the runtime `.so`s next to the executable. The output is a
   directory rather than a single file, and libgit2 comes from the
   distribution's `libgit2.so`.
-- **Windows — the DLL CRT** rather than the static one (#461).
+- **Windows — nothing, today.** Both modes use the DLL CRT while
+  the Swift runtime is DLL-only (§Windows); `--dynamic` is the
+  only mode that can be honest there.
 
 `--dynamic` is refused alongside `--static`, and alongside
 `--target linux-musl`: the Static Linux SDK ships archives and no
@@ -350,48 +370,185 @@ back to the shared library and says so.
 ## The musl target
 
 `aro build --target linux-musl` links against the Swift Static
-Linux SDK: a musl sysroot and static Swift archives, so libc itself
-ends up inside the binary (#454). It is the only configuration in
-which "static" means what the word says.
+Linux SDK: a musl sysroot and static archives for everything above
+it, so libc itself ends up inside the binary (#454). It is the only
+configuration in which "static" means what the word says, and it is
+met: `ldd` prints `not a dynamic executable`, and the output runs on
+`FROM scratch`, `alpine:3.20` and `debian:bookworm-slim` with
+nothing installed.
 
-It refuses rather than falls back. `--target linux-musl` is a
-request for a binary with no dynamic dependencies, so a missing SDK
-is an error carrying the `swift sdk install` command verbatim —
-quietly producing a glibc-linked binary instead would hand back
-something that passes every check the developer runs and fails on
-the container it was built for. A misspelled target is an error for
-the same reason; `--target linux_musl` must not mean "native".
+### Targets
 
-Two flags disappear under musl (#457):
+| `--target` | Builds for |
+|---|---|
+| `linux-musl` | the host CPU |
+| `x86_64-linux-musl` (alias `amd64-linux-musl`) | `x86_64-swift-linux-musl` |
+| `aarch64-linux-musl` (alias `arm64-linux-musl`) | `aarch64-swift-linux-musl` |
+
+A misspelled target is an error; `--target linux_musl` must not
+mean "native".
+
+### Cross builds
+
+Objects are emitted for the target, not the host:
+`llc -mtriple=<arch>-unknown-linux-musl` produces ELF whatever
+machine runs it, and clang drives `ld.lld` against the SDK's
+sysroot for the link. Nothing of the host enters the binary, so the
+same command works from macOS and from the other Linux CPU (GitLab
+#614, #615) — CI builds both architectures on one x86_64 runner.
+
+```
+  *.aro --> LLVM IR --> llc -mtriple=<arch>-unknown-linux-musl --> app.o (ELF)
+                                                                      |
+  Static Linux SDK  <arch>-swift-linux-musl                           |
+    musl libc, Swift runtime, Foundation (+Networking, XML),          v
+    libcurl, libxml2, OpenSSL, zlib, libc++  (all .a)  ---------> clang + ld.lld
+  libARORuntime.a   built for <arch>-swift-linux-musl  --------->     |
+  libgit2.a         built for musl / <arch>            --------->     v
+                                                         app (ldd: not a dynamic
+                                                              executable)
+```
+
+On macOS `ld.lld` comes from Homebrew (`brew install lld`); Apple's
+toolchain has no ELF linker. `ARO_LLD` names a different `ld.lld`
+and `ARO_MUSL_CC` a different clang driver.
+
+### Full Foundation is in the SDK (#622)
+
+The SDK ships `libFoundation.a`, `libFoundationNetworking.a`,
+`libFoundationXML.a` and `lib_FoundationICU.a`, and static
+`libcurl.a`, `libxml2.a`, `libssl.a`, `libcrypto.a`, `libz.a` and
+`libc++.a` for them to reach. Full Foundation therefore links
+statically under musl.
+
+An earlier draft of this document said it did not — that Foundation
+was not musl-static-safe, and that the musl target was blocked on
+moving the runtime to `FoundationEssentials` (#452, #453). Both
+halves were wrong. What a musl build was actually missing were
+musl builds of the runtime archive and of libgit2 (#606, below). The
+`FoundationEssentials` work (#451–#453, #621, #623) continues as
+quality work, not as a prerequisite.
+
+### Three target-specific pieces (#606)
+
+A musl link needs three things built for the target, and a glibc
+build of any of them is never substituted — a glibc archive names
+glibc symbols, and the link either fails somewhere unhelpful or
+produces a binary that is not what the flag asked for:
+
+```
+  piece              looked up in (first match wins)
+  -----------------  ---------------------------------------------------
+  Static Linux SDK   ARO_SWIFT_SDK
+                     ~/.swiftpm/swift-sdks
+                     ~/Library/org.swift.swiftpm/swift-sdks     (macOS)
+                     ~/.config/swiftpm/swift-sdks
+                     <prefix>/lib/aro/swift-sdk/<triple>/       (link-only)
+  libARORuntime.a    ARO_MUSL_LIB_PATH
+                     <prefix>/lib/aro/<triple>/libARORuntime.a
+                     .build/<triple>/{release,debug}/
+  libgit2.a          ARO_LIBGIT2_STATIC_MUSL
+                     <prefix>/lib/aro/<triple>/libgit2.a
+                     Vendor/libgit2-musl/<arch>/lib/libgit2.a
+```
+
+`<triple>` is `<arch>-swift-linux-musl`. The SDK is recognised by
+its `swift-sdk.json`. A missing piece is a hard error naming the
+command that produces it:
+
+```bash
+# the runtime archive, from a checkout, with the musl libgit2's
+# pkg-config so the Clibgit2 module resolves against it
+PKG_CONFIG_PATH=$PWD/Vendor/libgit2-musl/<arch>/lib/pkgconfig \
+  swift build -c release --swift-sdk <arch>-swift-linux-musl --product ARORuntime
+
+# libgit2, self-contained, for musl
+Scripts/build-static-libgit2.sh --musl --arch <arch>
+```
+
+It refuses rather than falls back for the same reason the target
+exists. `--target linux-musl` is a request for a binary with no
+dynamic dependencies; quietly producing a glibc-linked binary
+instead would hand back something that passes every check the
+developer runs and fails on the container it was built for.
+
+### Getting the SDK
+
+swift.org publishes the SDK as
+`swift-<ver>-RELEASE_static-linux-0.1.0.artifactbundle.tar.gz`. The
+bundle version has been `0.1.0` since Swift 6.2.4; before that it
+was `0.0.1`. CI once concluded that no Static Linux SDK existed for
+Swift 6.3 because it asked for `0.0.1` — the URL and checksum now
+come from swift.org's release index rather than being guessed.
+
+```bash
+# checksum from https://www.swift.org/api/v1/install/releases.json
+swift sdk install <url> --checksum <sha256>
+
+# or download first; installing from a file needs no checksum
+swift sdk install ./swift-<ver>-RELEASE_static-linux-0.1.0.artifactbundle.tar.gz
+```
+
+### A link-only SDK for application CI (#458)
+
+The SDK is about 2 GB, most of it what `swift build` needs and
+`aro build` does not. `Scripts/package-musl-sdk.sh` copies the
+link-only part to `<prefix>/lib/aro/swift-sdk/<triple>/`, which is
+on the lookup path above. Together with the musl `libARORuntime.a`
+and `libgit2.a` under `<prefix>/lib/aro/<triple>/`, an application
+CI box then needs `aro`, clang, `ld.lld` and `llc` — no Swift
+toolchain.
+
+### Checking a toolchain (#609)
+
+```bash
+aro build --check-toolchain --target aarch64-linux-musl ./MyApp
+```
+
+lists every tool and archive a build for that target needs, where
+each was found, and how to get the ones that are missing, then
+exits — `1` if a required piece is missing. Without `--target` it
+checks the native build. It is the first thing to run when a musl
+build refuses.
+
+### Two flags disappear (#457)
 
 - **`-ldl`.** musl has no separate libdl and naming it fails the
-  link. That absence is also why a fully-static binary cannot
-  `dlopen` a plugin — see #459.
+  link. That absence is also why a fully static binary cannot
+  `dlopen` a plugin — see §Plugins.
 - **`-rdynamic`.** There is no dynamic symbol table to export into.
   The HTTP path's feature-set lookup uses the static registry.
 
-`ARO_SWIFT_SDK` points at a bundled SDK, so an application CI box
-needs no Swift toolchain (#458).
+### Verification
 
-Cross-compiling from macOS is not supported: the object files come
-out of LLVM configured for the host, and feeding Mach-O objects to
-an ELF link fails somewhere unhelpful. The build says so directly.
+On every merge request, `main` and tag (§Open items has the table):
+`static:musl` builds the musl runtime and libgit2 for x86_64 and
+aarch64, packages the link-only SDK, cross-builds `HelloWorld`,
+`HTTPServer` and `Computations` for both architectures with only
+that release layout, and holds each to
+`check-dynamic-deps.sh --profile static`. `static:musl:alpine` runs
+them on `alpine:3.20` with nothing installed — including the HTTP
+server answering a request, and the aarch64 build under qemu-user
+— and `static:musl:debian` on `debian:bookworm-slim`.
 
-Verification is CI's, because it cannot be anywhere else — the path
-needs a Linux host and a 2 GB SDK. `static:musl` builds and checks;
-`static:musl:alpine` runs the result in a container with no Swift,
-no glibc and nothing installed, which is #450's acceptance criterion
-stated exactly. Both run `allow_failure`.
+The integration harness takes `ARO_BUILD_TARGET=linux-musl` to run
+the compiled half of every example through the musl target instead
+of the native one.
 
-They are expected to fail on the Foundation removal (#452, #453) —
-the SDK ships `FoundationEssentials` archives and the runtime still
-reaches for parts of full Foundation that are not in them — but
-that has not been demonstrated yet, and it is worth not claiming it
-had been. The first CI run never got that far: `swift sdk install`
-rejects a remote URL without `--checksum`, so no SDK was installed
-and the build stopped at the missing-SDK error instead. The job now
-downloads the bundle and installs from the file, which needs no
-checksum and does not rot on the next Swift release.
+## Runtime images
+
+Two base images, one per Linux contract (GitLab #625):
+
+| Image | Base | Carries | For |
+|---|---|---|---|
+| `docker/runtime` | `debian:bookworm-slim` | `libcurl4`, `ca-certificates`, `libstdc++6`, `libatomic1` | glibc `--static` output |
+| `docker/runtime-static` | `scratch` | `/etc/ssl/certs/ca-certificates.crt` | `--target linux-musl` output |
+
+`docker/runtime` no longer installs `libxml2` or `libzmq5`; nothing
+an `aro build` output links needs them. `docker/runtime-static`
+carries only the TLS roots, because a fully static binary brings
+everything else itself and still needs something to verify an
+HTTPS peer against.
 
 ## Plugins
 
@@ -401,54 +558,58 @@ contract has two halves (#459):
 - **Plugins present when `aro build` runs are baked in.** Native
   Swift, Rust and C plugins are compiled to object files, their ABI
   symbols renamed to avoid collisions, and linked into the
-  executable. This is not conditional on `--static`; it is what
-  `aro build` has always done, and it is what makes plugins work in
-  a fully static binary at all.
+  executable. This is what makes plugins work in a fully static
+  binary at all.
 - **Plugins installed after the build need a build that can
-  `dlopen`.** Under musl there is no libdl to link and no dynamic
-  linker in the process, so `dlopen` returns NULL for every path it
-  is handed.
+  `dlopen`** — `--dynamic`, on the native target. Under musl there
+  is no libdl to link and no dynamic linker in the process, so
+  `dlopen` returns NULL for every path it is handed.
 
-The second half is a real limitation of a single-file binary, not
-an oversight, and the only honest thing to do with it is say so at
-the moment it bites. The loader's own message does not: it reads
-like a broken plugin, when the plugin is fine and the binary simply
-has no loader in it. `DynamicLoading.isAvailable` asks first, and
-the error names the build mode — which is the actual cause, and the
-only thing the user can change.
+Under musl the baked-in objects are **rebuilt for the target**;
+host-built objects are never reused, since a Mach-O or glibc object
+in a musl link is the same mistake as a glibc runtime archive:
 
-`-rdynamic` is dropped under musl for the same underlying reason
-(#454): there is no dynamic symbol table to export into. The HTTP
-path's feature-set lookup, which used `dlsym` to find `aro_fs_*`,
-uses the static registry instead.
+| Plugin | Built for musl with |
+|---|---|
+| Swift | `swift build --swift-sdk <arch>-swift-linux-musl` |
+| Rust | `cargo rustc --target <arch>-unknown-linux-musl --crate-type=staticlib` (needs `rustup target add <arch>-unknown-linux-musl`) |
+| C / C++ | clang `--target=<arch>-unknown-linux-musl --sysroot=<sdk>` |
+| Python | refused by name before anything links: CPython and its C extensions are glibc builds, and there is no `dlopen` to load them with |
+
+The second half of the contract is a real limitation of a
+single-file binary, not an oversight, and the only honest thing to
+do with it is say so at the moment it bites. The loader's own
+message does not: it reads like a broken plugin, when the plugin is
+fine and the binary simply has no loader in it.
+`DynamicLoading.isAvailable` asks first, and the error names the
+build mode — which is the actual cause, and the only thing the user
+can change.
 
 ## Open items
 
-**Foundation removal** (#452 networking, #453 subprocess and file
-handles) is what stands between the musl target working and the
-musl target passing — and it is also why the standalone bar is
-still out of reach on Linux for an ordinary `aro build`: Foundation
-is dynamic there and pulls in libcurl and ICU behind it, whatever
-the link line says.
-
-So Linux has three gates, and only the narrowest of them blocks:
+Linux's gates, and which of them block:
 
 | Job | Bar | Blocks |
 |---|---|---|
-| `static:deps` | toolchain fully static (`ldd`: not a dynamic executable) | no — needs #454 |
-| `static:musl` | an `aro build --target linux-musl` output, fully static | no — needs #452, #453 |
-| `static:deps:app` | the dependencies this epic *removed* stay removed | **yes** |
+| `static:musl` | `--target {x86_64,aarch64}-linux-musl` outputs pass `--profile static` | **yes** |
+| `static:musl:alpine` | those outputs run on `alpine:3.20` with nothing installed, HTTP server included | **yes** |
+| `static:musl:debian` | and on `debian:bookworm-slim` | **yes** |
+| `static:deps:app` | a glibc `--static` output: the dependencies this epic removed stay removed, and it runs | no — until a pipeline shows it green (#600) |
+| `static:deps:app:debian` | that output runs on `debian:bookworm-slim` with only `libcurl4` and `ca-certificates` | no |
+| `static:deps` | the `aro` toolchain binary itself is fully static | no |
 
-That last bar is deliberately narrow. It is not "standalone"; it is
-"libgit2 and libxml2 do not come back", checked against an actual
-`aro build` output which is then run. Both of those regressions
-happened once already and nothing noticed — `-lxml2` outlived Kanna
-by an entire migration, and libgit2 was linked into every binary
-whether or not the program used Git. A gate that blocks on a true
-claim is worth more than one that aspires and is switched off.
+The glibc gates watch regressions that happened once already and
+went unnoticed — `-lxml2` outlived Kanna by an entire migration
+(#456), and libgit2 was linked into every binary whether or not the
+program used Git (#455).
+
+**FoundationEssentials** (#451–#453, #621, #623) is quality work:
+`AROLock` instead of `NSLock`, the standard library's `Regex`
+instead of ICU, an `AROCalendar` that does not need `TimeZone`. It
+no longer stands between any configuration and a static binary.
 
 **Windows fully-static** (#461) is blocked on the Swift toolchain,
-not on ARO. The static CRT half is done; the runtime half needs
-static Swift archives for Windows, which the toolchain does not
-ship. `WindowsCRT.requiresSwiftRuntimeDLLs` is the one place to
-change when it does.
+not on ARO: it needs static Swift archives for Windows, which the
+toolchain does not ship. Until then both modes link the DLL CRT, and
+`WindowsCRT.requiresSwiftRuntimeDLLs` is the one place to change
+when it does.

@@ -335,6 +335,7 @@ struct BuildCommand: AsyncParsableCommand {
             outputPluginsDir: outputManagedPluginsDirEarly,
             staticBuildDir: layout.staticPluginsDir,
             linkMode: effectiveLinkMode,
+            buildTarget: buildTarget,
             verbose: verbose
         )
         let compiledPlugins = try await pluginCompiler.compile(buildDir: buildDir)

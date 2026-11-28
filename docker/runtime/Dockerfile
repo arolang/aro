@@ -62,8 +62,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libstdc++6 \
     libatomic1 \
-    libxml2 \
-    libzmq5 \
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user for running applications
@@ -79,11 +77,11 @@ USER aro
 # dependencies whatsoever — `ldd` reports "not a dynamic executable". That one
 # needs no base image at all:
 #
-#   FROM scratch
+#   FROM ghcr.io/arolang/aro-runtime-static:latest   # scratch + TLS roots
 #   COPY --from=builder /app/myapp /myapp
-#   COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 #   ENTRYPOINT ["/myapp"]
 #
-# The certificate bundle is still worth copying: a program that makes HTTPS
-# requests needs roots to verify against wherever it runs.
+# docker/runtime-static is that image. libxml2 and libzmq5 are not installed
+# here any more either: no produced binary links libxml2 (GitLab #456), and
+# libzmq is the toolchain's (`aro kernel`), never an application's.
 # =============================================================================

@@ -69,7 +69,7 @@ public struct ProbeAction: ActionImplementation {
         if let existingClient = context.service(URLSessionHTTPClient.self) {
             urlClient = existingClient
         } else {
-            let newClient = URLSessionHTTPClient()
+            let newClient = URLSessionHTTPClient.shared  // never released: see `shared`
             context.register(newClient)
             urlClient = newClient
         }

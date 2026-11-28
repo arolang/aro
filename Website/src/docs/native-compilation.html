@@ -308,18 +308,22 @@
                 </tr>
                 <tr>
                     <td>Linux (glibc)</td>
-                    <td>Swift, Foundation and libgit2 linked in. The C runtime, libcurl and libz stay dynamic &mdash;
+                    <td>Swift, Foundation and libgit2 linked in, and libstdc++ and libz when the build host has
+                        their archives. libc, libm, libpthread, libdl and libcurl stay dynamic &mdash;
                         it runs on <code>debian:bookworm-slim</code> with <code>libcurl4</code> and
                         <code>ca-certificates</code>, and no Swift installed.</td>
                 </tr>
                 <tr>
                     <td>Linux (<code>--target linux-musl</code>)</td>
                     <td>Nothing. <code>ldd</code> reports &ldquo;not a dynamic executable&rdquo;; it runs on
-                        <code>scratch</code>.</td>
+                        <code>scratch</code>, <code>alpine</code> and <code>debian:bookworm-slim</code> with nothing
+                        installed. Full Foundation is linked statically from the Swift Static Linux SDK.</td>
                 </tr>
                 <tr>
                     <td>Windows</td>
-                    <td>Static C runtime; the Swift runtime is resolved from the system.</td>
+                    <td><code>aro build</code> does not run on Windows yet (no LLVM there). Even then, a static
+                        <code>.exe</code> is not possible: the Swift runtime ships only as DLLs, so both modes keep
+                        the DLL C runtime rather than mix two.</td>
                 </tr>
             </tbody>
         </table>
@@ -336,11 +340,19 @@ aro build ./MyApp --optimize
 aro build ./MyApp --release
 
 <span class="code-comment"># Dynamic linking: smaller binary, resolves Swift/libgit2 from the host</span>
-<span class="code-comment"># (Linux also copies libswift*.so next to the binary; rpath=$ORIGIN)</span>
+<span class="code-comment"># (Linux also copies libswift*.so next to the binary; rpath=$ORIGIN.</span>
+<span class="code-comment">#  macOS copies libgit2 and its deps beside it as @executable_path/...)</span>
 aro build ./MyApp --dynamic
 
 <span class="code-comment"># Fully static Linux binary: no dynamic dependencies at all</span>
 aro build ./MyApp --target linux-musl
+
+<span class="code-comment"># ...for a specific CPU, also as a cross build from macOS</span>
+aro build ./MyApp --target x86_64-linux-musl
+aro build ./MyApp --target aarch64-linux-musl
+
+<span class="code-comment"># List what a build for that target needs, and what is missing</span>
+aro build --check-toolchain --target linux-musl ./MyApp
 
 <span class="code-comment"># macOS distribution: sign (hardened runtime implied) and notarize.</span>
 <span class="code-comment"># A bare executable cannot be stapled, so ship the .zip this produces.</span>
@@ -372,7 +384,7 @@ aro build ./MyApp --keep-intermediate</code></pre>
             </div>
             <div class="benefit-card">
                 <h4>Cross-Platform</h4>
-                <p>LLVM targets macOS (arm64, x86_64) and Linux (x86_64, arm64).</p>
+                <p>LLVM targets macOS (arm64, x86_64) and Linux (x86_64, arm64), and fully static Linux binaries cross-build from either.</p>
             </div>
         </div>
 
@@ -443,13 +455,36 @@ entry:
         <ul>
             <li><strong>macOS</strong>: arm64 (Apple Silicon), x86_64 (Intel)</li>
             <li><strong>Linux</strong>: x86_64, arm64</li>
+            <li><strong>Linux, fully static (musl)</strong>: x86_64, arm64 &mdash; built with
+                <code>--target</code> on Linux or macOS</li>
         </ul>
+
+        <h3>Fully static Linux binaries</h3>
+        <p>
+            <code>--target linux-musl</code> emits objects for the target triple and links them with
+            <code>ld.lld</code> against the Swift Static Linux SDK, so the build machine can be macOS
+            or a Linux box of the other CPU. It needs three pieces built for the target, and never
+            substitutes glibc ones: the SDK (<code>swift sdk install &lt;url&gt; --checksum &lt;sha&gt;</code>,
+            the <code>swift-&lt;ver&gt;-RELEASE_static-linux-0.1.0</code> bundle), a musl
+            <code>libARORuntime.a</code>, and a musl <code>libgit2.a</code>
+            (<code>Scripts/build-static-libgit2.sh --musl --arch &lt;arch&gt;</code>). A missing one is an
+            error naming the fix; <code>--check-toolchain</code> lists them all. On macOS,
+            <code>ld.lld</code> comes from <code>brew install lld</code>.
+        </p>
+        <p>
+            For containers, a glibc <code>--static</code> binary runs on the <code>aro-runtime</code>
+            image (debian-slim with libcurl and TLS roots), and a musl binary on
+            <code>aro-runtime-static</code>: <code>scratch</code> plus
+            <code>/etc/ssl/certs/ca-certificates.crt</code>.
+        </p>
 
         <h3>Requirements</h3>
         <ul>
             <li>LLVM toolchain (<code>brew install llvm</code> on macOS)</li>
             <li>C compiler (clang preferred)</li>
             <li>Swift toolchain (for building AROCRuntime)</li>
+            <li>For <code>--target *-linux-musl</code>: <code>ld.lld</code> and the Swift Static Linux SDK
+                &mdash; or the link-only copy bundled with ARO, which needs no Swift toolchain</li>
         </ul>
 
         <h2>Plugins in a Standalone Binary</h2>
@@ -461,6 +496,14 @@ entry:
             several can coexist. Nothing is <code>dlopen</code>ed at run time.
             <code>--dynamic</code> instead ships each plugin's shared library beside the binary
             and loads it at startup, the way the interpreter does.
+        </p>
+        <p>
+            Under <code>--target linux-musl</code> native plugins are rebuilt for the target
+            (Swift with <code>--swift-sdk</code>, Rust for <code>&lt;arch&gt;-unknown-linux-musl</code>
+            after <code>rustup target add</code>, C with clang <code>--target</code> and the SDK's
+            sysroot); host-built objects are never reused. Python plugins are refused there.
+            A fully static binary cannot <code>dlopen</code>, so plugins installed after the build
+            need a <code>--dynamic</code> build for the native target.
         </p>
 
         <h3>Python plugins</h3>

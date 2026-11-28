@@ -104,6 +104,10 @@ aro build ./MyApp
 | `--optimize` | Enable LLVM optimizations (O2) |
 | `--emit-llvm` | Output LLVM IR file for inspection |
 | `--keep-intermediate` | Preserve `.ll` and `.o` files |
+| `--static` | Link mode; the default (see Linking below) |
+| `--dynamic` | Link mode: resolve the Swift runtime and libgit2 outside the binary |
+| `--target <t>` | `native` (default), `linux-musl`, `x86_64-linux-musl`, `aarch64-linux-musl` |
+| `--check-toolchain` | List the tools and archives a build for `--target` needs, then exit (1 if one is missing) |
 
 ### Examples
 
@@ -119,7 +123,31 @@ aro build ./MyApp --emit-llvm
 
 # Keep intermediate files for debugging
 aro build ./MyApp --keep-intermediate
+
+# Fully static Linux binary, also as a cross build from macOS
+aro build ./MyApp --target aarch64-linux-musl
+
+# What would that build need, and what is missing?
+aro build --check-toolchain --target aarch64-linux-musl ./MyApp
 ```
+
+### Linking
+
+What a built binary depends on is specified per platform in **ARO-0093**;
+this is the summary.
+
+| Platform | `--static` (default) | `--dynamic` | `--target *-linux-musl` |
+|----------|----------------------|-------------|--------------------------|
+| macOS | system-only dependencies (`/usr/lib`, `/System`), minimum macOS N; the Swift runtime is the OS's | libgit2 and its non-system dependencies copied beside the binary as `@executable_path/…`, re-signed ad hoc | cross build: a fully static Linux binary |
+| Linux (glibc) | Swift, Foundation, libgit2 (and libstdc++, libz when the host has archives) linked in; libc, libm, libpthread, libdl, libcurl dynamic | Swift `.so`s copied beside the binary, `rpath=$ORIGIN` | fully static: `ldd` says "not a dynamic executable" |
+| Windows | `aro build` does not run (no LLVM there); a static `.exe` is not possible while the Swift runtime is DLL-only | — | — |
+
+`--static` and `--dynamic` are mutually exclusive, and `--dynamic` is refused
+with a musl target, whose SDK ships archives only. The musl target links
+against the Swift Static Linux SDK (full Foundation included) and needs a musl
+`libARORuntime.a` and `libgit2.a`; objects are emitted for the target triple
+and linked with `ld.lld`, so the host may be macOS or the other CPU. A missing
+piece is an error naming the fix, never a fallback to glibc.
 
 ### Output Structure
 
@@ -515,6 +543,7 @@ All built-in actions are exposed as C-callable functions:
 | macOS | x86_64 (Intel) | Supported |
 | Linux | x86_64 | Supported |
 | Linux | arm64 | Supported |
+| Linux (musl, fully static) | x86_64, arm64 | Supported — `--target`, buildable from macOS or either Linux CPU |
 | Windows | x86_64 | Not supported — `aro build` is compiled out (GitLab #613) |
 
 ### Requirements
@@ -524,6 +553,8 @@ All built-in actions are exposed as C-callable functions:
 | LLVM | Compile IR to object code | `brew install llvm@20` (macOS), `apt-get install llvm-20` (Linux) |
 | Clang | Link object files | Included with Xcode / LLVM |
 | Swift | Build ARORuntime | Swift 6.3+ toolchain |
+| `ld.lld` | Link a musl target | `brew install lld` (macOS); ships with the Swift toolchain on Linux |
+| Static Linux SDK | musl sysroot and static archives | `swift sdk install <url> --checksum <sha>` (ARO-0093) |
 
 ### Target Triple Examples
 
@@ -539,6 +570,10 @@ target triple = "x86_64-unknown-linux-gnu"
 
 ; Linux ARM64
 target triple = "aarch64-unknown-linux-gnu"
+
+; --target x86_64-linux-musl / aarch64-linux-musl
+target triple = "x86_64-unknown-linux-musl"
+target triple = "aarch64-unknown-linux-musl"
 ```
 
 ---
@@ -599,9 +634,9 @@ per-platform contract, the verification script and the reasons. In summary:
 | ARO code | compiled in | compiled in | compiled in |
 | ARORuntime | statically linked | statically linked | statically linked |
 | Swift runtime | statically linked on Linux; on macOS it is `/usr/lib/swift`, part of the OS — Apple ships no static one | resolved from the host, `.so` files copied beside the binary on Linux | statically linked |
-| Foundation | statically linked from `swift_static/linux` | dynamic | statically linked (`FoundationEssentials`) |
-| libgit2 | statically linked | resolved from the host | statically linked |
-| System libraries | dynamic (libc, libm, libstdc++, libz, libcurl) | dynamic | **none** |
+| Foundation | statically linked from `swift_static/linux` | dynamic | statically linked (full Foundation, from the Static Linux SDK) |
+| libgit2 | statically linked | resolved from the host on Linux; on macOS copied beside the binary as `@executable_path/…` | statically linked (musl build) |
+| System libraries | dynamic (Linux: libc, libm, libpthread, libdl, libcurl) | dynamic | **none** |
 
 `--static` is the default. `--dynamic` is the smaller binary that resolves the
 runtime from the machine it runs on, and the two are mutually exclusive.

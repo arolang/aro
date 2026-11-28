@@ -45,6 +45,12 @@ struct PluginCompiler: Sendable {
     /// plugin's shared library beside the binary and loads it at startup. The
     /// stage used to run without knowing which it was in (GitLab #815).
     let linkMode: CCompiler.LinkMode
+    /// What the plugin objects are compiled for (GitLab #459). Under a musl
+    /// target every native plugin is rebuilt for that triple — Swift with
+    /// `--swift-sdk`, Rust with `--target <arch>-unknown-linux-musl`, C with
+    /// clang against the SDK's sysroot — and objects a host build left
+    /// behind are never picked up: they are glibc or Mach-O objects.
+    let buildTarget: BuildTarget
     /// Whether to print progress to stdout.
     let verbose: Bool
 
@@ -53,13 +59,20 @@ struct PluginCompiler: Sendable {
         outputPluginsDir: URL,
         staticBuildDir: URL,
         linkMode: CCompiler.LinkMode,
+        buildTarget: BuildTarget = .native,
         verbose: Bool
     ) {
         self.sourcePluginsDir = sourcePluginsDir
         self.outputPluginsDir = outputPluginsDir
         self.staticBuildDir = staticBuildDir
         self.linkMode = linkMode
+        self.buildTarget = buildTarget
         self.verbose = verbose
+    }
+
+    /// `swift build` arguments that select the musl SDK, or none.
+    var swiftSDKArguments: [String] {
+        buildTarget.triple.map { ["--swift-sdk", $0] } ?? []
     }
 
     /// Everything the build flow needs from plugin pre-compilation, ready to feed
@@ -210,7 +223,10 @@ struct PluginCompiler: Sendable {
                     sourcePluginDir.appendingPathComponent(".build-aro"),
                     sourcePluginDir.appendingPathComponent(".build"),
                 ]
-                let spmBuildDir = spmBuildCandidates.first(where: { FileManager.default.fileExists(atPath: $0.path) })
+                // A musl build gets a scratch path of its own, so a host build's
+                // products are never mistaken for the target's (GitLab #459).
+                let spmBuildDir = buildTarget.triple.map { pluginDir.appendingPathComponent(".build-aro-\($0)") }
+                    ?? spmBuildCandidates.first(where: { FileManager.default.fileExists(atPath: $0.path) })
                     ?? sourcePluginDir.appendingPathComponent(".build-aro")
                 // Determine which directory contains the Package.swift for --show-bin-path
                 let packageDir = FileManager.default.fileExists(atPath: pluginDir.appendingPathComponent("Package.swift").path) ? pluginDir : sourcePluginDir
@@ -233,12 +249,14 @@ struct PluginCompiler: Sendable {
                 var packageBinPath: URL? = nil
                 if hasPackageManifest {
                     let built = Self.buildSwiftPackage(
-                        packageDir: packageDir, scratchPath: spmBuildDir, verbose: verbose
+                        packageDir: packageDir, scratchPath: spmBuildDir, verbose: verbose,
+                        extraArguments: swiftSDKArguments
                     )
                     if !built, verbose {
                         print("  swift build failed for '\(pluginName)'; falling back to whatever artifacts exist")
                     }
-                    packageBinPath = Self.swiftPackageBinPath(packageDir: packageDir, scratchPath: spmBuildDir)
+                    packageBinPath = Self.swiftPackageBinPath(packageDir: packageDir, scratchPath: spmBuildDir,
+                                                              extraArguments: swiftSDKArguments)
                 }
 
                 // A `--dynamic` build bakes nothing in: the plugin's shared
@@ -294,10 +312,14 @@ struct PluginCompiler: Sendable {
                 // staticlib is present we run `cargo rustc --crate-type=staticlib`
                 // ourselves — Rust users no longer need to add `staticlib` manually.
                 if objectFiles.isEmpty {
+                    // Under musl, cargo builds for the target and files it under
+                    // target/<rust triple>/release.
+                    let rustTarget = buildTarget.architecture.map { "\($0)-unknown-linux-musl" }
+                    let releaseDir = rustTarget.map { "target/\($0)/release" } ?? "target/release"
                     let cargoCandidates: [(project: URL, target: URL)] = [
-                        (sourcePluginDir, sourcePluginDir.appendingPathComponent("target/release")),
+                        (sourcePluginDir, sourcePluginDir.appendingPathComponent(releaseDir)),
                         (sourcePluginDir.appendingPathComponent("src"),
-                         sourcePluginDir.appendingPathComponent("src/target/release")),
+                         sourcePluginDir.appendingPathComponent("src/\(releaseDir)")),
                     ]
 
                     for candidate in cargoCandidates {
@@ -310,7 +332,8 @@ struct PluginCompiler: Sendable {
                                 print("  No staticlib for '\(pluginName)', running cargo rustc --crate-type=staticlib")
                             }
                             do {
-                                try Self.produceRustStaticLib(at: candidate.project, verbose: verbose)
+                                try Self.produceRustStaticLib(at: candidate.project, verbose: verbose,
+                                                              rustTarget: rustTarget)
                             } catch {
                                 print("Error: cargo failed to produce staticlib for '\(pluginName)': \(error)")
                                 print("  Hint: ensure cargo is on PATH and the crate compiles cleanly.")
@@ -329,8 +352,9 @@ struct PluginCompiler: Sendable {
                 // Strategy 3: Find .o from direct C compilation. Also search
                 // the source plugin dir: compileSingleManagedPlugin only writes
                 // a .dylib to the output, so any pre-existing .o files live
-                // alongside the C sources in the source tree.
-                if objectFiles.isEmpty {
+                // alongside the C sources in the source tree. Never under musl:
+                // whatever compiled those was the host's compiler.
+                if objectFiles.isEmpty, !buildTarget.isMusl {
                     let searchDirs = [
                         pluginDir, pluginDir.appendingPathComponent("src"),
                         sourcePluginDir, sourcePluginDir.appendingPathComponent("src"),
@@ -369,8 +393,9 @@ struct PluginCompiler: Sendable {
                         for cFile in cFiles {
                             let oPath = pluginWorkDir.appendingPathComponent(cFile.deletingPathExtension().lastPathComponent + ".o").path
                             let compileProcess = Process()
-                            compileProcess.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
-                            compileProcess.arguments = ["-c", "-fPIC", "-O2"] + includeFlags + ["-o", oPath, cFile.path]
+                            let (cc, targetFlags) = try cCompilerForTarget()
+                            compileProcess.executableURL = URL(fileURLWithPath: cc)
+                            compileProcess.arguments = ["-c", "-fPIC", "-O2"] + targetFlags + includeFlags + ["-o", oPath, cFile.path]
                             compileProcess.standardOutput = FileHandle.nullDevice
                             compileProcess.standardError = FileHandle.nullDevice
                             // A launch failure (no clang at that path) must not
@@ -475,6 +500,16 @@ struct PluginCompiler: Sendable {
             throw exit
         } catch {
             print("Warning: Failed to compile managed plugins: \(error)")
+        }
+
+        // A fully static musl binary cannot carry a Python plugin: CPython and
+        // its C extensions are glibc builds, and there is no dlopen to load
+        // them with (GitLab #459). Refused by name, before anything links.
+        if hasPythonPlugins, buildTarget.isMusl {
+            print("Error: --target \(buildTarget.rawValue) cannot include Python plugins (\(pythonPluginNames.joined(separator: ", "))).")
+            print("  A fully static binary has no Python interpreter to run them and no dlopen to load one.")
+            print("  Build for the native target instead (aro build, or --dynamic).")
+            throw ExitCode.failure
         }
 
         // If Python plugins were found, find libpython and prepare deps
@@ -723,11 +758,13 @@ struct PluginCompiler: Sendable {
     /// `/usr/bin/swift` does not exist on every host — the Linux CI image
     /// installs Swift to /usr/share/swift/usr/bin — so `resolveSwiftExecutable`
     /// probes known locations and respects `$SWIFT` before giving up.
-    static func swiftPackageBinPath(packageDir: URL, scratchPath: URL) -> URL? {
+    static func swiftPackageBinPath(packageDir: URL, scratchPath: URL,
+                                    extraArguments: [String] = []) -> URL? {
         guard let swiftPath = resolveSwiftExecutable() else { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: swiftPath)
         process.arguments = ["build", "-c", "release", "--show-bin-path", "--scratch-path", scratchPath.path]
+            + extraArguments
         process.currentDirectoryURL = packageDir
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -926,19 +963,39 @@ struct PluginCompiler: Sendable {
         return destination
     }
 
+    /// The C compiler and target flags for a plugin's C sources: the host's
+    /// clang for a native build, clang against the Static Linux SDK's sysroot
+    /// for a musl one (GitLab #459).
+    func cCompilerForTarget() throws -> (String, [String]) {
+        guard let triple = buildTarget.triple, let llvmTriple = buildTarget.llvmTriple else {
+            #if os(macOS)
+            return ("/usr/bin/clang", [])
+            #else
+            return (Toolchain.find("clang") ?? "/usr/bin/clang", [])
+            #endif
+        }
+        guard let sdk = StaticLinuxSDK.locate(triple: triple, executablePath: CommandLine.arguments.first) else {
+            print("Error: --target \(buildTarget.rawValue): no Static Linux SDK to compile C plugins against.")
+            throw ExitCode.failure
+        }
+        let clang = (try? CCompiler.muslLinker().clang) ?? Toolchain.find("clang") ?? "clang"
+        return (clang, ["--target=\(llvmTriple)", "--sysroot=\(sdk.sysroot)"])
+    }
+
     /// Build a Swift package plugin so its object files exist.
     ///
     /// Returns whether `swift build -c release` succeeded. Failure is not fatal
     /// on its own: the caller still looks for objects, and reports the real
     /// problem if there are none.
-    static func buildSwiftPackage(packageDir: URL, scratchPath: URL, verbose: Bool) -> Bool {
+    static func buildSwiftPackage(packageDir: URL, scratchPath: URL, verbose: Bool,
+                                  extraArguments: [String] = []) -> Bool {
         guard let swiftPath = resolveSwiftExecutable() else { return false }
         if verbose {
-            print("  swift build -c release (\(packageDir.lastPathComponent))")
+            print("  swift build -c release \(extraArguments.joined(separator: " ")) (\(packageDir.lastPathComponent))")
         }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: swiftPath)
-        process.arguments = ["build", "-c", "release", "--scratch-path", scratchPath.path]
+        process.arguments = ["build", "-c", "release", "--scratch-path", scratchPath.path] + extraArguments
         process.currentDirectoryURL = packageDir
         // Same reason cargo gets this environment: an installation that points
         // DYLD_LIBRARY_PATH at our LLVM would force that libLLVM on the Swift
@@ -1063,7 +1120,7 @@ struct PluginCompiler: Sendable {
     /// Most ARO Rust plugins only declare `cdylib`, but static linking into the
     /// host binary needs a staticlib — we build it transparently rather than
     /// asking every plugin author to edit their Cargo.toml.
-    static func produceRustStaticLib(at projectDir: URL, verbose: Bool) throws {
+    static func produceRustStaticLib(at projectDir: URL, verbose: Bool, rustTarget: String? = nil) throws {
         // The candidate list moved to `Toolchain` (GitLab #733), which `aro
         // plugins rebuild` was already searching through a second, differently
         // ordered copy of its own.
@@ -1074,6 +1131,7 @@ struct PluginCompiler: Sendable {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: cargoPath)
         process.arguments = ["rustc", "--release", "--crate-type=staticlib"]
+            + (rustTarget.map { ["--target", $0] } ?? [])
         process.currentDirectoryURL = projectDir
         // rustc brings its own LLVM; ours must not be forced on it.
         process.environment = ToolchainEnvironment.forExternalToolchain()

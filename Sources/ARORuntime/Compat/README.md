@@ -4,26 +4,31 @@
 requires a full Swift toolchain install — only `clang` (already used as the link
 driver in `AROCompiler/Linker.swift`) plus the bundled static Swift stdlib.
 
-## Why full `Foundation` is the blocker — **for musl**
+## Full `Foundation` is not a blocker — for glibc or for musl
 
-This section used to say that full `Foundation` is dynamic-only on Linux and
-not shipped in `swift_static/linux`, which was the stated reason a `--static`
-glibc build could not be standalone. **That was wrong** (GitLab #600): the
-toolchain ships `libFoundation.a`, `libFoundationNetworking.a` and the rest,
-and `Linker.swift` links them inside the `-Bstatic` bracket now. A glibc
-`--static` binary needs no Swift or Foundation on the host.
+This section used to say full `Foundation` was the blocker twice over. Both
+claims were wrong:
 
-What remains true is the narrower claim, and it is the one this layer exists
-for: full `Foundation` is not **musl**-static-safe. It reaches ICU, libcurl and
-libxml, none of which the Swift Static Linux SDK provides.
-`FoundationEssentials` (the pure-Swift core: `Data`, `String`, `Date`,
-`JSONEncoder`, `URL`, `FileManager`) is. So the path to a binary with *no*
-dynamic dependencies at all — `--target linux-musl`, ARO-0093 §Linux — is to
-move every source file off full `Foundation` and onto `FoundationEssentials`,
-isolating the handful of places that genuinely need OS-facing APIs.
+- **glibc** (GitLab #600): the toolchain ships `libFoundation.a`,
+  `libFoundationNetworking.a` and the rest in `swift_static/linux`, and
+  `Linker.swift` links them inside the `-Bstatic` bracket. A glibc `--static`
+  binary needs no Swift or Foundation on the host.
+- **musl** (GitLab #622): the claim was that full `Foundation` is not
+  musl-static-safe because it reaches ICU, libcurl and libxml. The Swift Static
+  Linux SDK ships `libFoundation.a`, `libFoundationNetworking.a`,
+  `libFoundationXML.a` and `lib_FoundationICU.a`, with static `libcurl.a`,
+  `libxml2.a`, `libssl.a`, `libcrypto.a`, `libz.a` and `libc++.a` behind them.
+  `aro build --target linux-musl` links full Foundation and produces a binary
+  with no dynamic dependencies at all (ARO-0093 §The musl target). What that
+  target had actually been missing were musl builds of `libARORuntime.a` and
+  `libgit2.a` (GitLab #606).
 
-The practical consequence of the correction: this migration is a prerequisite
-for the musl target, not for a standalone glibc build. The latter works today.
+So this layer (GitLab #451–#453, #621, #623) is **quality work**, not a
+prerequisite for any static binary: `AROLock` instead of `NSLock`, the standard
+library's `Regex` instead of ICU-backed `NSRegularExpression`, Foundation-free
+ISO 8601, and an `AROCalendar` that does not need `Calendar`/`TimeZone`. Each
+removes a dependency on a large, platform-variable API surface; none of them
+gates a link.
 
 ## Inventory (at branch `feature/staticly`)
 
@@ -98,13 +103,12 @@ non-Essentials APIs they use:
    `staticLink` mode links `swift_static/linux` archives, Foundation included,
    and carries no rpath into the build machine's toolchain. It did not need
    Foundation to be out of the graph first; that assumption is what #600
-   corrected. What is still open here is bundling those archives in the ARO
-   release so `SWIFT_LIB_PATH` can point at them with no toolchain install.
+   corrected. For musl, `Scripts/package-musl-sdk.sh` bundles a link-only
+   copy of the Static Linux SDK at `<prefix>/lib/aro/swift-sdk/<triple>/`, so
+   an application CI box needs no Swift toolchain (GitLab #458).
 
 **Status: Phase 1 lands; the branch builds.** The repository builds and its
 tests pass on this branch — the "not expected to build cleanly yet" that stood
 here described the state at `feature/staticly`, before the work was merged
-forward, and was stale on both counts (GitLab #627). What is genuinely
-outstanding is phases 2–5: the 89 flipped files may still reach
-Foundation-only APIs that the static classification did not catch on a musl
-build, which is the configuration those phases exist for.
+forward, and was stale on both counts (GitLab #627). Phases 3b–5 remain open as
+quality work; the musl target builds and runs without them.

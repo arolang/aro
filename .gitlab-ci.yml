@@ -796,8 +796,18 @@ build:linux:
     # Removing the archive first costs one re-archive and makes its contents
     # a function of the sources that actually exist.
     - rm -f .build/release/libARORuntime.a .build/*/release/libARORuntime.a
+    # The vendored static libgit2 first, and the toolchain linked against it
+    # (GitLab #610): `Clibgit2` resolves through pkg-config, and a directory
+    # holding only libgit2.a makes its `-lgit2` pull the archive — so `aro`
+    # stops needing the distribution's libgit2.so.1.x to start. The same
+    # archive is shipped for `aro build` below. zlib1g-dev: on Linux libgit2
+    # uses the platform zlib (see build-static-libgit2.sh).
+    - apt-get update -qq && apt-get install -y --no-install-recommends cmake zlib1g-dev
+    - PREFIX="$PWD/Vendor/libgit2" ./Scripts/build-static-libgit2.sh
+    - export PKG_CONFIG_PATH="$PWD/Vendor/libgit2/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     - swift build -c release --static-swift-stdlib
-    - swift build -c release --product ARORuntime
+    - swift build -c release --product ARORuntime -Xswiftc -function-sections -Xcc -ffunction-sections -Xcc -fdata-sections
+    - echo "== aro toolchain dynamic dependencies ==" && (ldd .build/release/aro | grep -v -E "linux-vdso|ld-linux" || true)
 
     # Verify CLI works
     - .build/release/aro --help
@@ -819,8 +829,7 @@ build:linux:
     #
     # `cmake` is not in the CI image; the script requires it and says so
     # rather than producing a half-built archive.
-    - apt-get update -qq && apt-get install -y --no-install-recommends cmake
-    - PREFIX="$PWD/Vendor/libgit2" ./Scripts/build-static-libgit2.sh
+    # (built above, before the toolchain, which links it too)
     - test -f Vendor/libgit2/lib/libgit2.a
     - cp Vendor/libgit2/lib/libgit2.a aro-dist/lib/aro/libgit2.a
 
@@ -1735,6 +1744,11 @@ release:
   image: registry.gitlab.com/gitlab-org/release-cli:latest
   needs:
     - job: build:linux
+    # The musl runtime, libgit2 and link-only SDK for both architectures
+    # (GitLab #458), shipped as their own asset: ~100 MB compressed that only
+    # `--target *-linux-musl` users need.
+    - job: static:musl
+      artifacts: true
       artifacts: true
     - job: build:solaro:linux
       artifacts: true
@@ -1772,6 +1786,10 @@ release:
     - cd aro-dist
     - chmod +x aro
     - tar -czvf ../aro-linux-amd64.tar.gz aro libARORuntime.a lib/aro/libgit2.a
+    # Unpacks over an aro install (`tar xz -C <prefix>`): lib/aro/<triple>/
+    # and lib/aro/swift-sdk/ are where `aro build --target *-linux-musl`
+    # looks, so a CI box needs aro, clang, ld.lld and llc — no Swift.
+    - (cd ../aro-musl-dist && tar -czf ../aro-musl-sdk-linux.tar.gz lib)
     - cd ..
 
     # Show package contents
@@ -1794,6 +1812,7 @@ release:
   artifacts:
     paths:
       - aro-linux-amd64.tar.gz
+      - aro-musl-sdk-linux.tar.gz
       - solaro-linux-amd64.tar.gz
       - aro_kernel-py3-none-any.whl
       - aro_kernel-sdist.tar.gz
@@ -1816,6 +1835,7 @@ release:
       | Platform | Architecture | Download |
       |----------|--------------|----------|
       | Linux | x86_64 | [aro-linux-amd64.tar.gz]($CI_PROJECT_URL/-/releases/$CI_COMMIT_TAG/downloads/aro-linux-amd64.tar.gz) |
+      | Fully static Linux targets (x86_64 + aarch64, `--target *-linux-musl`) | any | [aro-musl-sdk-linux.tar.gz]($CI_PROJECT_URL/-/releases/$CI_COMMIT_TAG/downloads/aro-musl-sdk-linux.tar.gz) — unpack over the aro install |
       | SOLARO Linux | x86_64 | [solaro-linux-amd64.tar.gz]($CI_PROJECT_URL/-/releases/$CI_COMMIT_TAG/downloads/solaro-linux-amd64.tar.gz) |
       | SOLARO macOS | Apple silicon | [solaro-macos-arm64.dmg]($CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/solaro/${CI_COMMIT_TAG#v}/solaro-macos-arm64.dmg) |
       | Jupyter kernel | any | [aro_kernel-py3-none-any.whl]($CI_PROJECT_URL/-/releases/$CI_COMMIT_TAG/downloads/aro_kernel-py3-none-any.whl) |
@@ -1876,6 +1896,9 @@ release:
         - name: 'aro-linux-amd64.tar.gz'
           url: '$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_TAG/raw/aro-linux-amd64.tar.gz?job=release'
           filepath: '/aro-linux-amd64.tar.gz'
+        - name: 'aro-musl-sdk-linux.tar.gz'
+          url: '$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_TAG/raw/aro-musl-sdk-linux.tar.gz?job=release'
+          filepath: '/aro-musl-sdk-linux.tar.gz'
           link_type: 'package'
         - name: 'solaro-linux-amd64.tar.gz'
           url: '$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_TAG/raw/solaro-linux-amd64.tar.gz?job=release'
@@ -2054,6 +2077,44 @@ docker:runtime:
 # =============================================================================
 # Mastodon Stage - Post Daily Cards (scheduled pipelines only)
 # =============================================================================
+# The base image for fully static (musl) binaries: scratch + TLS roots (GitLab #625).
+docker:runtime-static:
+  stage: build
+  image:
+    name: gcr.io/kaniko-project/executor:v1.23.2-debug
+    entrypoint: [""]
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+  variables:
+    IMAGE_NAME: $CI_REGISTRY_IMAGE/aro-runtime-static
+  before_script:
+    # Create Docker config for registry authentication
+    - mkdir -p /kaniko/.docker
+    - echo "{\"auths\":{\"$CI_REGISTRY\":{\"auth\":\"$(echo -n $CI_REGISTRY_USER:$CI_REGISTRY_PASSWORD | base64 -w 0)\"}}}" > /kaniko/.docker/config.json
+  script:
+    # Determine tag
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        TAG="$CI_COMMIT_TAG"
+        DESTINATIONS="--destination=$IMAGE_NAME:$TAG --destination=$IMAGE_NAME:latest"
+      else
+        TAG="latest"
+        DESTINATIONS="--destination=$IMAGE_NAME:$TAG"
+      fi
+    # Build and push with Kaniko (remote layer cache speeds repeat builds).
+    - /kaniko/executor
+      --context=docker/runtime-static/
+      --dockerfile=docker/runtime-static/Dockerfile
+      --cache=true
+      --cache-repo=${CI_REGISTRY_IMAGE}/cache
+      --cache-ttl=168h
+      $DESTINATIONS
+
+# =============================================================================
+# Mastodon Stage - Post Daily Cards (scheduled pipelines only)
+# =============================================================================
+
 post:mastodon:
   stage: mastodon
   image: node:20-bookworm

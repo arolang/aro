@@ -26,6 +26,19 @@ public final class URLSessionHTTPClient: HTTPClientService, @unchecked Sendable 
 
     // MARK: - Initialization
 
+    /// The client the HTTP actions share for the life of the process.
+    ///
+    /// The actions used to create one per execution context and let it go
+    /// when the feature set finished. Releasing a `URLSession` without
+    /// invalidating it is a use-after-free in swift-corelibs-foundation: its
+    /// `_MultiHandle` is freed while socket teardown is still queued on a
+    /// dispatch queue, and the queued block then walks freed memory. glibc's
+    /// allocator happened to leave that memory intact; musl's reclaims it
+    /// at once, so every fully static binary that made a request segfaulted
+    /// on exit. One long-lived session also keeps connections pooled across
+    /// requests, which a session per request never could.
+    public static let shared = URLSessionHTTPClient()
+
     public init(
         eventBus: EventBus = .shared,
         timeout: TimeInterval = 30.0

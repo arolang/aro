@@ -184,10 +184,15 @@ echo 'Log "Hi" to the <console>.' | aro
 ```bash
 aro build ./MyApp              # one self-contained binary (default: --static)
 aro build ./MyApp --dynamic    # smaller binary; resolves Swift/libgit2 from the host
+aro build ./MyApp --target linux-musl          # fully static Linux binary (runs on scratch)
+aro build ./MyApp --target aarch64-linux-musl  # …for another CPU, also from macOS
+aro build --check-toolchain --target linux-musl ./MyApp   # what that build needs
 ./MyApp
 ```
 
-`--static` is the default because a single file that runs on a machine with nothing installed is the point. `--dynamic` is the other trade: the Swift runtime and libgit2 stay outside the binary and are resolved from the host at load time, which on macOS/arm64 takes a small application from 38.9 MB to 29.8 MB. Use it when the host already carries those libraries — a container built on the ARO runtime image, or a fleet where you deploy far more often than you install the toolchain. On Linux `--dynamic` also embeds `rpath=$ORIGIN` and copies the Swift `.so`s next to the binary, so the deployment unit is a directory rather than a file. The two flags are mutually exclusive, and `--dynamic` cannot be combined with `--target linux-musl`. See [Guide-Linux-Deployment](https://git.ausdertechnik.de/arolang/aro/-/wikis/Guide-Linux-Deployment) and `Proposals/ARO-0093-standalone-binaries.md`.
+`--static` is the default because a single file that runs on a machine with nothing installed is the point. `--dynamic` is the other trade: the Swift runtime and libgit2 stay outside the binary and are resolved from the host at load time, which on macOS/arm64 takes a small application from 38.9 MB to 29.8 MB. Use it when the host already carries those libraries — a container built on the ARO runtime image, or a fleet where you deploy far more often than you install the toolchain. On Linux `--dynamic` also embeds `rpath=$ORIGIN` and copies the Swift `.so`s next to the binary, so the deployment unit is a directory rather than a file. On macOS `--dynamic` copies libgit2 and its non-system dependencies beside the binary, referenced as `@executable_path/…`, and re-signs it ad hoc. The two flags are mutually exclusive, and `--dynamic` cannot be combined with `--target linux-musl`.
+
+`--target linux-musl` (or `x86_64-linux-musl` / `aarch64-linux-musl`) is the one build with no dynamic dependencies at all: `ldd` says "not a dynamic executable", and it runs on `FROM scratch`, alpine or debian-slim with nothing installed. It links full Foundation from the Swift Static Linux SDK and needs, for the target, that SDK, a musl `libARORuntime.a` and a musl `libgit2.a`, plus `ld.lld` (`brew install lld` on macOS). Because objects are emitted for the target triple, it works as a cross build from macOS or the other CPU. `--check-toolchain` lists what is missing and how to get it. See [Guide-Linux-Deployment](https://git.ausdertechnik.de/arolang/aro/-/wikis/Guide-Linux-Deployment) and `Proposals/ARO-0093-standalone-binaries.md`.
 
 Plugins in Swift, Rust, C, C++, Python or ARO itself live in `Plugins/` and add actions
 (`Markdown.ToHTML the <html> from <source>.`) and qualifiers (`<x: markdown.render>`).
@@ -202,6 +207,9 @@ Most of ARO works everywhere. This table is the contract; please keep it current
 | `aro run`, `check`, `compile`, `test` | ✅ | ✅ | ✅ |
 | `aro repl`, `repl --json` | ✅ | ✅ | ✅ ⁹ |
 | `aro build` | ✅ | ✅ | ❌ ¹ |
+| `aro build --static` (default, one file) | ✅ ¹⁴ | ✅ ¹⁴ | ❌ ¹ ¹⁴ |
+| `aro build --dynamic` | ✅ | ✅ | ❌ ¹ |
+| `aro build --target linux-musl` (fully static) | ✅ cross ¹⁵ | ✅ ¹⁵ | ❌ ¹ |
 | `aro test --compiled`, `aro build --tests` | ✅ | ✅ | ❌ ¹ |
 | `aro build` with a Python plugin | ⚠️ ¹¹ | ⚠️ ¹¹ | ❌ ¹ |
 | **Services** ||||
@@ -253,6 +261,16 @@ Most of ARO works everywhere. This table is the contract; please keep it current
    protocol) but not through `aro kernel`, which is not built there (¹⁰).
    Where nobody can answer, the statement fails with the reason rather than
    waiting — ARO-0091 §Interactive input, GitLab #690
+¹⁴ what "static" can mean differs: macOS — system-only dependencies
+   (`/usr/lib`, `/System`) and a minimum macOS, since Apple ships no static
+   Swift runtime and libSystem cannot be static; Linux glibc — Swift,
+   Foundation and libgit2 inside, libc, libm, libpthread, libdl and libcurl
+   dynamic (GitLab #626); Windows — not possible while the Swift runtime is
+   DLL-only, so both modes keep the DLL CRT (GitLab #461, #613). ARO-0093
+¹⁵ needs the Swift Static Linux SDK, a musl `libARORuntime.a` and
+   `libgit2.a` for the target, and `ld.lld`; x86_64 and aarch64, cross-buildable
+   from macOS or the other CPU (GitLab #614, #615). Native plugins are rebuilt
+   for the target; Python plugins are refused — GitLab #459, #606
 
 `MISSING.md` is the fuller list of what is absent, and why.
 

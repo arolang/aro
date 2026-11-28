@@ -14,7 +14,7 @@
 # dylib. So we build one whose dependencies are only ever things
 # the target already has:
 #
-#   bundled zlib          no libz
+#   platform zlib         Linux (see below); bundled on macOS
 #   bundled HTTP parser   no llhttp
 #   builtin regex         no libpcre
 #   SSH off               no libssh2
@@ -192,7 +192,25 @@ case "$(uname -s)" in
   *)      TLS_BACKEND="OFF" ;;
 esac
 
-echo "==> configuring (TLS: $TLS_BACKEND)"
+# zlib: the platform's on Linux, bundled on macOS.
+#
+# libgit2's bundled zlib is compiled with NO_GZIP. In a static link its
+# `inflate` and friends are a second zlib beside the one libcurl uses for
+# FoundationNetworking, and whichever archive the linker meets first
+# defines the symbols for both — so HTTP responses arrived gzip-encoded and
+# failed with "Unknown failure within decompression software", and the
+# process aborted on exit (found running the examples under --target
+# linux-musl). On Linux the link already names -lz (the SDK's libz.a under
+# musl, the host's otherwise), so libgit2 uses that one zlib. If cmake finds
+# no zlib it falls back to the bundled copy. On macOS URLSession is Apple's
+# and links no zlib into the binary, so nothing can collide.
+case "$(uname -s)" in
+  Darwin) BUNDLED_ZLIB=ON ;;
+  *)      BUNDLED_ZLIB=OFF ;;
+esac
+[ "$MUSL" = 1 ] && BUNDLED_ZLIB=OFF
+
+echo "==> configuring (TLS: $TLS_BACKEND, bundled zlib: $BUNDLED_ZLIB)"
 cmake -S "$SRC" -B "$SRC/build" \
   ${CMAKE_CROSS[@]+"${CMAKE_CROSS[@]}"} \
   -DCMAKE_BUILD_TYPE=Release \
@@ -206,7 +224,7 @@ cmake -S "$SRC" -B "$SRC/build" \
   -DUSE_HTTPS="$TLS_BACKEND" \
   -DUSE_SHA1=CollisionDetection \
   -DUSE_HTTP_PARSER=builtin \
-  -DUSE_BUNDLED_ZLIB=ON \
+  -DUSE_BUNDLED_ZLIB="$BUNDLED_ZLIB" \
   -DREGEX_BACKEND=builtin \
   >/dev/null
 
