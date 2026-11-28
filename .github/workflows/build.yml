@@ -341,6 +341,71 @@ jobs:
   # ===========================================================================
   # macOS Build & Test
   # ===========================================================================
+  # Fully static Linux targets (GitLab #454, #458): the musl runtime and
+  # libgit2 for x86_64 and aarch64 plus the link-only Static Linux SDK, packaged
+  # as aro-musl-sdk-linux.tar.gz — the same asset GitLab's static:musl builds.
+  # Unpacked over an aro install it is everything `aro build --target
+  # *-linux-musl` needs besides clang, ld.lld and llc.
+  linux-musl:
+    needs: test
+    name: Linux (musl SDK)
+    runs-on: ubuntu-latest
+    container:
+      image: swift:6.3-jammy
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install tools and the Static Linux SDK
+        shell: bash
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq cmake pkg-config curl ca-certificates python3 >/dev/null
+          SWIFT_VER="$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9][0-9.]*\).*/\1/p' | head -1)"
+          read -r SDK_URL SDK_SUM < <(python3 - "$SWIFT_VER" <<'PY'
+          import json, sys, urllib.request
+          want = sys.argv[1]
+          for r in json.load(urllib.request.urlopen("https://www.swift.org/api/v1/install/releases.json")):
+              if r["name"] != want:
+                  continue
+              for p in r["platforms"]:
+                  if p.get("platform") == "static-sdk":
+                      v = p["version"]
+                      print(f"https://download.swift.org/swift-{want}-release/static-sdk/swift-{want}-RELEASE/"
+                            f"swift-{want}-RELEASE_static-linux-{v}.artifactbundle.tar.gz", p["checksum"])
+                      sys.exit(0)
+          sys.exit(f"no Static Linux SDK listed for Swift {want}")
+          PY
+          )
+          swift sdk install "$SDK_URL" --checksum "$SDK_SUM"
+
+      - name: Build the musl runtime and libgit2 (x86_64 + aarch64)
+        shell: bash
+        run: |
+          chmod +x Scripts/*.sh
+          mkdir -p aro-musl-dist/lib/aro
+          for ARCH in x86_64 aarch64; do
+            TRIPLE="${ARCH}-swift-linux-musl"
+            ./Scripts/build-static-libgit2.sh --musl --arch "$ARCH"
+            PKG_CONFIG_PATH="$PWD/Vendor/libgit2-musl/$ARCH/lib/pkgconfig" \
+            PKG_CONFIG_LIBDIR="$PWD/Vendor/libgit2-musl/$ARCH/lib/pkgconfig" \
+              swift build -c release --swift-sdk "$TRIPLE" --product ARORuntime \
+                -Xswiftc -function-sections -Xcc -ffunction-sections -Xcc -fdata-sections
+            mkdir -p "aro-musl-dist/lib/aro/$TRIPLE"
+            cp ".build/$TRIPLE/release/libARORuntime.a" "aro-musl-dist/lib/aro/$TRIPLE/"
+            cp "Vendor/libgit2-musl/$ARCH/lib/libgit2.a" "aro-musl-dist/lib/aro/$TRIPLE/"
+            ./Scripts/package-musl-sdk.sh --out aro-musl-dist/lib/aro/swift-sdk --arch "$ARCH"
+          done
+          (cd aro-musl-dist && tar -czf ../aro-musl-sdk-linux.tar.gz lib)
+          ls -la aro-musl-sdk-linux.tar.gz
+
+      - name: Upload musl SDK asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: aro-musl-sdk-linux
+          path: aro-musl-sdk-linux.tar.gz
+          retention-days: 30
+
   macos:
     needs: test
     name: macOS
@@ -2061,7 +2126,7 @@ jobs:
     # Darwin halves of the file watcher, the metrics services and the linker
     # (GitLab #687). The integration jobs below it would pass with FSEvents
     # quietly broken.
-    needs: [integration-tests-linux, integration-tests-repl, integration-tests-macos, integration-tests-repl-macos, documentation, solaro-macos, test-macos]
+    needs: [integration-tests-linux, integration-tests-repl, integration-tests-macos, integration-tests-repl-macos, documentation, solaro-macos, test-macos, linux-musl]
     runs-on: ubuntu-latest
     if: github.ref_type == 'tag'
     permissions:
@@ -2153,6 +2218,7 @@ jobs:
           # Build downloads table — only include platforms that were built
           DOWNLOADS="| Platform | Architecture | Download |\n|----------|--------------|----------|\n"
           DOWNLOADS="${DOWNLOADS}| Linux | x86_64 | [aro-linux-amd64.tar.gz](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/aro-linux-amd64.tar.gz) |\n"
+          DOWNLOADS="${DOWNLOADS}| Fully static Linux targets (\`--target *-linux-musl\`, x86_64 + aarch64) | any | [aro-musl-sdk-linux.tar.gz](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/aro-musl-sdk-linux.tar.gz) — unpack over the aro install |\n"
           DOWNLOADS="${DOWNLOADS}| macOS | Apple Silicon | [aro-macos-arm64.tar.gz](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/aro-macos-arm64.tar.gz) |\n"
           if [ -f "artifacts/aro-windows-amd64.zip" ]; then
             DOWNLOADS="${DOWNLOADS}| Windows | x86_64 | [aro-windows-amd64.zip](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/aro-windows-amd64.zip) |\n"
@@ -2177,6 +2243,7 @@ jobs:
           generate_release_notes: true
           files: |
             artifacts/aro-linux-amd64.tar.gz
+            artifacts/aro-musl-sdk-linux/aro-musl-sdk-linux.tar.gz
             artifacts/aro-macos-arm64.tar.gz
             artifacts/aro-windows-amd64.zip
             artifacts/solaro-macos-arm64/solaro-macos-arm64.dmg

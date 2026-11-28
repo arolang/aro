@@ -640,7 +640,7 @@ facts:
   week: 12
   day: 2
   category: DevOps
-  headline: brew install llvm
+  headline: brew install llvm@20
   explanation: aro build needs LLVM's llc on the machine doing the building. It is looked for in the Homebrew
     and system prefixes before PATH, and if it is not there the build stops with the install command for
     your platform rather than failing somewhere further down.
@@ -819,9 +819,10 @@ facts:
   day: 3
   category: Compiler
   headline: aro build ./MyApp --static
-  explanation: The default, so passing it changes nothing. It means the Swift runtime is linked in rather
-    than shipped alongside, and native plugins are compiled into the binary instead of loaded at startup.
-    On macOS the Swift runtime is always the system one — Apple ships no static build of it.
+  explanation: 'The default, so passing it changes nothing. One file: on Linux the Swift runtime, Foundation
+    and libgit2 are linked in, leaving libc and libcurl dynamic; on macOS it depends on system libraries
+    alone, because the Swift runtime ships with the OS. Native plugins are compiled into the binary instead
+    of loaded at startup.'
 - id: 15-4
   week: 15
   day: 4
@@ -899,7 +900,7 @@ facts:
   week: 16
   day: 6
   category: DevOps
-  headline: sudo apt-get install llvm-14
+  headline: sudo apt-get install llvm-20
   explanation: 'The Linux side of the same requirement. The object file is emitted position-independent
     there, which is not optional: modern distributions default to position-independent executables, and
     an object built without it produces relocations the link then rejects.'
@@ -1044,9 +1045,10 @@ facts:
   day: 3
   category: Compiler
   headline: aro build ./MyApp --dynamic
-  explanation: On Linux this links the Swift runtime dynamically and copies the Swift, Foundation and
-    ICU shared objects next to the binary with an rpath of $ORIGIN, so the directory travels as a unit.
-    Plugins ship beside the binary too and are loaded at startup the way the interpreter loads them.
+  explanation: Smaller, and the output is a directory. On Linux the Swift, Foundation and ICU shared objects
+    and libgit2 are copied next to the binary with an rpath of $ORIGIN; on macOS libgit2 and its non-system
+    dylibs go beside it, rewritten to @executable_path and re-signed. Plugins ship alongside and load
+    at startup, as in the interpreter.
 - id: 19-4
   week: 19
   day: 4
@@ -1339,9 +1341,10 @@ facts:
   day: 5
   category: DevOps
   headline: ldd ./MyApp/MyApp
-  explanation: 'The Linux counterpart. One thing to expect even from a static build: Foundation is linked
-    dynamically there, so it shows up. If the static Swift runtime is missing from the toolchain the build
-    warns on stderr and links dynamically instead of failing, so read that warning.'
+  explanation: The Linux counterpart. A default --static build still lists libc, libm, libpthread, libdl
+    and libcurl; Swift, Foundation and libgit2 are inside it. A --target linux-musl build prints not a
+    dynamic executable. And a toolchain with no static Swift runtime makes --static refuse, rather than
+    quietly link dynamically.
 - id: 24-6
   week: 24
   day: 6
@@ -1718,9 +1721,9 @@ facts:
   day: 3
   category: Compiler
   headline: aro build ./MyApp --size
-  explanation: 'Optimises for size instead of speed, and also turns on dead-stripping. The saving happens
-    at the link step: the object-emission stage stays at -O2 because the tool that emits it only understands
-    -O0 through -O3, with no size level among them.'
+  explanation: 'Optimises for size instead of speed. The saving happens at the link step, at -Os: the
+    object-emission stage stays at -O2 because the tool that emits it only understands -O0 through -O3,
+    with no size level among them. Dead-stripping is not what this adds — every build dead-strips.'
 - id: 31-4
   week: 31
   day: 4
@@ -1830,9 +1833,9 @@ facts:
   day: 3
   category: Compiler
   headline: aro build ./MyApp --strip
-  explanation: 'Removes symbols, at the link step and again with a separate pass afterwards, and turns
-    on dead-stripping — which a plain or optimised build never does on its own. Strip after you have finished
-    debugging: the DWARF that lets lldb stop on an .aro line goes with it.'
+  explanation: Removes symbols, at the link step and again with a separate pass afterwards. Dead-stripping
+    happens in every build, so this costs you only the symbol table — and with it the DWARF that lets
+    lldb stop on an .aro line. Strip after you have finished debugging.
 - id: 33-4
   week: 33
   day: 4
@@ -2278,10 +2281,11 @@ facts:
   week: 41
   day: 3
   category: Compiler
-  headline: 'aro build ./MyApp --sign "Apple Development: Jane Doe (AB12CD34)" --hardened-runtime'
-  explanation: A real identity plus the hardened runtime, which is the combination anything destined for
-    distribution needs. The two flags are independent, so asking for a signature does not turn the hardened
-    runtime on for you — pass both. Both exist on macOS only.
+  headline: 'aro build ./MyApp --sign "Developer ID Application: Jane Doe (AB12CD34)" --notarize aro-notary'
+  explanation: --sign turns the hardened runtime on by itself, because notarisation rejects a binary without
+    it. --notarize then submits the result with xcrun notarytool under that keychain profile and waits
+    for the verdict; ARO never sees an Apple ID. A bare executable cannot be stapled, so ship the zip
+    it submitted. macOS only.
 - id: 41-4
   week: 41
   day: 4

@@ -269,14 +269,31 @@ aro test ./MyApp --compiled         # run the same tests through a native binary
         </div>
 
         <h2>Building a binary</h2>
-<pre><code>aro build ./MyApp                   # native binary, static Swift runtime
+<pre><code>aro build ./MyApp                   # one self-contained file (--static, the default)
 aro build ./MyApp --release         # optimize + size + strip
 aro build ./MyApp --emit-llvm       # LLVM IR text instead of a binary
-aro build ./MyApp --dynamic         # ship libswift*.so beside the binary (rpath=$ORIGIN)
-aro build ./MyApp --sign '-' --hardened-runtime</code></pre>
+aro build ./MyApp --dynamic         # smaller; shared libraries travel beside the binary
+aro build ./MyApp --target linux-musl          # fully static Linux, this CPU
+aro build ./MyApp --target aarch64-linux-musl  # ... or pick one (x86_64-linux-musl too)
+aro build --check-toolchain --target linux-musl ./MyApp   # what that build needs
+aro build ./MyApp --sign "Developer ID Application: You (TEAMID)" --notarize aro-notary</code></pre>
         <p>
-            <code>--static</code> is the default and produces one self-contained file. On
-            Linux, Foundation still links dynamically.
+            <code>--static</code> is the default and produces one self-contained file. On macOS it
+            depends only on what ships with the OS (<code>/usr/lib</code>, <code>/System</code> &mdash;
+            the Swift runtime is part of macOS) and is stamped with a minimum macOS version. On Linux,
+            Swift, Foundation and libgit2 are linked in; libc, libm, libpthread, libdl and libcurl stay
+            dynamic.
+        </p>
+        <p>
+            <code>--target linux-musl</code> goes the rest of the way: no dynamic dependencies at all,
+            so the binary runs on a <code>FROM scratch</code> image. It cross-builds from macOS and from
+            the other CPU (<code>amd64-</code> and <code>arm64-linux-musl</code> are accepted as
+            aliases). <code>--check-toolchain</code> lists every tool and archive the build needs, where
+            each was found and how to get the missing ones, and exits 1 if something required is
+            missing. <code>--sign</code> implies the hardened runtime, and <code>--notarize</code>
+            takes an <code>xcrun notarytool</code> keychain profile. Windows cannot run
+            <code>aro build</code> yet. The whole contract is in
+            <a href="native-compilation.html">Native Compilation</a>.
         </p>
 
         <h2>Comparing two revisions</h2>

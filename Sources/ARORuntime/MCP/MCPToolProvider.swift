@@ -302,7 +302,7 @@ public struct MCPToolProvider: Sendable {
             ),
             MCPTool(
                 name: "aro_compile",
-                description: "Compile an ARO application to a native binary using aro build. Returns the output path or error.",
+                description: "Compile an ARO application to a native binary using aro build (default link mode --static: one self-contained file). For a fully static Linux binary or a cross build, run `aro build --target linux-musl` (or x86_64-/aarch64-linux-musl) directly. Returns the output path or error.",
                 inputSchema: .object([
                     "type": .string("object"),
                     "properties": .object([

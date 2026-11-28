@@ -957,14 +957,42 @@ WebSocket available on ws://localhost:8080/ws</pre>
             </div>
 
             <p class="narrative">
-                The compiled binary includes everything: your ARO code, the runtime, and all
-                dependencies. No interpreter needed. Just copy and run.
+                The compiled binary carries your ARO code, the runtime, the OpenAPI contract and the
+                templates. No interpreter and no Swift installation needed &mdash; copy it and run it.
+                On macOS it depends only on what ships with the OS; on Linux, only on libc and
+                libcurl.
             </p>
+
+            <p class="narrative">
+                To deploy to Linux without even those, build for the musl target. The result has no
+                dynamic dependencies at all, so the container image is just the binary &mdash; and you
+                can build it from your Mac:
+            </p>
+
+            <div class="code-file">
+                <div class="code-file-header">
+                    <div class="dots">
+                        <span class="dot red"></span>
+                        <span class="dot yellow"></span>
+                        <span class="dot green"></span>
+                    </div>
+                    <span class="filename">Terminal</span>
+                </div>
+<pre>$ aro build ./StatusPost --target x86_64-linux-musl
+
+$ cat Dockerfile
+FROM scratch
+COPY StatusPost/StatusPost /StatusPost
+EXPOSE 8080
+ENTRYPOINT ["/StatusPost"]</pre>
+            </div>
 
             <div class="callout">
                 <p>
-                    Use <code>aro build --optimize</code> for release builds. This enables
-                    LLVM optimizations for smaller binaries and faster execution.
+                    Use <code>aro build --release</code> for release builds: LLVM optimizations,
+                    size optimization and stripped symbols. If a <code>--target</code> build refuses,
+                    <code>aro build --check-toolchain --target x86_64-linux-musl ./StatusPost</code>
+                    lists what is missing. See <a href="docs/native-compilation.html">Native Compilation</a>.
                 </p>
             </div>
         </section>

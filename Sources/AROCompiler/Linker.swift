@@ -249,13 +249,16 @@ public final class CCompiler {
     /// - `staticLink`: link Swift libraries as static archives (`.a`) so the
     ///   binary runs on machines without Swift installed. On Linux this maps to
     ///   `-Wl,-Bstatic -lswiftCore ... -Wl,-Bdynamic` against the toolchain's
-    ///   `swift_static/linux/` directory. (libc / pthread / libgit2 still link
-    ///   dynamically — a fully static binary requires the static-linux-musl
-    ///   SDK; see `aro build --static --target linux-musl` once implemented.)
+    ///   `swift_static/linux/` directory; Foundation and libgit2 are linked in
+    ///   too. (libc, libm, libpthread, libdl and libcurl stay dynamic — a
+    ///   fully static binary is `--target linux-musl`, which links against
+    ///   the Swift Static Linux SDK instead; see `StaticLinuxSDK.swift`.)
     /// - `dynamicLink`: link Swift libraries as shared objects (`.so`) and
     ///   embed `$ORIGIN` in the rpath so the loader looks next to the binary.
     ///   The build step then copies the required `.so`s alongside the
-    ///   executable, producing a self-contained directory.
+    ///   executable, producing a self-contained directory. (On macOS only
+    ///   libgit2 is affected; its dylib is copied beside the binary and
+    ///   referenced via `@executable_path`.)
     public enum LinkMode: String, Sendable {
         case staticLink
         case dynamicLink

@@ -291,7 +291,7 @@
 
         <p>
             &ldquo;Standalone&rdquo; means something different on each platform, and
-            <a href="https://git.ausdertechnik.de/arolang/aro/-/blob/main/Proposals/ARO-0093-standalone-binaries.md">ARO-0093</a>
+            <a href="https://github.com/arolang/aro/blob/main/Proposals/ARO-0093-standalone-binaries.md">ARO-0093</a>
             is the contract.
         </p>
 
@@ -480,11 +480,15 @@ entry:
 
         <h3>Requirements</h3>
         <ul>
-            <li>LLVM toolchain (<code>brew install llvm</code> on macOS)</li>
+            <li>LLVM 20 (<code>brew install llvm@20</code> on macOS, <code>apt-get install llvm-20</code> on Linux) — ARO links against it and <code>aro build</code> uses its <code>llc</code></li>
             <li>C compiler (clang preferred)</li>
-            <li>Swift toolchain (for building AROCRuntime)</li>
-            <li>For <code>--target *-linux-musl</code>: <code>ld.lld</code> and the Swift Static Linux SDK
-                &mdash; or the link-only copy bundled with ARO, which needs no Swift toolchain</li>
+                        <li>For <code>--target *-linux-musl</code>: <code>clang</code>, <code>ld.lld</code> and
+                <code>llc</code>, plus the Swift Static Linux SDK and musl builds of
+                <code>libARORuntime.a</code> and <code>libgit2.a</code>. The release asset
+                <code>aro-musl-sdk-linux.tar.gz</code> carries all three (a link-only SDK) for x86_64 and
+                arm64; unpack it over the prefix <code>aro</code> is installed in
+                (<code>tar xzf aro-musl-sdk-linux.tar.gz -C /usr/local</code>) and no Swift toolchain is
+                needed. <code>aro build --check-toolchain --target linux-musl ./MyApp</code> confirms it.</li>
         </ul>
 
         <h2>Plugins in a Standalone Binary</h2>

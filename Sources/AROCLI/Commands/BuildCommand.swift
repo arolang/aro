@@ -15,7 +15,33 @@ import AROVersion
 struct BuildCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "build",
-        abstract: "Compile ARO application to native binary"
+        abstract: "Compile an ARO application to a native binary",
+        discussion: """
+            The default (--static) is one self-contained file. On macOS it \
+            depends on system libraries only (/usr/lib, /System -- the Swift \
+            runtime is part of the OS) and is stamped with a minimum macOS \
+            version. On Linux (glibc) Swift, Foundation and libgit2 are linked \
+            in; libc, libm, libpthread, libdl and libcurl stay dynamic.
+
+            --target linux-musl produces a fully static Linux binary with no \
+            dynamic dependencies at all; it runs on a `FROM scratch` image. It \
+            builds from macOS or from the other CPU. Run --check-toolchain \
+            first: it lists what the target needs and how to get it. The \
+            release asset aro-musl-sdk-linux.tar.gz, unpacked over the aro \
+            install prefix, provides the musl archives and a link-only SDK.
+
+            Native plugins present at build time are baked into the binary; \
+            plugins installed later need --dynamic. Python plugins are refused \
+            under --target linux-musl. Windows: `aro build` is not available yet.
+
+            Examples:
+              aro build ./MyApp
+              aro build ./MyApp --release
+              aro build ./MyApp --target aarch64-linux-musl
+              aro build --check-toolchain --target linux-musl ./MyApp
+
+            Details: Proposals/ARO-0093-standalone-binaries.md
+            """
     )
 
     @Argument(help: "Path to the application directory or .aro file")
@@ -24,22 +50,22 @@ struct BuildCommand: AsyncParsableCommand {
     @Option(name: .shortAndLong, help: "Output binary name")
     var output: String?
 
-    @Flag(name: .customLong("optimize"), help: "Enable optimizations")
+    @Flag(name: .customLong("optimize"), help: "Optimize the generated code (LLVM -O2, thin LTO)")
     var optimize: Bool = false
 
-    @Flag(name: .long, help: "Optimize for size instead of speed")
+    @Flag(name: .long, help: "Optimize for size instead of speed (-Os)")
     var size: Bool = false
 
-    @Flag(name: .long, help: "Strip symbols from binary")
+    @Flag(name: .long, help: "Strip the symbol table (smaller binary, no source-level debugging). Unreachable code is dead-stripped in every build.")
     var strip: Bool = false
 
     @Flag(name: .long, help: "Release build (optimize + size + strip)")
     var release: Bool = false
 
-    @Flag(name: .customLong("static"), help: "Link the Swift runtime, Foundation and libgit2 into the binary (default). On macOS the Swift runtime comes from /usr/lib/swift — Apple ships no static one.")
+    @Flag(name: .customLong("static"), help: "One self-contained file (default). Linux: Swift, Foundation and libgit2 linked in; libc and libcurl stay dynamic. macOS: system libraries only -- the Swift runtime in /usr/lib/swift is part of the OS, and Apple ships no static one.")
     var staticLink: Bool = false
 
-    @Flag(name: .customLong("dynamic"), help: "Resolve the Swift runtime and libgit2 from the host. On Linux the required .so files are copied next to the binary (rpath=$ORIGIN); on macOS nothing is copied, because the runtime is part of the OS.")
+    @Flag(name: .customLong("dynamic"), help: "Smaller output that loads shared libraries at run time; the output is a directory. Linux: the Swift runtime, Foundation and libgit2 .so files are copied next to the binary (rpath=$ORIGIN). macOS: libgit2 and its non-system dylibs are copied beside it (@executable_path) and the binary is re-signed ad hoc. Required for plugins installed after the build. Not combinable with --static or a musl --target.")
     var dynamicLink: Bool = false
 
     @Option(
@@ -47,9 +73,11 @@ struct BuildCommand: AsyncParsableCommand {
         help: """
             Link target: 'native' (default), or a fully static Linux binary via \
             the Swift Static Linux SDK: 'linux-musl' (this CPU), \
-            'x86_64-linux-musl' or 'aarch64-linux-musl'. Works from macOS too. \
-            Needs the SDK, a musl libARORuntime.a and libgit2.a, and ld.lld; \
-            `--check-toolchain` lists what is missing (GitLab #454, #615).
+            'x86_64-linux-musl' (alias 'amd64-linux-musl') or \
+            'aarch64-linux-musl' (alias 'arm64-linux-musl'). Cross-builds from \
+            macOS and from the other CPU. Needs the SDK, a musl libARORuntime.a \
+            and libgit2.a, llc, clang and ld.lld (macOS: brew install lld); \
+            --check-toolchain lists what is missing.
             """
     )
     // Spelled as a literal, not `BuildTarget.native.rawValue`: AROCompiler
@@ -60,7 +88,7 @@ struct BuildCommand: AsyncParsableCommand {
     @Flag(name: .shortAndLong, help: "Enable verbose logging")
     var verbose: Bool = false
 
-    @Flag(name: .customLong("check-toolchain"), help: "List the tools and archives a build for --target needs, where each was found, and how to get the missing ones; then exit (1 if a required piece is missing).")
+    @Flag(name: .customLong("check-toolchain"), help: "List the tools and archives a build for --target (native if omitted) needs, where each was found, and how to get the missing ones; then exit without building (exit 1 if a required piece is missing).")
     var checkToolchain: Bool = false
 
     @Flag(name: .long, help: "Keep intermediate files (.ll, .o)")
@@ -375,9 +403,12 @@ struct BuildCommand: AsyncParsableCommand {
         FileHandle.standardError.write(Data("""
             Error: `aro build` is not available on Windows.
 
-            Native compilation needs LLVM, which this build does not link on             Windows, so no binary can be produced — and --static, --dynamic             and --target have no effect here.
+            Native compilation needs LLVM, which this build does not link on \
+            Windows, so no binary can be produced — and --static, --dynamic \
+            and --target have no effect here.
 
-            Use `aro run` to execute the application in the interpreter,             which is fully supported on Windows.
+            Use `aro run` to execute the application in the interpreter, \
+            which is fully supported on Windows.
 
             Tracked as GitLab #613; ARO-0093 §Windows records what the
             target needs.

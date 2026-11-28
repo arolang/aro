@@ -362,6 +362,29 @@ brew install aro</pre>
                 </div>
             </div>
 
+            <div class="build-source" style="margin-bottom: 24px;">
+                <h3>Optional: fully static Linux targets</h3>
+                <p>
+                    <code>aro build --target linux-musl</code> produces a Linux binary with no dynamic
+                    dependencies at all &mdash; it runs on a <code>FROM scratch</code> container &mdash;
+                    and it builds from a Mac as well as from Linux, for x86_64 or arm64. The release asset
+                    <code>aro-musl-sdk-linux.tar.gz</code> carries what that link needs: the musl
+                    <code>libARORuntime.a</code> and <code>libgit2.a</code> for both CPUs and a link-only
+                    Swift Static Linux SDK. Unpack it over the prefix <code>aro</code> is installed in:
+                </p>
+                <div class="code-block">
+                    <pre># aro installed as /usr/local/bin/aro  -&gt;  prefix /usr/local
+sudo tar xzf aro-musl-sdk-linux.tar.gz -C /usr/local
+aro build --check-toolchain --target linux-musl ./MyApp</pre>
+                </div>
+                <p>
+                    The build machine then needs <code>clang</code>, <code>ld.lld</code> and <code>llc</code>
+                    (LLVM&nbsp;20) &mdash; no Swift toolchain. On macOS, <code>brew install lld</code>.
+                    <code>--check-toolchain</code> lists anything still missing and how to get it.
+                    See <a href="docs/native-compilation.html" style="color: var(--color-emerald);">Native Compilation</a>.
+                </p>
+            </div>
+
             <div class="build-source">
                 <h3>Build from Source</h3>
                 <p>Alternatively, build ARO from source using Swift:</p>
@@ -587,7 +610,10 @@ aro run ./Examples/HelloWorld
 aro test ./Examples/Calculator
 
 <span style="color: #888;"># Compile to native binary</span>
-aro build ./Examples/HelloWorld</pre>
+aro build ./Examples/HelloWorld
+
+<span style="color: #888;"># Fully static Linux binary (needs the musl SDK above)</span>
+aro build ./Examples/HelloWorld --target linux-musl</pre>
             </div>
 
             <p>

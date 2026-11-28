@@ -6,15 +6,16 @@
 // #450's headline acceptance is one sentence: `ldd` on the output
 // prints "not a dynamic executable", and the binary runs on
 // `alpine` and `debian:bookworm-slim` with nothing installed.
-// Neither `--static` nor `--dynamic` could ever produce that,
-// because both link against glibc and against a Foundation that is
-// dynamic-only on Linux.
+// Neither `--static` nor `--dynamic` can produce that, because both
+// link against glibc: even `--static`, which links Swift, Foundation
+// and libgit2 in (GitLab #600), leaves libc, libm, libpthread, libdl
+// and libcurl dynamic.
 //
 // The Swift Static Linux SDK is the way out. It ships a musl
-// sysroot and static Swift archives, so the whole binary — libc
-// included — can be one file. `Linker.swift` has anticipated
-// `--target linux-musl` in a comment since the static-linking work
-// started; this is that flag.
+// sysroot and static archives for the Swift runtime and full
+// Foundation (GitLab #622), so the whole binary — libc included — is
+// one file. That is `--target linux-musl`, and it cross-builds from
+// macOS and from the other CPU (GitLab #615).
 //
 // ## What this does and does not decide
 //
@@ -28,10 +29,13 @@
 //
 // ## #458, bundled archives
 //
-// An application CI box should not need a Swift toolchain. If ARO
-// ships its own copy of the SDK's static archives, `ARO_SWIFT_SDK`
-// points at it and nothing else has to be installed. That is the
-// same lookup, one entry earlier in the search order.
+// An application CI box should not need a Swift toolchain. The
+// release asset `aro-musl-sdk-linux.tar.gz` carries the link-only part
+// of the SDK (`Scripts/package-musl-sdk.sh`) together with the musl
+// `libARORuntime.a` and `libgit2.a`; unpacked over the aro install
+// prefix, the SDK lands in `<prefix>/lib/aro/swift-sdk/<triple>/`,
+// which is on the search path below. `ARO_SWIFT_SDK` names a copy
+// anywhere else — the same lookup, one entry earlier.
 
 import Foundation
 import AROVersion
