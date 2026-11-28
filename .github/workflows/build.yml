@@ -378,6 +378,13 @@ jobs:
           PY
           )
           swift sdk install "$SDK_URL" --checksum "$SDK_SUM"
+          # GitHub container jobs set HOME=/github/home, but SwiftPM may install
+          # under the passwd home (/root). Find the bundle wherever it went and
+          # hand it to the scripts, which otherwise search $HOME only.
+          BUNDLE="$(find "$HOME" /root -maxdepth 4 -type d -name '*static-linux*.artifactbundle' 2>/dev/null | head -1)"
+          [ -n "$BUNDLE" ] || { echo "error: installed Static Linux SDK bundle not found" >&2; exit 1; }
+          echo "Static Linux SDK: $BUNDLE"
+          echo "ARO_SWIFT_SDK=$BUNDLE" >> "$GITHUB_ENV"
 
       - name: Build the musl runtime and libgit2 (x86_64 + aarch64)
         shell: bash
