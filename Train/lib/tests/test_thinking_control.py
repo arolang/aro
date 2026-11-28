@@ -2,6 +2,7 @@
 
 import json
 import re
+import importlib.util
 import unittest
 from pathlib import Path
 
@@ -86,6 +87,10 @@ class TestModes(unittest.TestCase):
 
 class TestRendering(unittest.TestCase):
     """What the trainer renders for each mode, under the stock template."""
+
+    @unittest.skipUnless(importlib.util.find_spec('transformers') is not None,
+
+                         'transformers is not installed (train:unit installs only pytest and PyYAML)')
 
     def test_think_and_no_think_render_as_qwen3_does(self):
         think = sf.render_text(row(REAL_TRACE)['messages'])

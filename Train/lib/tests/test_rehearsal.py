@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import importlib.util
 import unittest
 from pathlib import Path
 
@@ -64,6 +65,10 @@ class TestRehearsal(unittest.TestCase):
             with self.subTest(notebook=nb.name):
                 self.assertNotIn("'logs' / 'charts'", src)
                 self.assertNotIn("LOGS_DIR / 'charts'", src)
+
+    @unittest.skipUnless(importlib.util.find_spec('matplotlib') is not None,
+
+                         'matplotlib is not installed (train:unit installs only pytest and PyYAML)')
 
     def test_training_report_reads_the_run_it_reports_on(self):
         code = ('import sys; sys.argv=["x"]; import generate_training_report as g, paths;'

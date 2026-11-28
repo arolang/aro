@@ -10,6 +10,7 @@ conversation to the same bytes.
 
 import json
 import shutil
+import importlib.util
 import unittest
 from pathlib import Path
 
@@ -98,6 +99,10 @@ class TestParityWithTheSwiftRenderer(unittest.TestCase):
         self.assertEqual(sf.template_source(),
                          (FIXTURES / 'qwen3_chat_template.jinja').read_text())
 
+    @unittest.skipUnless(importlib.util.find_spec('transformers') is not None,
+
+                         'transformers is not installed (train:unit installs only pytest and PyYAML)')
+
     def test_trainer_renders_the_parity_conversation_byte_for_byte(self):
         """The conversation of make_parity_fixture.py, through this module."""
         tools = [json.loads(json.dumps(t, sort_keys=True)) for t in [
@@ -123,6 +128,10 @@ class TestParityWithTheSwiftRenderer(unittest.TestCase):
         ], tools=tools)
         expected = (FIXTURES / 'qwen3_parity_expected.txt').read_text()
         self.assertEqual(sf.render_text(msgs, add_generation_prompt=True), expected)
+
+    @unittest.skipUnless(importlib.util.find_spec('transformers') is not None,
+
+                         'transformers is not installed (train:unit installs only pytest and PyYAML)')
 
     def test_prebaked_equals_passing_sorted_tools_to_the_template(self):
         msgs = sf.render_served(ROWS)
