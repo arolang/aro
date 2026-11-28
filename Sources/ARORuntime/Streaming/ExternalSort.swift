@@ -4,7 +4,11 @@
 // External merge sort for handling datasets larger than memory.
 // Spills sorted chunks to disk and merges them in a streaming fashion.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// External merge sort implementation for large datasets.
 ///

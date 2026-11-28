@@ -3,7 +3,11 @@
 // ARO Runtime - HTTP Server (SwiftNIO)
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - HTTP Types (Available on all platforms)
 
@@ -173,7 +177,7 @@ public final class AROHTTPServer: HTTPServerService, @unchecked Sendable {
     private let eventBus: EventBus
     private var channel: Channel?
     private let group: MultiThreadedEventLoopGroup
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     /// Request handler for processing requests through feature sets
     private var requestHandler: HTTPRequestHandler?

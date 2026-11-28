@@ -20,8 +20,8 @@ public final class GitService: @unchecked Sendable {
 
     public static let shared = GitService()
 
-    private let lock = NSRecursiveLock()
-    private static let initLock = NSLock()
+    private let lock = ARORecursiveLock()
+    private static let initLock = AROLock()
     nonisolated(unsafe) private static var initialized = false
 
     private init() {
@@ -316,7 +316,7 @@ public final class GitService: @unchecked Sendable {
                     message: msg.trimmingCharacters(in: .whitespacesAndNewlines),
                     author: authorName,
                     email: authorEmail,
-                    timestamp: ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(time)))
+                    timestamp: AROISO8601.string(from: Date(timeIntervalSince1970: TimeInterval(time)))
                 ))
             }
 

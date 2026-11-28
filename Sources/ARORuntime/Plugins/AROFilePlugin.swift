@@ -3,7 +3,11 @@
 // ARO Runtime - ARO File Plugin Support (ARO-0045)
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 // MARK: - ARO File Plugin
@@ -102,7 +106,7 @@ public final class PluginFeatureSetRegistry: @unchecked Sendable {
     private var featureSets: [String: RegisteredFeatureSet] = [:]
 
     /// Lock for thread safety
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     private init() {}
 

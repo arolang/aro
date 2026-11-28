@@ -3,7 +3,11 @@
 // ARO Runtime - Git Event Types (ARO-0080)
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 #if !os(Windows)
 

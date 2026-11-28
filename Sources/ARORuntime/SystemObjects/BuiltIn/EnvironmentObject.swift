@@ -3,7 +3,11 @@
 // ARO Runtime - Environment Variables System Object
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - Environment Object
 

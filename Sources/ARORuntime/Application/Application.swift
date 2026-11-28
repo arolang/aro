@@ -930,15 +930,10 @@ public final class Application: @unchecked Sendable {
         // Detect CSS first: starts with selector patterns
         // CSS selectors: :root, element, .class, #id, @media, @keyframes, *, etc.
         if !contentForDetection.hasPrefix("{") && !contentForDetection.hasPrefix("<") {
-            // try? is acceptable: the pattern is a hardcoded literal that
-            // always compiles; a nil here only skips the CSS sniff and the
-            // body falls through to the JSON path.
-            let cssPattern = try? NSRegularExpression(
-                pattern: "^(:|@|\\*|[a-zA-Z][a-zA-Z0-9-]*|\\.[a-zA-Z]|#[a-zA-Z])[^{]*\\{",
-                options: []
-            )
-            if let match = cssPattern?.firstMatch(in: contentForDetection, range: NSRange(contentForDetection.startIndex..., in: contentForDetection)),
-               match.range.location != NSNotFound {
+            if RegexCache.shared.matches(
+                "^(:|@|\\*|[a-zA-Z][a-zA-Z0-9-]*|\\.[a-zA-Z]|#[a-zA-Z])[^{]*\\{",
+                in: contentForDetection
+            ) {
                 return (str, "text/css; charset=utf-8")
             }
         }

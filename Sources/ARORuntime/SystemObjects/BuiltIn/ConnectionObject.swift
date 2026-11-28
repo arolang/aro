@@ -127,7 +127,7 @@ public struct PacketObject: SystemObject {
             return [
                 "buffer": String(data: buffer, encoding: .utf8) ?? "",
                 "connectionId": connectionId,
-                "timestamp": ISO8601DateFormatter().string(from: timestamp),
+                "timestamp": AROISO8601.string(from: timestamp),
                 "size": buffer.count
             ] as [String: any Sendable]
         }
@@ -139,7 +139,7 @@ public struct PacketObject: SystemObject {
         case "connectionId", "connection":
             return connectionId
         case "timestamp":
-            return ISO8601DateFormatter().string(from: timestamp)
+            return AROISO8601.string(from: timestamp)
         case "size", "length":
             return buffer.count
         default:

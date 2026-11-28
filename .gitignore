@@ -225,6 +225,11 @@ Train/.venv/
 # eval run artifact (large; regenerable)
 /ask-eval.csv
 
+# Vendored static libgit2 (Scripts/build-static-libgit2.sh, GitLab #455).
+# Built locally and in CI; never committed — it is a 2 MB binary artifact
+# whose provenance is the script, not the repository.
+Vendor/
+
 # Python packaging artifacts (Editor/jupyter-aro)
 *.egg-info/
 .ipynb_checkpoints/

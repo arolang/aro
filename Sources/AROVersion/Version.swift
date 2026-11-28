@@ -28,6 +28,21 @@ public enum AROVersion {
     /// Build date in ISO 8601 format (embedded at build time)
     public static let buildDate: String = "unknown"
 
+    /// The Swift toolchain `libARORuntime.a` was compiled with (GitLab #624).
+    ///
+    /// `"unknown"` for a local build, and that is load-bearing: a developer
+    /// building and linking on one machine cannot have a mismatch, so the
+    /// check that reads this skips itself rather than inventing a version to
+    /// compare against.
+    ///
+    /// It matters for a *shipped* archive. The release links
+    /// `libARORuntime.a` built by one toolchain against whatever
+    /// `swift_static/linux` the user happens to have. macOS tolerates that
+    /// because its Swift runtime is ABI-stable; Linux is not stable across
+    /// toolchain versions, so a user on a newer Swift gets undefined symbols
+    /// — or, worse, a binary that links and misbehaves.
+    public static let swiftVersion: String = "unknown"
+
     /// Whether this is a release build
     public static let isRelease: Bool = {
         !version.contains("-dirty")

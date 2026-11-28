@@ -292,9 +292,9 @@ public enum RecurrenceType: Sendable, Equatable {
         // Parse ordinals like "2nd", "3rd", "4th"
         let ordinalPattern = #"^(\d+)(st|nd|rd|th)$"#
         guard let regex = try? RegexCache.shared.regex(ordinalPattern),
-              let match = regex.firstMatch(in: ordinalStr, range: NSRange(ordinalStr.startIndex..., in: ordinalStr)),
-              let numRange = Range(match.range(at: 1), in: ordinalStr),
-              let count = Int(ordinalStr[numRange]),
+              let match = try? regex.firstMatch(in: ordinalStr),
+              let numSub = match.output[1].substring,
+              let count = Int(numSub),
               let unit = DateUnit.parse(unitStr) else {
             return nil
         }
@@ -354,9 +354,9 @@ public enum WeekdayOrdinal: Sendable, Equatable {
             // Try parsing numeric ordinals like "2nd", "3rd"
             let ordinalPattern = #"^(\d+)(st|nd|rd|th)$"#
             guard let regex = try? RegexCache.shared.regex(ordinalPattern),
-                  let match = regex.firstMatch(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)),
-                  let numRange = Range(match.range(at: 1), in: normalized),
-                  let num = Int(normalized[numRange]) else {
+                  let match = try? regex.firstMatch(in: normalized),
+                  let numSub = match.output[1].substring,
+                  let num = Int(numSub) else {
                 return nil
             }
             return .nth(num)

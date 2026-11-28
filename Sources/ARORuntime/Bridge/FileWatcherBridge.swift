@@ -105,7 +105,7 @@ final class WatchedPathLedger: @unchecked Sendable {
 /// Exactly one platform-specific `FileWatcherHandle` class is compiled per
 /// build (FSEvents on macOS, inotify on Linux, polling elsewhere; Windows
 /// compiles stateless stubs). Historically each backend declared its own
-/// `fileWatcherHandles` dictionary guarded by its own `NSLock` — three
+/// `fileWatcherHandles` dictionary guarded by its own `AROLock` — three
 /// identical lock+dictionary pairs that could never coexist in one binary.
 /// This registry consolidates them into a single lock-protected owner
 /// (issue #321).
@@ -116,7 +116,7 @@ final class WatchedPathLedger: @unchecked Sendable {
 final class FileWatcherRegistry: @unchecked Sendable {
     static let shared = FileWatcherRegistry()
 
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var handles: [UnsafeMutableRawPointer: FileWatcherHandle] = [:]
 
     private init() {}

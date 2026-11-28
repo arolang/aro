@@ -515,7 +515,7 @@ public struct ListenAction: ActionImplementation {
 public final class NativeFileWatcher: @unchecked Sendable {
     public static let shared = NativeFileWatcher()
 
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var watcherPtr: UnsafeMutableRawPointer?
 
     private init() {}
@@ -698,7 +698,7 @@ public struct FileWatchStartedEvent: RuntimeEvent {
 public final class ShutdownCoordinator: @unchecked Sendable {
     public static let shared = ShutdownCoordinator()
 
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var waiters: [UUID: () -> Void] = [:]
     private var isShuttingDown = false
 
@@ -953,7 +953,7 @@ public struct WaitForEventsAction: ActionImplementation {
 public final class KeepaliveSignalHandler: @unchecked Sendable {
     public static let shared = KeepaliveSignalHandler()
 
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var isSetup = false
 
     private init() {}
@@ -1207,7 +1207,7 @@ private func convertValueToJSONCompatible(_ value: any Sendable) -> Any {
     case let b as Bool:
         return b
     case let date as Date:
-        return ISO8601DateFormatter().string(from: date)
+        return AROISO8601.string(from: date)
     case let aroDate as ARODate:
         return aroDate.iso
     case let arr as [any Sendable]:

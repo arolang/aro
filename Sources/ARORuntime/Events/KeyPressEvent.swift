@@ -3,7 +3,11 @@
 // ARO Runtime - Keyboard key press event
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Emitted when the user presses a key while keyboard listening is active.
 /// The `key` field contains a normalized name:

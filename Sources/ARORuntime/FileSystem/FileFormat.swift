@@ -1,7 +1,11 @@
 // FileFormat.swift - ARO-0040: Format-Aware File I/O
 // Automatic format detection based on file extensions
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Supported file formats for automatic serialization/deserialization
 public enum FileFormat: String, Sendable, CaseIterable {

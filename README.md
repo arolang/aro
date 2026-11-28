@@ -179,6 +179,16 @@ aro ask "add a delete route" # local-model assistant
 echo 'Log "Hi" to the <console>.' | aro
 ```
 
+#### Link modes
+
+```bash
+aro build ./MyApp              # one self-contained binary (default: --static)
+aro build ./MyApp --dynamic    # smaller binary; resolves Swift/libgit2 from the host
+./MyApp
+```
+
+`--static` is the default because a single file that runs on a machine with nothing installed is the point. `--dynamic` is the other trade: the Swift runtime and libgit2 stay outside the binary and are resolved from the host at load time, which on macOS/arm64 takes a small application from 38.9 MB to 29.8 MB. Use it when the host already carries those libraries — a container built on the ARO runtime image, or a fleet where you deploy far more often than you install the toolchain. On Linux `--dynamic` also embeds `rpath=$ORIGIN` and copies the Swift `.so`s next to the binary, so the deployment unit is a directory rather than a file. The two flags are mutually exclusive, and `--dynamic` cannot be combined with `--target linux-musl`. See [Guide-Linux-Deployment](https://git.ausdertechnik.de/arolang/aro/-/wikis/Guide-Linux-Deployment) and `Proposals/ARO-0093-standalone-binaries.md`.
+
 Plugins in Swift, Rust, C, C++, Python or ARO itself live in `Plugins/` and add actions
 (`Markdown.ToHTML the <html> from <source>.`) and qualifiers (`<x: markdown.render>`).
 

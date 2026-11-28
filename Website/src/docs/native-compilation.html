@@ -287,6 +287,43 @@
             The result is a standalone executable that can be deployed without the ARO interpreter.
         </p>
 
+        <h2>What the binary depends on</h2>
+
+        <p>
+            &ldquo;Standalone&rdquo; means something different on each platform, and
+            <a href="https://git.ausdertechnik.de/arolang/aro/-/blob/main/Proposals/ARO-0093-standalone-binaries.md">ARO-0093</a>
+            is the contract.
+        </p>
+
+        <table>
+            <thead>
+                <tr><th>Platform</th><th><code>--static</code> (default)</th></tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td>macOS</td>
+                    <td>System libraries only &mdash; <code>/usr/lib</code> and <code>/System/Library</code>,
+                        minimum macOS 15.0. The Swift runtime is <code>/usr/lib/swift</code>, part of the OS;
+                        Apple ships no static one.</td>
+                </tr>
+                <tr>
+                    <td>Linux (glibc)</td>
+                    <td>Swift, Foundation and libgit2 linked in. The C runtime, libcurl and libz stay dynamic &mdash;
+                        it runs on <code>debian:bookworm-slim</code> with <code>libcurl4</code> and
+                        <code>ca-certificates</code>, and no Swift installed.</td>
+                </tr>
+                <tr>
+                    <td>Linux (<code>--target linux-musl</code>)</td>
+                    <td>Nothing. <code>ldd</code> reports &ldquo;not a dynamic executable&rdquo;; it runs on
+                        <code>scratch</code>.</td>
+                </tr>
+                <tr>
+                    <td>Windows</td>
+                    <td>Static C runtime; the Swift runtime is resolved from the system.</td>
+                </tr>
+            </tbody>
+        </table>
+
         <h2>Build Options</h2>
 
         <pre><code><span class="code-comment"># Basic build (static linking by default — one self-contained file)</span>
@@ -298,8 +335,16 @@ aro build ./MyApp --optimize
 <span class="code-comment"># Release build (optimize + size + strip)</span>
 aro build ./MyApp --release
 
-<span class="code-comment"># Dynamic linking: bundle libswift*.so next to the binary (rpath=$ORIGIN)</span>
+<span class="code-comment"># Dynamic linking: smaller binary, resolves Swift/libgit2 from the host</span>
+<span class="code-comment"># (Linux also copies libswift*.so next to the binary; rpath=$ORIGIN)</span>
 aro build ./MyApp --dynamic
+
+<span class="code-comment"># Fully static Linux binary: no dynamic dependencies at all</span>
+aro build ./MyApp --target linux-musl
+
+<span class="code-comment"># macOS distribution: sign (hardened runtime implied) and notarize.</span>
+<span class="code-comment"># A bare executable cannot be stapled, so ship the .zip this produces.</span>
+aro build ./MyApp --sign "Developer ID Application: You (TEAMID)" --notarize my-profile
 
 <span class="code-comment"># Emit LLVM IR for inspection</span>
 aro build ./MyApp --emit-llvm

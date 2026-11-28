@@ -36,11 +36,25 @@ struct BuildCommand: AsyncParsableCommand {
     @Flag(name: .long, help: "Release build (optimize + size + strip)")
     var release: Bool = false
 
-    @Flag(name: .customLong("static"), help: "Statically link the Swift runtime into the binary (default; one self-contained file)")
+    @Flag(name: .customLong("static"), help: "Link the Swift runtime, Foundation and libgit2 into the binary (default). On macOS the Swift runtime comes from /usr/lib/swift — Apple ships no static one.")
     var staticLink: Bool = false
 
-    @Flag(name: .customLong("dynamic"), help: "Dynamically link the Swift runtime and copy required .so files next to the binary (rpath=$ORIGIN)")
+    @Flag(name: .customLong("dynamic"), help: "Resolve the Swift runtime and libgit2 from the host. On Linux the required .so files are copied next to the binary (rpath=$ORIGIN); on macOS nothing is copied, because the runtime is part of the OS.")
     var dynamicLink: Bool = false
+
+    @Option(
+        name: .long,
+        help: """
+            Link target: 'native' (default) or 'linux-musl' for a fully static \
+            Linux binary via the Swift Static Linux SDK. --target linux-musl \
+            requires the SDK; the build fails with the install command rather \
+            than quietly producing a glibc-linked binary (GitLab #454).
+            """
+    )
+    // Spelled as a literal, not `BuildTarget.native.rawValue`: AROCompiler
+    // is not imported on Windows, and an argument declaration cannot be
+    // conditionally compiled without also splitting the command.
+    var target: String = "native"
 
     @Flag(name: .shortAndLong, help: "Enable verbose logging")
     var verbose: Bool = false
@@ -58,14 +72,42 @@ struct BuildCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Code signing identity (e.g. 'Apple Development: Name (TEAMID)' or '-' for ad-hoc)")
     var sign: String?
 
-    @Flag(name: .long, help: "Enable hardened runtime (required for notarization)")
+    @Flag(name: .long, help: "Enable hardened runtime (implied by --sign; required for notarization)")
     var hardenedRuntime: Bool = false
+
+    @Option(name: .long, help: "Notarize the signed binary with this `xcrun notarytool` keychain profile. Requires --sign.")
+    var notarize: String?
     #endif
 
+
+    #if !os(Windows)
+    /// `--target` parsed, with a typo reported rather than silently
+    /// treated as native — `--target linux_musl` producing a glibc
+    /// binary is the failure mode #454 exists to close.
+    private func resolveTarget() throws -> BuildTarget {
+        guard let resolved = BuildTarget(rawValue: target) else {
+            let known = BuildTarget.allCases.map(\.rawValue).joined(separator: ", ")
+            throw ValidationError("Unknown --target '\(target)'. Known targets: \(known)")
+        }
+        return resolved
+    }
+    #endif
 
     func run() async throws {
         let resolvedPath = URL(fileURLWithPath: path)
         let startTime = Date()
+
+        // Object files come out of LLVM configured for the host, so a
+        // musl link from macOS would emit Mach-O objects into an ELF
+        // link and fail somewhere unhelpful. Say the real thing here.
+        #if os(macOS)
+        if try resolveTarget().isMusl {
+            print("Error: --target linux-musl must be built on Linux.")
+            print("       The object files are produced for the host architecture and format;")
+            print("       cross-compiling them from macOS is not supported (GitLab #454).")
+            throw ExitCode.failure
+        }
+        #endif
 
         if verbose {
             AROLogger.setLevel(.debug)
@@ -273,8 +315,11 @@ struct BuildCommand: AsyncParsableCommand {
         // runs before CompilationStrategy — which is where the flags used to be
         // read, hence the static-link error a `--dynamic` build could report
         // (GitLab #815).
+        // The target is resolved first: on a musl target "static" is the only
+        // thing the word can mean, so it takes part in the decision (#454).
+        let buildTarget = try resolveTarget()
         let effectiveLinkMode = try CompilationStrategy.resolveLinkMode(
-            staticLink: staticLink, dynamicLink: dynamicLink
+            staticLink: staticLink, dynamicLink: dynamicLink, target: buildTarget
         )
 
         // Pre-compile managed plugins for inclusion in the binary.
@@ -310,9 +355,29 @@ struct BuildCommand: AsyncParsableCommand {
         let templatesJSON = BuildAssetCollector.templatesJSON(rootPath: appConfig.rootPath, verbose: verbose)
 
         #if os(Windows)
-        print("Error: Native compilation is not yet supported on Windows.")
-        print("The 'aro build' command requires LLVM which is not available on Windows.")
-        print("Use 'aro run' to execute ARO programs in interpreter mode instead.")
+        // `aro build` does not exist on Windows (GitLab #613).
+        //
+        // `CompilationStrategy` is wrapped in `#if !os(Windows)` because it
+        // depends on `AROCompiler`, which needs LLVM. So the Windows link
+        // path in `Linker.swift` and all of `WindowsCRT.swift` are
+        // unreachable, and `--static` / `--dynamic` / `--target` are parsed
+        // and discarded here rather than meaning anything.
+        //
+        // Said plainly, because the flags being accepted is what makes this
+        // confusing: a Windows user can write `aro build --static` and get
+        // an error that talks about LLVM, with no hint that the flag would
+        // have been ignored even if the command had run.
+        FileHandle.standardError.write(Data("""
+            Error: `aro build` is not available on Windows.
+
+            Native compilation needs LLVM, which this build does not link on             Windows, so no binary can be produced — and --static, --dynamic             and --target have no effect here.
+
+            Use `aro run` to execute the application in the interpreter,             which is fully supported on Windows.
+
+            Tracked as GitLab #613; ARO-0093 §Windows records what the
+            target needs.
+
+            """.utf8))
         throw ExitCode.failure
         #else
         // Hand the native-compilation pipeline to CompilationStrategy (#354):
@@ -342,6 +407,7 @@ struct BuildCommand: AsyncParsableCommand {
             strip: strip,
             release: release,
             linkMode: effectiveLinkMode,
+            buildTarget: buildTarget,
             verbose: verbose,
             keepIntermediate: keepIntermediate,
             emitLLVM: emitLLVM,
@@ -349,7 +415,13 @@ struct BuildCommand: AsyncParsableCommand {
         )
         #if os(macOS)
         request.sign = sign
-        request.hardenedRuntime = hardenedRuntime
+        // Hardened runtime is implied by signing (GitLab #617). Notarisation
+        // rejects a binary without it, and a Developer ID signature that
+        // cannot be notarised is a signature nobody can use — so the flag is
+        // only worth having as an opt-*in* for the ad-hoc case, where it is
+        // meaningless anyway.
+        request.hardenedRuntime = hardenedRuntime || sign != nil
+        request.notarizeProfile = notarize
         #endif
 
         switch try strategy.execute(request) {

@@ -12,7 +12,16 @@
 // The optimized mode maintains sequential semantics from the programmer's
 // perspective while overlapping I/O operations under the hood.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import AROParser
 
 /// Executes a single feature set
@@ -1397,19 +1406,12 @@ public final class FeatureSetExecutor: Sendable {
 
     /// Check if a string matches a regex pattern with flags
     private func regexMatches(_ string: String, pattern: String, flags: String) -> Bool {
-        var options: NSRegularExpression.Options = []
+        var options: ARORegexOptions = []
         if flags.contains("i") { options.insert(.caseInsensitive) }
         if flags.contains("s") { options.insert(.dotMatchesLineSeparators) }
         if flags.contains("m") { options.insert(.anchorsMatchLines) }
 
-        do {
-            let regex = try RegexCache.shared.regex(pattern, options: options)
-            let range = NSRange(string.startIndex..., in: string)
-            return regex.firstMatch(in: string, range: range) != nil
-        } catch {
-            // Invalid regex pattern - return false
-            return false
-        }
+        return RegexCache.shared.matches(pattern, in: string, options: options)
     }
 
     /// Check if two values are equal
@@ -1915,9 +1917,13 @@ public final class FeatureSetExecutor: Sendable {
             context: featureSet,
             recoverable: true
         ))
-        FileHandle.standardError.write(Data((
+        // `AROStandardError`, not `FileHandle`: this file is flipped to
+        // `FoundationEssentials`, which has no `FileHandle`
+        // (Compat/README.md). Arrived from `main` with GitLab #644, where
+        // the file is not flipped and the idiom is correct.
+        AROStandardError.write(
             "[ARO] Guard of \(featureSet) could not be evaluated: \(error) — "
-            + "the \(kind) did not run.\n").utf8))
+            + "the \(kind) did not run.\n")
     }
 
     private func asBool(_ value: any Sendable) -> Bool {

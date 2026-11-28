@@ -8,7 +8,11 @@
 // breakpoints. The enum cases are intentionally additive — new variants
 // can be added without breaking existing frontends.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// A breakpoint that pauses execution when matched.
 ///

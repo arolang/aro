@@ -7,7 +7,11 @@
 // destroy/route). Extracted from ServiceBridge.swift (issue #313) — pure
 // move, no behaviour change.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 #if !os(Windows)
@@ -23,7 +27,7 @@ final class HTTPServerHandle: @unchecked Sendable {
 }
 
 nonisolated(unsafe) private var httpServerHandles: [UnsafeMutableRawPointer: HTTPServerHandle] = [:]
-private let serverLock = NSLock()
+private let serverLock = AROLock()
 
 /// Create an HTTP server
 /// - Parameter runtimePtr: Runtime handle

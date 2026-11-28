@@ -535,10 +535,10 @@ public struct FormatDeserializer: Sendable {
 
     private static func deserializeXML(_ content: String) -> any Sendable {
         // Simple XML parser
-        let stripped = content.replacingOccurrences(
-            of: "<\\?xml[^>]*\\?>",
-            with: "",
-            options: .regularExpression
+        let stripped = RegexCache.shared.replacingAll(
+            in: content,
+            pattern: "<\\?xml[^>]*\\?>",
+            with: ""
         ).trimmingCharacters(in: .whitespacesAndNewlines)
 
         if let parsed = parseXMLElement(stripped) {
@@ -574,7 +574,7 @@ public struct FormatDeserializer: Sendable {
 
     private static func parseXMLElement(_ content: String) -> Any? {
         // Find the root element
-        guard let startTagMatch = content.range(of: "<([a-zA-Z][a-zA-Z0-9_-]*)>", options: .regularExpression) else {
+        guard let startTagMatch = content.regexFirstRange("<([a-zA-Z][a-zA-Z0-9_-]*)>") else {
             return nil
         }
 
@@ -597,7 +597,7 @@ public struct FormatDeserializer: Sendable {
             var items: [Any] = []
             var remaining = innerContent
 
-            while let childStart = remaining.range(of: "<([a-zA-Z][a-zA-Z0-9_-]*)>", options: .regularExpression) {
+            while let childStart = remaining.regexFirstRange("<([a-zA-Z][a-zA-Z0-9_-]*)>") {
                 let childTagContent = String(remaining[childStart])
                 let childTagName = String(childTagContent.dropFirst().dropLast())
                 let childClosing = "</\(childTagName)>"

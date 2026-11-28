@@ -3,7 +3,11 @@
 // ARO Runtime - Template Parser (ARO-0050)
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 /// Represents a segment of a parsed template

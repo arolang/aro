@@ -43,7 +43,7 @@ public struct MCPToolProvider: Sendable {
     /// Thread-safe boolean/data holders shared between the timeout watchdog,
     /// the pipe-drain threads, and the waiter — all of which run concurrently.
     private final class LockedBool: @unchecked Sendable {
-        private let lock = NSLock()
+        private let lock = AROLock()
         private var value = false
         func set() { lock.lock(); value = true; lock.unlock() }
         var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }

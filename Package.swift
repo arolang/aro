@@ -341,6 +341,7 @@ let package = Package(
                 dependencies: [
                     "AROParser",
                     "AROToolchain",
+                    "AROVersion",
                     "AROCDebugInfo",
                     .product(name: "Logging", package: "swift-log"),
                 ] + compilerLLVMDependency,

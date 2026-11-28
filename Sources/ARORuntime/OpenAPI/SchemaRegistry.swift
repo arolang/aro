@@ -3,7 +3,11 @@
 // ARO Runtime - OpenAPI Schema Registry for Typed Event Extraction
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Protocol for accessing OpenAPI schemas at runtime
 ///

@@ -3,7 +3,11 @@
 // ARO Runtime - Typed Value Wrapper
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 /// A value paired with its type information

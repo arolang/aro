@@ -6,7 +6,11 @@
 //  Part of ARO-0053: Terminal Shadow Buffer Optimization
 //
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Represents a rectangular region of the terminal screen that needs to be redrawn
 /// Used by ShadowBuffer to track which cells changed and need rendering

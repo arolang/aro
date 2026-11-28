@@ -591,59 +591,49 @@ The final executable contains:
 
 ### Dependencies at Runtime
 
-| Dependency | Bundled | Notes |
-|------------|---------|-------|
-| ARO Code | Yes | Compiled into binary |
-| ARORuntime | Yes | Statically linked |
-| Swift Runtime | Dynamic | Required on target system |
-| System Libraries | Dynamic | Standard on all platforms |
+What a built binary depends on is the subject of **ARO-0093**, which has the
+per-platform contract, the verification script and the reasons. In summary:
+
+| Dependency | `--static` (default) | `--dynamic` | `--target linux-musl` |
+|------------|----------------------|-------------|------------------------|
+| ARO code | compiled in | compiled in | compiled in |
+| ARORuntime | statically linked | statically linked | statically linked |
+| Swift runtime | statically linked on Linux; on macOS it is `/usr/lib/swift`, part of the OS — Apple ships no static one | resolved from the host, `.so` files copied beside the binary on Linux | statically linked |
+| Foundation | statically linked from `swift_static/linux` | dynamic | statically linked (`FoundationEssentials`) |
+| libgit2 | statically linked | resolved from the host | statically linked |
+| System libraries | dynamic (libc, libm, libstdc++, libz, libcurl) | dynamic | **none** |
+
+`--static` is the default. `--dynamic` is the smaller binary that resolves the
+runtime from the machine it runs on, and the two are mutually exclusive.
 
 ### Binary Size Considerations
 
 | Component | Approximate Size |
 |-----------|------------------|
 | Compiled ARO code | ~10-100 KB |
-| ARORuntime | ~1-5 MB |
-| Swift runtime | statically linked by default (`--static`); `--dynamic` bundles `libswift*` / `libFoundation*` beside the binary with `rpath=$ORIGIN` |
-| Embedded CPython (Python plugins only) | ~35 MB: the static `libpython`, plus 615 standard-library files staged as `aro-python<version>/` |
+| AROCRuntime | ~1-5 MB |
+| Swift runtime overhead | ~20-50 MB when linked in (`--static`); none under `--dynamic`, which resolves it from the host |
 
-### Python Plugins and the Standalone Claim
+Every build dead-strips and folds: `-dead_strip -deduplicate` on macOS,
+`--gc-sections` on Linux, with `-function-sections -data-sections` on the
+emitted object so there is something to collect. Removing code the program
+cannot reach is not a speed/size trade the way `-Os` is, so it is not gated
+behind `--strip` or `--release` — a one-feature-set application dropped from
+39 184 088 to 34 126 088 bytes on macOS arm64 when it stopped being.
 
-Swift, C, C++ and Rust plugins become object code and link in. A Python plugin
-cannot: it needs an interpreter. `--static` promises a file that can be copied,
-so resolving the interpreter, `libpython` and the standard library from the
-build machine would make that promise false — the binary looks standalone,
-copies cleanly, and dies at startup somewhere else.
+This is only safe because the compiled feature sets are anchored. Nothing in
+the binary *calls* a route handler: HTTP dispatch resolves
+`aro_fs_<operationId>` with `dlsym`, which no linker can see. The code
+generator therefore lists every feature-set function in `llvm.used`, which
+lowers to `.no_dead_strip` on Mach-O and `SHF_GNU_RETAIN` on ELF. Without it
+the linker deletes exactly the functions the server needs and every route
+answers `501 Not Implemented`.
 
-The default is therefore to **refuse**, naming the three paths the binary would
-otherwise have carried, and listing the ways forward.
-
-| Situation | Behaviour |
-|-----------|-----------|
-| `ARO_STATIC_PYTHON` names an embeddable distribution | Embed: archive linked by absolute path, stdlib staged beside the binary |
-| `--dynamic` | Build, with a warning naming the dependency — `--dynamic` never claimed otherwise |
-| `ARO_ALLOW_EMBEDDED_PYTHON=1` | Build, with the same warning; the caller takes responsibility for the target machine |
-| Otherwise, under `--static` | Refuse |
-
-A distribution is embeddable when it has a **genuine** static
-`libpython<version>.a` — verified by reading `ar`'s `!<arch>` magic, because
-python.org ships a file of that name which is a symlink to the dynamic
-library — and a standard library at `<root>/lib/python<version>` containing
-`encodings`, which `Py_Initialize` imports before it will run anything.
-
-What is staged excludes CPython's own `test/` suite, `idlelib`, `tkinter`,
-`turtledemo`, `__pycache__`, and — deliberately — `site-packages`: copying
-whatever happens to be installed on the build machine is the same class of
-mistake as borrowing its interpreter. A plugin's declared `requirements.txt` is
-installed explicitly instead. Requirements that are **native wheels** remain
-outside what any static link can fold in.
-
-At run time the staged library is `aro-python<version>/` next to the executable,
-which is where the embedded interpreter's `PYTHONHOME` points. Not a temp
-directory: `/tmp` is often `noexec`, which the standard library's C extension
-modules do not survive, and it can be cleaned out from under a long-running
-service. The version in the name lets two ARO binaries built against different
-Pythons sit in one directory.
+`-rdynamic` stays on the Linux link for the same reason: `dlsym` on the
+executable's own symbols needs them in `.dynsym`, and on ELF only `-rdynamic`
+puts them there. It comes off when — and not before — dispatch stops going
+through `dlsym`. (Under `--target linux-musl` there is no dynamic symbol
+table at all, which is why that target already drops the flag.)
 
 ---
 

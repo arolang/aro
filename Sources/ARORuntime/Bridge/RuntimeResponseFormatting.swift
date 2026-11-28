@@ -8,7 +8,11 @@
 // error in interpreter-compatible form (plus the throw-message parser helper).
 // Extracted from RuntimeBridge.swift (issue #313) — pure move, no behaviour change.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 /// Print the response from the context (for compiled binaries)

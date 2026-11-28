@@ -37,7 +37,7 @@ public final class EmbeddedPythonHost: @unchecked Sendable {
     // MARK: - State
 
     private var initialized = false
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     /// Cache directory for extracted Python dependencies
     private var cacheDir: URL?

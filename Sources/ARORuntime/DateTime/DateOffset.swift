@@ -71,7 +71,7 @@ public struct DateOffset: Sendable, Equatable {
     /// Check if this string looks like an offset pattern
     public static func isOffsetPattern(_ string: String) -> Bool {
         let pattern = #"^[+-]?\d+(?:[smhdwMy]|seconds?|minutes?|min|hours?|days?|weeks?|months?|years?)$"#
-        return string.range(of: pattern, options: .regularExpression) != nil
+        return RegexCache.shared.matches(pattern, in: string)
     }
 
     /// Apply this offset to a date

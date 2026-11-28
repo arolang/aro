@@ -56,24 +56,35 @@ The binary produced by `aro build` is fully self-contained. The following assets
 
 This means the output of `aro build` is a single executable file. You do not need to deploy `openapi.yaml`, `templates/`, or `Plugins/` alongside it.
 
-### Linux: `--static` (default) vs `--dynamic`
+### `--static` (default) vs `--dynamic`
 
-The Swift runtime — `libswiftCore.so`, `libswift_Concurrency.so`, `libFoundation.so`, etc. — is the one piece that does *not* live inside `libARORuntime.a`. On Linux this means a freshly compiled binary will refuse to start on a machine without Swift installed:
+The Swift runtime — `libswiftCore`, `libswift_Concurrency`, `libFoundation`, and so on — plus libgit2 for the Git actions, are the pieces that do *not* live inside `libARORuntime.a`. They have to come from somewhere, and `aro build` gives you two answers.
 
-```
-./MyApp: error while loading shared libraries: libswiftCore.so: cannot open shared object file: No such file or directory
-```
+**`--static` is the default, and the default is the one to want.** It puts those libraries inside the executable. You get one file. You copy it to a machine that has never heard of Swift, and it runs. That is the entire reason `aro build` exists, so it does not wait to be asked.
 
-`aro build` solves this two ways:
+**`--dynamic` leaves them outside.** The binary names the libraries it needs and the loader finds them on the host at startup. In exchange you get a much smaller file:
 
-| Flag | Behaviour | Output |
-|------|-----------|--------|
-| `--static` *(default)* | Links Swift libraries as static archives from the toolchain's `swift_static/linux/` directory. | Single binary. Foundation still loads dynamically on Linux (no static Foundation upstream); the system's `libFoundation.so` is required. |
-| `--dynamic` | Links Swift libraries as `.so`s and embeds `rpath=$ORIGIN`. The build step copies every required `.so` next to the binary. | Directory: `myapp/{myapp, libswiftCore.so.5, libFoundation.so, …}`. Self-contained. |
+| Mode | Size | What the host must provide |
+|------|-----:|----------------------------|
+| default (`--static`) | 38.9 MB | nothing beyond the operating system |
+| `--dynamic` | 29.8 MB | libgit2 (macOS); the Swift runtime and libgit2 (Linux) |
 
-Both modes accept the same source. Pick `--dynamic` when you want a directory you can `tar` and drop onto any glibc-class Linux box; pick `--static` (the default) when you want a single file *and* you control the target image enough to be sure Foundation is installed (e.g. running on `ghcr.io/arolang/aro-runtime`, an Ubuntu container with the Swift runtime layer, etc.). The two flags are mutually exclusive.
+*(Measured on macOS/arm64 for a one-feature-set application. Your numbers will differ; the shape of the difference will not.)*
 
-macOS binaries don't have this problem in practice — Swift libraries are part of every Apple toolchain install — and the flags are accepted but no-ops there.
+Pick `--dynamic` when the host already has those libraries and you ship often — a container built `FROM ghcr.io/arolang/aro-runtime`, or a fleet where the runtime is installed once and the application is redeployed twenty times a day. Nine megabytes saved per deploy is nine megabytes not pushed through a registry each time. Pick the default whenever you do not control the target, or do not want to think about it, which is most of the time.
+
+The two flags are mutually exclusive, and `--dynamic` cannot be combined with `--target linux-musl` — that target *is* a fully static link, so the combination asks for two contradictory things. Both are refused with a message naming the flags you typed rather than silently preferring one.
+
+What the flag actually changes depends on the platform, because what is available to link against depends on the platform:
+
+- **macOS**: libgit2, and nothing else. The Swift runtime is Apple's, ships in `/usr/lib/swift`, and is dynamic in both modes — there is no static Swift on macOS to choose instead. So the whole difference is which libgit2 you get, and `otool -L` shows it: nothing outside `/usr/lib` and `/System` by default, one Homebrew path under `--dynamic`.
+- **Linux**: the Swift runtime and Foundation as well. `--static` links them from the toolchain's `swift_static/linux` archives, so a default build runs on a machine with no Swift installed — what stays dynamic is the C runtime plus libcurl and libz, which `debian:bookworm-slim` has. `--dynamic` links `libswiftCore.so` and its siblings instead, embeds `rpath=$ORIGIN`, and copies the runtime `.so` files next to the executable — so that output is a *directory* you `tar`, not a single file. libgit2 comes from the distribution's package.
+- **Linux, `--target linux-musl`**: everything, including libc. `ldd` reports "not a dynamic executable" and the binary runs on `scratch`. This is the target the `FoundationEssentials` migration exists for: full Foundation reaches ICU, libcurl and libxml, which the Static Linux SDK does not carry.
+- **Windows**: the C runtime. `--static` links the static CRT so the `.exe` does not need the Visual C++ redistributable. The Swift runtime is DLLs either way; the toolchain ships no static alternative.
+
+If you ask for `--dynamic` on a host that has no shared libgit2 at all, the build says so and links the archive instead — there is nothing to link against, and a binary that builds and tells you what it did beats a linker error.
+
+The full per-platform contract, including what "static" can and cannot mean on each, is written down in `Proposals/ARO-0093-standalone-binaries.md`.
 ---
 
 ## 27.5 Binary Size and Performance

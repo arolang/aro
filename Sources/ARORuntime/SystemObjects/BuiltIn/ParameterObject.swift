@@ -4,7 +4,11 @@
 // ARO-0047: Command-Line Parameters
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - Parameter Object
 

@@ -408,6 +408,11 @@ public final class NativePluginHost: @unchecked Sendable, PluginHostProtocol {
 
         guard let handle = dlopen(libraryPath.path, Int32(dlopenFlags)) else {
             let error = String(cString: dlerror())
+            // The "this binary cannot load plugins at all" case (GitLab #459)
+            // is answered at the top of loadLibrary now, from what the build
+            // recorded rather than from a probe (GitLab #618) — so by the time
+            // a dlopen gets here, loading was permitted and the loader's own
+            // message is the informative one.
             throw NativePluginError.loadFailed(pluginName, message: error)
         }
         libraryHandle = handle

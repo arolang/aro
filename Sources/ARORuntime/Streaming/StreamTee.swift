@@ -3,7 +3,11 @@
 //
 // Splits a single stream into multiple consumers using a bounded buffer.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Splits a single stream into multiple independent consumers.
 ///

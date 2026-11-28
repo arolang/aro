@@ -3,7 +3,11 @@
 // ARO Runtime - System Object Registry
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - System Object Factory
 
@@ -49,7 +53,7 @@ public final class SystemObjectRegistry: @unchecked Sendable {
     private var metadata: [String: SystemObjectMetadata] = [:]
 
     /// Lock for thread-safe access
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     // MARK: - Initialization
 

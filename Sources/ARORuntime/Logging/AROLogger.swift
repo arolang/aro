@@ -3,7 +3,11 @@
 // Structured logging system backed by swift-log
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import Logging
 
 /// Centralized logging for the ARO runtime.

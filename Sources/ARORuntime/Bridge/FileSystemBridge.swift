@@ -180,12 +180,11 @@ public func aro_file_stat(
             "isDirectory": isDirectory
         ]
 
-        let dateFormatter = ISO8601DateFormatter()
         if let c = created {
-            json["created"] = dateFormatter.string(from: c)
+            json["created"] = AROISO8601.string(from: c)
         }
         if let m = modified {
-            json["modified"] = dateFormatter.string(from: m)
+            json["modified"] = AROISO8601.string(from: m)
         }
         if !permissions.isEmpty {
             json["permissions"] = permissions
@@ -229,7 +228,6 @@ public func aro_directory_list_extended(
     do {
         var entries: [[String: Any]] = []
         let directoryURL = URL(fileURLWithPath: pathStr)
-        let dateFormatter = ISO8601DateFormatter()
 
         if isRecursive {
             let enumerator = fm.enumerator(
@@ -240,7 +238,7 @@ public func aro_directory_list_extended(
 
             while let url = enumerator?.nextObject() as? URL {
                 if matchesGlobPattern(url.lastPathComponent, pattern: patternStr) {
-                    if let entry = fileEntryDict(for: url, dateFormatter: dateFormatter) {
+                    if let entry = fileEntryDict(for: url) {
                         entries.append(entry)
                     }
                 }
@@ -250,7 +248,7 @@ public func aro_directory_list_extended(
 
             for url in contents {
                 if matchesGlobPattern(url.lastPathComponent, pattern: patternStr) {
-                    if let entry = fileEntryDict(for: url, dateFormatter: dateFormatter) {
+                    if let entry = fileEntryDict(for: url) {
                         entries.append(entry)
                     }
                 }
@@ -427,11 +425,7 @@ private func matchesGlobPattern(_ name: String, pattern: String?) -> Bool {
     // Log the broken pattern instead of hiding it.
     do {
         let compiled = try RegexCache.shared.regex(regex, options: .caseInsensitive)
-        return compiled.firstMatch(
-            in: name,
-            options: [],
-            range: NSRange(name.startIndex..., in: name)
-        ) != nil
+        return name.contains(compiled)
     } catch {
         FileHandle.standardError.write(Data("[ServiceBridge] Warning: glob pattern '\(pattern)' produced invalid regex '\(regex)', treating as no-match: \(error)\n".utf8))
         return false
@@ -439,7 +433,7 @@ private func matchesGlobPattern(_ name: String, pattern: String?) -> Bool {
 }
 
 /// Helper: Create file entry dictionary for JSON serialization
-private func fileEntryDict(for url: URL, dateFormatter: ISO8601DateFormatter) -> [String: Any]? {
+private func fileEntryDict(for url: URL) -> [String: Any]? {
     // try? is acceptable: a file can legitimately vanish between directory
     // enumeration and this stat (TOCTOU race); skipping the entry by returning
     // nil is the intended behavior for concurrent file-system churn.
@@ -457,10 +451,10 @@ private func fileEntryDict(for url: URL, dateFormatter: ISO8601DateFormatter) ->
     ]
 
     if let created = resourceValues.creationDate {
-        entry["created"] = dateFormatter.string(from: created)
+        entry["created"] = AROISO8601.string(from: created)
     }
     if let modified = resourceValues.contentModificationDate {
-        entry["modified"] = dateFormatter.string(from: modified)
+        entry["modified"] = AROISO8601.string(from: modified)
     }
 
     return entry

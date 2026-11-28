@@ -6,7 +6,11 @@
 //  Part of ARO-0053: Terminal Shadow Buffer Optimization
 //
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 #if canImport(Darwin)
 import Darwin

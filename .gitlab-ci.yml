@@ -728,6 +728,11 @@ build:linux:
       fi
       COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
       BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+      # GitLab #624: the Swift that builds libARORuntime.a is the only
+      # toolchain it can safely be linked against on Linux, so record it.
+      # Named ARO_ to avoid shadowing the workflow-level SWIFT_VERSION.
+      ARO_SWIFT_VERSION=$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9.]*\).*/\1/p' | head -1)
+      ARO_SWIFT_VERSION=${ARO_SWIFT_VERSION:-unknown}
 
       cat > Sources/AROVersion/Version.swift << 'EOF'
       // ============================================================
@@ -747,6 +752,9 @@ build:linux:
 
           /// Build date in ISO 8601 format (embedded at build time)
           public static let buildDate: String = "BUILD_DATE_PLACEHOLDER"
+
+          /// Swift toolchain libARORuntime.a was compiled with (GitLab #624)
+          public static let swiftVersion: String = "SWIFT_VERSION_PLACEHOLDER"
 
           /// Whether this is a release build
           public static let isRelease: Bool = {
@@ -769,6 +777,7 @@ build:linux:
       sed -i "s|VERSION_PLACEHOLDER|$VERSION|g" Sources/AROVersion/Version.swift
       sed -i "s|COMMIT_PLACEHOLDER|$COMMIT|g" Sources/AROVersion/Version.swift
       sed -i "s|BUILD_DATE_PLACEHOLDER|$BUILD_DATE|g" Sources/AROVersion/Version.swift
+      sed -i "s|SWIFT_VERSION_PLACEHOLDER|$ARO_SWIFT_VERSION|g" Sources/AROVersion/Version.swift
 
       echo "Generated version file with:"
       echo "  Version: $VERSION"
@@ -796,9 +805,24 @@ build:linux:
     - .build/release/aro check ./Examples/UserService
 
     # Prepare artifact directory
-    - mkdir -p aro-dist
+    - mkdir -p aro-dist/lib/aro
     - cp .build/release/aro aro-dist/
     - cp .build/x86_64-unknown-linux-gnu/release/libARORuntime.a aro-dist/
+
+    # Ship the static libgit2 the default link mode looks for (GitLab #611).
+    #
+    # `Libgit2Locator.installedRelativePath` is `../lib/aro/libgit2.a`, and
+    # nothing put a file there — so every installed `aro` fell through to the
+    # host's libgit2 dylib and produced a binary carrying a third-party
+    # dynamic dependency that the standalone contract says it has none of.
+    # The archive was built per CI job and thrown away.
+    #
+    # `cmake` is not in the CI image; the script requires it and says so
+    # rather than producing a half-built archive.
+    - apt-get update -qq && apt-get install -y --no-install-recommends cmake
+    - PREFIX="$PWD/Vendor/libgit2" ./Scripts/build-static-libgit2.sh
+    - test -f Vendor/libgit2/lib/libgit2.a
+    - cp Vendor/libgit2/lib/libgit2.a aro-dist/lib/aro/libgit2.a
 
     # Show artifact contents
     - ls -la aro-dist/
@@ -807,6 +831,282 @@ build:linux:
     paths:
       - aro-dist/
     expire_in: 30 days
+
+# =============================================================================
+# Dynamic-dependency gate (GitLab #462)
+# =============================================================================
+# The standalone-binary contract (ARO-0093) is only true for as long as nobody
+# adds a link flag. `-lxml2` outlived Kanna by an entire migration and made
+# every produced binary depend on a system library it never called — nothing
+# noticed, because nothing was looking. This looks.
+#
+# Two gates, because there are two different promises.
+#
+# `static:deps` holds the toolchain binary to the *fully static* bar —
+# `ldd` must say "not a dynamic executable".
+#
+# The reason recorded here used to be "unreachable until the musl SDK
+# lands (#454): full Foundation on Linux is dynamic-only". **Both halves
+# were wrong** (GitLab #610, #600), and a gate whose recorded reason is
+# wrong is worse than one with no reason at all: it tells the next person
+# not to look.
+#
+# Foundation on Linux is not dynamic-only — `swift_static/linux` ships
+# `libFoundation.a` and friends, and they are linked inside the `-Bstatic`
+# bracket now. What actually keeps the *toolchain* off the bar is its own
+# third-party dependencies, which have nothing to do with Foundation or
+# musl:
+#
+#   libLLVM-20   — Swifty-LLVM, needed only inside `aro build`
+#   libzmq       — `aro kernel`, needed only for Jupyter
+#   libgit2      — Git actions
+#   libcurl      — behind FoundationNetworking
+#
+# None of those is blocked on a toolchain SDK; each is a decision about
+# static linking or lazy loading. The job prints them so the list stays
+# honest rather than living in this comment, and remains allow_failure
+# until they are dealt with.
+#
+# `static:deps:app` holds an actual `aro build` output to the bar that is
+# reachable *today*, which is narrower than it first looks: on Linux,
+# Foundation is still dynamic and drags in libcurl and ICU, so a produced
+# binary cannot yet meet the standalone bar however good the link line is.
+# What it can meet — and what this blocks on — is that the dependencies
+# this epic removed stay removed. `-lxml2` outlived Kanna by an entire
+# migration (#456) and libgit2 was linked into every binary whether the
+# program used Git or not (#455); nothing was watching either time.
+static:deps:
+  stage: build
+  image: swift:6.3-jammy
+  allow_failure: true
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: build:linux
+      artifacts: true
+  script:
+    - chmod +x Scripts/check-dynamic-deps.sh
+    # Print what the toolchain actually depends on before asserting
+    # anything, so a failure names the libraries rather than a profile
+    # (GitLab #610). This is the list the comment above used to assert
+    # from memory.
+    - |
+      echo "== third-party dynamic dependencies of the aro toolchain =="
+      ldd aro-dist/aro 2>/dev/null \
+        | grep -vE "linux-vdso|ld-linux|libc\.so|libm\.so|libpthread|libdl\.so|librt\.so|libstdc\+\+|libgcc_s" \
+        || echo "(ldd reported nothing)"
+      echo "=========================================================="
+    - ./Scripts/check-dynamic-deps.sh aro-dist/aro --platform linux --profile toolchain
+
+static:deps:app:
+  stage: build
+  image: swift:6.3-jammy
+  # allow_failure until the static Foundation link completes (GitLab #600).
+  #
+  # This job had been **skipped in every pipeline of the epic** — it needs
+  # build:linux's artifacts and that job was not completing — so it had never
+  # run once. Making it run surfaced a genuine chain, each fix reaching the
+  # next real thing: cmake missing → libzmq5 missing → 546 undefined
+  # references → 368.
+  #
+  # The `Synchronization` and `CFURLSession*` survivors did not move when the
+  # archives were reordered, when `static-stdlib-args.lnk` was consulted, or
+  # when the set was wrapped in `--start-group` — and the inference drawn from
+  # that, that the archives were not shipped, was wrong. The `ls` below is
+  # what settled it: the image ships `lib_CFURLSessionInterface.a`,
+  # `lib_CFXMLInterface.a` and `libswiftSynchronization.a`. They were never
+  # missing. They were never *named* — the linker's list spelled the first one
+  # `CFURLSessionInterface`, without the leading underscore the toolchain
+  # files it under, and `swift:6.3-jammy` ships no `static-stdlib-args.lnk`
+  # for the fallback to read. `Linker.foundationArchives` names all three now.
+  #
+  # Still `allow_failure` until a pipeline shows this green, exactly as
+  # `static:deps`, `static:musl` and `static:musl:alpine` are for their own
+  # unfinished halves.
+  allow_failure: true
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: build:linux
+      artifacts: true
+  before_script:
+    # A vendored static libgit2 is what keeps the produced binary free
+    # of a libgit2 .so (#455). Building it here is the point: if the
+    # script breaks, this job fails rather than silently falling back
+    # to the shared library and passing for the wrong reason.
+    # libgit2 and LLVM are runtime dependencies of the `aro` binary
+    # itself, not just of what it builds. Without them the toolchain
+    # cannot start: "error while loading shared libraries:
+    # libgit2.so.1.1". `integration:linux` installs the same set for the
+    # same reason.
+    - apt-get update -qq
+    # `libzmq5` joined the list when this job first actually ran (GitLab
+    # #610). It had been skipped in every prior pipeline — it `needs`
+    # build:linux's artifacts, and that job was not completing — so the
+    # toolchain's own runtime dependencies had never been exercised here.
+    # The first real run got as far as
+    #   ./aro-dist/aro: error while loading shared libraries: libzmq.so.5
+    # which is #610's point exactly: `aro` needs libLLVM, libzmq, libgit2
+    # and libcurl to *start*, and the release tarball's instructions
+    # mention none of them.
+    - apt-get install -y -qq cmake libssl-dev curl ca-certificates wget gnupg libgit2-dev libzmq5 >/dev/null
+    # What the toolchain actually ships to link against (GitLab #600). The
+    # remaining undefined references name archives; this says whether they
+    # exist.
+    - ls -1 /usr/lib/swift_static/linux/*.a 2>/dev/null | xargs -n1 basename || echo "(no swift_static/linux)"
+    # And whether the toolchain's own argument list is there to fall back on.
+    # It is not, on this image — which is why the archive names above have to
+    # be right rather than merely close (GitLab #600).
+    - ls -l /usr/lib/swift_static/linux/static-stdlib-args.lnk 2>/dev/null || echo "(no static-stdlib-args.lnk)"
+    - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+    - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
+    # llvm-20 and clang-20, not just libllvm20: `aro build` shells out to
+    # `llc` and links with clang, so the shared library alone gets as far
+    # as "llc not found. Please install LLVM".
+    - apt-get update -qq && apt-get install -y -qq libllvm20 llvm-20 clang-20 >/dev/null
+    - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
+    - export PATH="/usr/lib/llvm-20/bin:$PATH"
+    - chmod +x Scripts/build-static-libgit2.sh Scripts/check-dynamic-deps.sh
+    - ./Scripts/build-static-libgit2.sh
+  script:
+    - ./aro-dist/aro build Examples/HelloWorld --static
+    - ./Scripts/check-dynamic-deps.sh Examples/HelloWorld/HelloWorld --platform linux --profile regression
+    # The binary has to run, not merely link. A dependency-free binary
+    # that segfaults on startup passes every dependency check there is.
+    - ./Examples/HelloWorld/HelloWorld
+    # GitLab #616: record the size as a metric so the MR widget shows the
+    # delta against the target branch. Size regressed to 38.9 MB for a
+    # one-feature-set application without anyone noticing, because nothing
+    # ever wrote the number down. This is deliberately not a threshold —
+    # a hard limit invites raising the limit; a visible delta invites
+    # asking what grew.
+    - echo "aro_build_binary_bytes{example=\"HelloWorld\",profile=\"static\"} $(stat -c %s Examples/HelloWorld/HelloWorld)" > binary-size.txt
+    - cat binary-size.txt
+  artifacts:
+    when: always
+    expire_in: 1 week
+    reports:
+      metrics: binary-size.txt
+
+# =============================================================================
+# Fully static via musl (GitLab #454, #457, #458)
+# =============================================================================
+# The epic's headline acceptance, checked the way it is written:
+# `ldd` prints "not a dynamic executable", and the binary runs on
+# alpine and debian:bookworm-slim with *nothing* installed.
+#
+# This is the only place the musl path can be exercised — it needs a Linux
+# host and a ~2 GB SDK. It runs allow_failure until the Foundation removal
+# under it is complete (#452, #453): the SDK ships FoundationEssentials
+# archives, and the runtime still reaches for parts of full Foundation that
+# are not in them. Recording that beats not running it.
+static:musl:
+  stage: build
+  image: swift:6.3-jammy
+  allow_failure: true
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: build:linux
+      artifacts: true
+  before_script:
+    # libgit2 and LLVM are runtime dependencies of the `aro` binary
+    # itself, not just of what it builds. Without them the toolchain
+    # cannot start: "error while loading shared libraries:
+    # libgit2.so.1.1". `integration:linux` installs the same set for the
+    # same reason.
+    - apt-get update -qq
+    # `libzmq5` belongs with the other three: `aro` links it for the
+    # Jupyter kernel's ZMQ transport, so without it the binary does not
+    # start — "error while loading shared libraries: libzmq.so.5" — and
+    # the job exits 127 before it has built anything. `static:deps:app`
+    # learned this in GitLab #610; this job was never given the fix.
+    - apt-get install -y -qq cmake libssl-dev curl ca-certificates wget gnupg libgit2-dev libzmq5 >/dev/null
+    - wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+    - echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
+    # llvm-20 and clang-20, not just libllvm20: `aro build` shells out to
+    # `llc` and links with clang, so the shared library alone gets as far
+    # as "llc not found. Please install LLVM".
+    - apt-get update -qq && apt-get install -y -qq libllvm20 llvm-20 clang-20 >/dev/null
+    - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
+    - export PATH="/usr/lib/llvm-20/bin:$PATH"
+    - chmod +x Scripts/build-static-libgit2.sh Scripts/check-dynamic-deps.sh
+    - ./Scripts/build-static-libgit2.sh
+    # Download first, then install from the local file. `swift sdk install`
+    # refuses a remote URL without `--checksum`, and the checksum is
+    # per-release: hard-coding one here means this job breaks silently on
+    # the next Swift bump. A local bundle needs no checksum.
+    #
+    # The version comes from the toolchain rather than being written out,
+    # because the two must match: a Static Linux SDK is the stdlib built
+    # for musl by *that* compiler, and pairing it with another one fails
+    # on the module format. The URL was pinned to 6.3.2 by hand and 404s —
+    # swift.org has published no Static Linux SDK for the 6.3 series at
+    # all (6.0.3, 6.1 and 6.2 are there; 6.3, 6.3.1 and 6.3.2 are not).
+    - |
+      SWIFT_VER="$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9][0-9.]*\).*/\1/p' | head -1)"
+      SDK_URL="https://download.swift.org/swift-${SWIFT_VER}-release/static-sdk/swift-${SWIFT_VER}-RELEASE/swift-${SWIFT_VER}-RELEASE_static-linux-0.0.1.artifactbundle.tar.gz"
+      echo "toolchain is Swift ${SWIFT_VER}; looking for its Static Linux SDK"
+      if wget -q -O /tmp/static-sdk.tar.gz "$SDK_URL"; then
+        swift sdk install /tmp/static-sdk.tar.gz || echo "SDK install failed — the build step will report it"
+      else
+        echo "no Static Linux SDK published for Swift ${SWIFT_VER} ($SDK_URL)"
+      fi
+      swift sdk list || true
+  script:
+    # No SDK, nothing to test. This is upstream — swift.org has not
+    # published a Static Linux SDK for this toolchain — so the job says
+    # so and stops, rather than failing for something no change to this
+    # repository can fix. The moment one is published the build runs and
+    # the gate is live again, which is why this is a skip rather than a
+    # deleted job (GitLab #454).
+    - |
+      if ! swift sdk list 2>/dev/null | grep -q 'static-linux'; then
+        echo "SKIP: no Static Linux SDK for this toolchain — see the note above."
+        exit 0
+      fi
+      ./aro-dist/aro build Examples/HelloWorld --target linux-musl
+      ./Scripts/check-dynamic-deps.sh Examples/HelloWorld/HelloWorld --platform linux --profile static
+  artifacts:
+    when: always
+    paths:
+      - Examples/HelloWorld/HelloWorld
+    expire_in: 7 days
+
+# Runs the musl binary where it is supposed to work: a container with no
+# Swift, no glibc, nothing. This is the acceptance criterion of #450, and
+# it is not provable anywhere else.
+static:musl:alpine:
+  stage: integration
+  image: alpine:3.20
+  allow_failure: true
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: static:musl
+      artifacts: true
+  script:
+    # `static:musl` skips when the toolchain has no Static Linux SDK, and
+    # then produces no binary — so this job's `./…/HelloWorld` was "not
+    # found" and exited 127, reporting a missing file where the real
+    # answer is "there was nothing to build". Cascading the skip keeps
+    # the acceptance criterion honest: when a binary exists, running it
+    # in a container with no Swift and no glibc is still the test, and it
+    # still has to pass.
+    - |
+      if [ ! -x ./Examples/HelloWorld/HelloWorld ]; then
+        echo "SKIP: static:musl produced no binary (no Static Linux SDK for this toolchain)."
+        exit 0
+      fi
+      ./Examples/HelloWorld/HelloWorld
 
 # SOLARO Linux job was removed (ADR-001 follow-up 2026-06): SOLARO is
 # now a native SwiftUI/AppKit macOS app — see .github/workflows/build.yml
@@ -1420,7 +1720,7 @@ release:
     # Package Linux binary
     - cd aro-dist
     - chmod +x aro
-    - tar -czvf ../aro-linux-amd64.tar.gz aro libARORuntime.a
+    - tar -czvf ../aro-linux-amd64.tar.gz aro libARORuntime.a lib/aro/libgit2.a
     - cd ..
 
     # Show package contents

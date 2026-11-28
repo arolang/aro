@@ -3,7 +3,11 @@
 // ARO Runtime - Action Implementation Protocol
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 // MARK: - Action Role

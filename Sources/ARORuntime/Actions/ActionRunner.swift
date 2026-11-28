@@ -7,7 +7,12 @@
 // that can be called from both the interpreter and compiled binaries.
 // It handles verb canonicalization and async-to-sync bridging.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
+import Dispatch
 import AROParser
 
 /// Unified action runner that bridges async actions for synchronous callers
@@ -29,7 +34,7 @@ public final class ActionRunner: @unchecked Sendable {
     /// (e.g. a plugin-supplied one) so dynamically registered
     /// actions can still enter the fast sync path (#327).
     private var syncActions: [String: any SynchronousAction.Type]
-    private let syncActionsLock = NSLock()
+    private let syncActionsLock = AROLock()
 
     /// Private initializer
     private init() {
@@ -528,8 +533,13 @@ extension ActionRunner {
                     context: "\(verb) (fire-and-forget)",
                     recoverable: true
                 ))
-                FileHandle.standardError.write(Data((
-                    "[ARO] Fire-and-forget \(verb) failed: \(error)\n").utf8))
+                // `AROStandardError`, not `FileHandle`: this file is flipped
+                // to `FoundationEssentials`, which has no `FileHandle`
+                // (GitLab #600 / Compat/README.md). The Foundation idiom
+                // compiles on macOS, where the `#else` branch imports full
+                // Foundation, and fails only on Linux.
+                AROStandardError.write(
+                    "[ARO] Fire-and-forget \(verb) failed: \(error)\n")
             }
         }
     }
@@ -609,7 +619,7 @@ public struct ArrayNextWorkItem: @unchecked Sendable {
 /// Thread-safe box for `ActionRunnerResult` shared between the C bridge
 /// (writer, from the driver task) and the calling pthread (reader).
 public final class ActionRunnerResultBox: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var _result: ActionRunnerResult = .failure("pending")
 
     public init() {}
@@ -629,7 +639,7 @@ public final class ActionRunnerResultBox: @unchecked Sendable {
 /// Closed via `close()` after the C function returns; `next()` returns `nil`
 /// when the channel is drained and closed.
 public final class ActionDriverChannel: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var queue: [ArrayNextWorkItem] = []
     private var waiter: CheckedContinuation<ArrayNextWorkItem?, Never>? = nil
     private var closed = false
