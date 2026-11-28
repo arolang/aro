@@ -1133,18 +1133,21 @@ public final class CCompiler {
     /// Linux ships `ld.lld`; on macOS it comes from Homebrew (`brew install
     /// lld`, or `llvm`), and Apple's linker cannot write ELF, so a missing
     /// `ld.lld` is an error rather than a link that fails cryptically.
-    public static func muslLinker() throws -> (clang: String, ldPath: String?) {
+    /// The clang a musl link is driven by, without asking about lld.
+    public static func muslClang() -> String? {
         let env = ProcessInfo.processInfo.environment
-        var clang: String?
-        if let override = env["ARO_MUSL_CC"], !override.isEmpty {
-            clang = override
-        } else if let swift = ToolResolver.searchPATH("swift") {
+        if let override = env["ARO_MUSL_CC"], !override.isEmpty { return override }
+        if let swift = ToolResolver.searchPATH("swift") {
             let sibling = URL(fileURLWithPath: swift).resolvingSymlinksInPath()
                 .deletingLastPathComponent().appendingPathComponent("clang").path
-            if FileManager.default.isExecutableFile(atPath: sibling) { clang = sibling }
+            if FileManager.default.isExecutableFile(atPath: sibling) { return sibling }
         }
-        if clang == nil { clang = Toolchain.find("clang") }
-        guard let clang else {
+        return Toolchain.find("clang")
+    }
+
+    public static func muslLinker() throws -> (clang: String, ldPath: String?) {
+        let env = ProcessInfo.processInfo.environment
+        guard let clang = muslClang() else {
             throw LinkerError.linkFailed("--target linux-musl needs clang to link; none was found")
         }
 

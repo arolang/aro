@@ -90,7 +90,7 @@ enum ToolchainCheck {
         return [
             Item(name: "llc", found: Toolchain.find("llc"),
                  fix: "install LLVM 20 (brew install llvm@20 / apt-get install llvm-20)"),
-            Item(name: "clang (link driver)", found: linker?.clang,
+            Item(name: "clang (link driver)", found: CCompiler.muslClang(),
                  fix: "install clang, or set ARO_MUSL_CC"),
             Item(name: "ld.lld", found: linker.map { $0.ldPath ?? "beside \($0.clang)" },
                  fix: "brew install lld / apt-get install lld, or set ARO_LLD"),
