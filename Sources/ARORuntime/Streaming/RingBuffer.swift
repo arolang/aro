@@ -3,7 +3,11 @@
 //
 // A bounded circular buffer for multi-consumer stream buffering.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// A thread-safe, bounded circular buffer for buffering stream elements.
 ///

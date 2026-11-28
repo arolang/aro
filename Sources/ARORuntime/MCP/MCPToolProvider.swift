@@ -10,6 +10,8 @@ import AROParser
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 /// Provides MCP tools for ARO operations
@@ -43,7 +45,7 @@ public struct MCPToolProvider: Sendable {
     /// Thread-safe boolean/data holders shared between the timeout watchdog,
     /// the pipe-drain threads, and the waiter — all of which run concurrently.
     private final class LockedBool: @unchecked Sendable {
-        private let lock = NSLock()
+        private let lock = AROLock()
         private var value = false
         func set() { lock.lock(); value = true; lock.unlock() }
         var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
@@ -300,7 +302,7 @@ public struct MCPToolProvider: Sendable {
             ),
             MCPTool(
                 name: "aro_compile",
-                description: "Compile an ARO application to a native binary using aro build. Returns the output path or error.",
+                description: "Compile an ARO application to a native binary using aro build (default link mode --static: one self-contained file). For a fully static Linux binary or a cross build, run `aro build --target linux-musl` (or x86_64-/aarch64-linux-musl) directly. Returns the output path or error.",
                 inputSchema: .object([
                     "type": .string("object"),
                     "properties": .object([

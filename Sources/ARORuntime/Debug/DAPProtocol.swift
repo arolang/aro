@@ -134,7 +134,7 @@ public enum DAPError: Error, CustomStringConvertible {
 /// methods without tripping Swift 6 strict concurrency's actor-boundary
 /// Sendable check. The reader is single-consumer by design (the
 /// `DAPFrontend.runMessageLoop` Task is the only caller), so the buffer
-/// is not lock-protected — Swift 6 disallows `NSLock.lock()` from async
+/// is not lock-protected — Swift 6 disallows `AROLock.lock()` from async
 /// contexts, and the buffer's single-writer invariant makes a lock
 /// unnecessary.
 public final class DAPReader: @unchecked Sendable {

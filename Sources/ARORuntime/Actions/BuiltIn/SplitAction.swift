@@ -3,7 +3,11 @@
 // ARO Runtime - Split Action Implementation (ARO-0037)
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 /// Splits a string into parts using a regex delimiter
@@ -55,14 +59,13 @@ public struct SplitAction: SynchronousAction {
     /// Splits a string by regex pattern, returning array of parts between matches
     private func splitByRegex(_ string: String, pattern: String, flags: String) throws -> [String] {
         // Build regex options from flags
-        var options: NSRegularExpression.Options = []
+        var options: ARORegexOptions = []
         if flags.contains("i") { options.insert(.caseInsensitive) }
         if flags.contains("s") { options.insert(.dotMatchesLineSeparators) }
         if flags.contains("m") { options.insert(.anchorsMatchLines) }
 
         let regex = try RegexCache.shared.regex(pattern, options: options)
-        let range = NSRange(string.startIndex..., in: string)
-        let matches = regex.matches(in: string, range: range)
+        let matches = string.matches(of: regex)
 
         // If no matches, return the original string as single element
         if matches.isEmpty {
@@ -73,14 +76,11 @@ public struct SplitAction: SynchronousAction {
         var lastEnd = string.startIndex
 
         for match in matches {
-            guard let matchRange = Range(match.range, in: string) else { continue }
-            let matchStart = matchRange.lowerBound
-
             // Always include the segment before this match (including empty strings
             // between adjacent delimiters — standard split behavior)
-            parts.append(String(string[lastEnd..<matchStart]))
+            parts.append(String(string[lastEnd..<match.range.lowerBound]))
 
-            lastEnd = matchRange.upperBound
+            lastEnd = match.range.upperBound
         }
 
         // Always add the final segment after the last match (empty string if trailing delimiter)

@@ -3,6 +3,8 @@
 // ARO Runtime - Terminal Action Implementations (ARO-0052)
 // ============================================================
 
+// Full Foundation: `FileHandle` / `Thread` are not in FoundationEssentials,
+// and the Static Linux SDK links full Foundation statically (GitLab #622).
 import Foundation
 import AROParser
 

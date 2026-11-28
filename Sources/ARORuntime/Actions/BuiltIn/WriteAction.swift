@@ -163,7 +163,7 @@ public struct WriteAction: ActionImplementation {
         if let existingClient = context.service(URLSessionHTTPClient.self) {
             httpClient = existingClient
         } else {
-            let newClient = URLSessionHTTPClient()
+            let newClient = URLSessionHTTPClient.shared  // never released: see `shared`
             context.register(newClient)
             httpClient = newClient
         }

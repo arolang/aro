@@ -486,6 +486,18 @@ Server running at http://localhost:8000
             </div>
 
             <p>&#x1F389; <strong>That's it!</strong> You've built your first ARO application.</p>
+
+            <p>
+                When it is ready to ship, compile it to a single native executable. Add
+                <code>--target linux-musl</code> for a fully static Linux binary that runs in an empty
+                <code>FROM scratch</code> container &mdash; it builds from a Mac too
+                (<a href="docs/native-compilation.html">Native Compilation</a> has the details):
+            </p>
+
+            <div class="terminal">
+                <span class="terminal-prompt">$</span>
+                <span class="terminal-command"> aro build ./HelloWorldAPI</span>
+            </div>
         </div>
 
         <div class="next-steps animate-on-scroll glass-card">

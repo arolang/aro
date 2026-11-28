@@ -41,6 +41,15 @@ public actor TokenBudget {
     /// The most recent measured prompt size, which is the one number that is
     /// not an estimate at all.
     private var lastMeasuredPromptTokens: Int?
+    /// The character count of the request that measurement was taken on,
+    /// so later requests are priced as that measurement plus what was added
+    /// since (GitLab #941).
+    private var lastMeasuredCharacters: Int?
+    /// Characters every request carries besides its messages — the tool
+    /// schemas the template renders into the system turn (GitLab #941).
+    /// Round one used to be priced as if they were free: a ~7k-token prompt
+    /// estimated at a fraction of that, and an output allowance to match.
+    private(set) var overheadCharacters = 0
 
     /// The model's context window, as the model manifest reports it.
     private(set) var window: Int
@@ -52,6 +61,11 @@ public actor TokenBudget {
     public func setWindow(_ value: Int) {
         guard value > 0 else { return }
         window = value
+    }
+
+    /// The fixed cost of every request besides its messages.
+    public func setOverhead(characters: Int) {
+        overheadCharacters = max(0, characters)
     }
 
     /// Characters per token, as currently believed.
@@ -69,6 +83,7 @@ public actor TokenBudget {
         guard let promptTokens = usage?.promptTokens, promptTokens > 0,
               promptCharacters > 0 else { return }
         lastMeasuredPromptTokens = promptTokens
+        lastMeasuredCharacters = promptCharacters
         let ratio = Double(promptCharacters) / Double(promptTokens)
         // A ratio outside this range is not a corpus, it is a bug — a
         // truncated body, a count of something else. Ignore it rather than
@@ -82,9 +97,41 @@ public actor TokenBudget {
         samples += 1
     }
 
-    /// What this conversation costs, in tokens.
+    /// What this conversation costs, in tokens, tool schemas included.
     public func tokens(in messages: [AskMessage]) -> Int {
-        Self.tokens(in: messages, charsPerToken: charsPerToken)
+        promptTokens(forCharacters: Self.characters(in: messages) + overheadCharacters)
+    }
+
+    /// What a request of `characters` costs.
+    ///
+    /// Anchored on the last measurement where there is one: the tokenizer's
+    /// count of the previous request, plus the estimate for only what has
+    /// been added since. The measured part covers the template's framing and
+    /// the tool schemas exactly, which no ratio does. A request smaller than
+    /// the measured one — the conversation was compacted — falls back to the
+    /// ratio, since the measurement no longer describes it.
+    public func promptTokens(forCharacters characters: Int) -> Int {
+        if let measured = lastMeasuredPromptTokens, let measuredChars = lastMeasuredCharacters,
+           characters >= measuredChars {
+            return measured + Int((Double(characters - measuredChars) / charsPerToken).rounded(.up))
+        }
+        return Int((Double(characters) / charsPerToken).rounded(.up))
+    }
+
+    /// The characters of a request as it will be sent: every message and
+    /// every tool schema.
+    public static func characters(in request: LMChatRequest) -> Int {
+        let messages = request.messages.reduce(0) { total, msg in
+            total + (msg.content?.count ?? 0)
+                  + (msg.toolCalls ?? []).reduce(0) { $0 + $1.function.name.count + $1.function.arguments.count + 32 }
+                  + 4
+        }
+        return messages + toolCharacters(request.tools ?? [])
+    }
+
+    /// The characters the tool schemas add to the rendered prompt.
+    public static func toolCharacters(_ tools: [LMToolDefinition]) -> Int {
+        tools.reduce(0) { $0 + CanonicalJSON.render(ChatTemplateMessages.toolValue($1)).count + 1 }
     }
 
     /// The character count the estimate is derived from — what `observe`
@@ -103,6 +150,17 @@ public actor TokenBudget {
         return Int((Double(chars) / charsPerToken).rounded(.up))
     }
 
+    /// What an answer may cost, or why it may not be sent at all.
+    public enum Allowance: Equatable, Sendable {
+        /// Generate at most this many tokens.
+        case fits(Int)
+        /// Even the floor does not fit after this prompt. The caller must
+        /// shrink the conversation or stop — never send the request with no
+        /// ceiling, which is what a `nil` allowance used to mean: the MLX
+        /// backend then fell back to its own 16 384 (GitLab #941).
+        case full(promptTokens: Int, room: Int)
+    }
+
     /// How much room an answer still has, after the prompt (GitLab #869).
     ///
     /// The overflow this prevents is arithmetic, not failure: a prompt of
@@ -111,16 +169,32 @@ public actor TokenBudget {
     /// those 8 192 — the number was reserved and never used. So the
     /// reservation is trimmed to what is left. An answer written in 4 000
     /// tokens instead of 8 192 is the same answer; a refusal is no answer.
-    ///
-    /// Returns `nil` when even the floor does not fit, which is the caller's
-    /// cue to shrink the conversation instead.
+    public func allowance(forPromptCharacters characters: Int,
+                          requested: Int, floor: Int = 512) -> Allowance {
+        let prompt = promptTokens(forCharacters: characters)
+        let room = window - prompt - Self.safetyMargin
+        guard room >= floor else { return .full(promptTokens: prompt, room: room) }
+        return .fits(min(requested, room))
+    }
+
+    /// The allowance for a request as it will be sent.
+    public func allowance(for request: LMChatRequest, requested: Int,
+                          floor: Int = 512) -> Allowance {
+        allowance(forPromptCharacters: Self.characters(in: request),
+                  requested: requested, floor: floor)
+    }
+
+    /// The allowance for a conversation, as a number or nil when even the
+    /// floor does not fit.
     public func outputAllowance(for messages: [AskMessage],
                                 requested: Int,
                                 floor: Int = 512) -> Int? {
-        let prompt = lastMeasuredPromptTokens ?? tokens(in: messages)
-        let room = window - prompt - Self.safetyMargin
-        guard room >= floor else { return nil }
-        return min(requested, room)
+        let chars = Self.characters(in: messages) + overheadCharacters
+        if case .fits(let n) = allowance(forPromptCharacters: chars,
+                                         requested: requested, floor: floor) {
+            return n
+        }
+        return nil
     }
 
     /// Slack for the chat template, the tool schemas, and the difference

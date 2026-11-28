@@ -840,7 +840,13 @@ public struct ComputeAction: SynchronousAction {
         if flags.contains("i") { options.insert(.caseInsensitive) }
         if flags.contains("s") { options.insert(.dotMatchesLineSeparators) }
         if flags.contains("m") { options.insert(.anchorsMatchLines) }
-        return try RegexCache.shared.regex(pattern, options: options)
+        // Built directly rather than through `RegexCache`: on this branch the
+        // cache vends a native `Regex`, while the capture-group readers below
+        // are written against `NSTextCheckingResult` (named/numbered ranges),
+        // which `Regex<AnyRegexOutput>` does not offer the same way. This file
+        // still imports full Foundation, so this compiles; porting the capture
+        // readers is part of finishing the Foundation removal, not of this merge.
+        return try NSRegularExpression(pattern: pattern, options: options)
     }
 
     /// One match as a record: the whole match under `match`, each named group

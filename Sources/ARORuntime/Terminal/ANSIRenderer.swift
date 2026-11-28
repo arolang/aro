@@ -1,4 +1,8 @@
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Generates ANSI escape sequences for terminal control
 public struct ANSIRenderer: Sendable {

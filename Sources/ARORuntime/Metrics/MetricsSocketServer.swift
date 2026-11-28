@@ -19,6 +19,8 @@ import Foundation
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 /// Wire DTO mirroring `MetricsSnapshot` with a stable, IDE-friendly
@@ -59,10 +61,8 @@ private struct MetricsSnapshotDTO: Encodable {
     }
 
     init(from snap: MetricsSnapshot) {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         self.kind = "snapshot"
-        self.collectedAt = formatter.string(from: snap.collectedAt)
+        self.collectedAt = AROISO8601.string(from: snap.collectedAt, fractionalSeconds: true)
         self.uptimeSec = snap.uptimeSeconds
         self.totalExecutions = snap.totalExecutions
         self.totalSuccesses = snap.totalSuccesses
@@ -106,7 +106,7 @@ public final class MetricsSocketServer: @unchecked Sendable {
     /// live without burning CPU re-serialising JSON.
     public var pushInterval: TimeInterval = 0.5
 
-    private let lock = NSLock()
+    private let lock = AROLock()
     /// Shared JSON encoder — JSONEncoder is thread-safe in modern
     /// Foundation; allocating one per push tick was wasteful at the
     /// 0.5s cadence above (#315). Configured once in init() with
@@ -152,7 +152,7 @@ public final class MetricsSocketServer: @unchecked Sendable {
         // SHUT_RDWR is `Int`; on Darwin both are `Int32`. Use platform
         // shims so the same source compiles on both.
         #if canImport(Glibc)
-        let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+        let fd = socket(AF_UNIX, libcSockStream, 0)
         #else
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         #endif

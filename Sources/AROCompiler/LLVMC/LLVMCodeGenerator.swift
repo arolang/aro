@@ -113,6 +113,26 @@ public final class LLVMCodeGenerator {
     /// Stack of break target blocks for nested loops (top = innermost loop)
     private var breakBlockStack: [BasicBlock] = []
 
+    /// Every `aro_fs_*` function emitted for this module, in emission order,
+    /// paired with the ARO name it was generated from.
+    ///
+    /// The ARO name is the operationId an HTTP route dispatches on, so the
+    /// pair is what `emitFeatureSetRegistration` needs (GitLab #607): the
+    /// generated `main` hands both to `aro_register_feature_set`, and route
+    /// dispatch reads the table instead of calling `dlsym`.
+    ///
+    /// They are also anchored in `llvm.used` at the end of `generate()`
+    /// (GitLab #616). That is still needed and for a subtler reason than
+    /// before: registration takes each function's *address*, which does make
+    /// it reachable — but only from `main`, and a linker is free to notice
+    /// that the address is stored into a table it cannot see through. The
+    /// anchor states the guarantee outright rather than relying on that
+    /// analysis going a particular way.
+    private var featureSetFunctions: [(aroName: String, symbol: String)] = []
+
+    /// Just the symbols, for `anchorFeatureSetFunctions`.
+    private var featureSetFunctionNames: [String] { featureSetFunctions.map(\.symbol) }
+
     /// Whether the loop at the matching depth of `breakBlockStack` entered a
     /// mutable scope that a `break` has to leave.
     ///
@@ -124,6 +144,10 @@ public final class LLVMCodeGenerator {
     private var breakEntersMutableScope: [Bool] = []
 
     // MARK: - Initialization
+
+    /// The triple to emit for, when it is not the host's — the musl
+    /// target (GitLab #606, #615). nil emits for the host, as always.
+    public var targetTriple: String?
 
     public init() {}
 
@@ -165,6 +189,7 @@ public final class LLVMCodeGenerator {
         self.entryFilename = sourceFilename ?? "aro_program.aro"
 
         // Initialize components
+        featureSetFunctions = []
         ctx = LLVMCodeGenContext(moduleName: "aro_program")
         types = LLVMTypeMapper(context: ctx)
         externals = LLVMExternalDeclEmitter(context: ctx, types: types)
@@ -208,6 +233,10 @@ public final class LLVMCodeGenerator {
         // Generate main function
         generateMainFunction(program: program, openAPISpecJSON: openAPISpecJSON, templatesJSON: templatesJSON, embeddedPlugins: embeddedPlugins, staticPlugins: staticPlugins, pythonPlugins: pythonPlugins, pythonBundle: pythonBundle, linkMode: linkMode)
 
+        // GitLab #616 — keep the linker from deleting feature sets that only
+        // `dlsym` ever names. Must run after every feature set exists.
+        anchorFeatureSetFunctions()
+
         // Fail explicitly if any errors were recorded during generation
         if ctx.hasErrors {
             let messages = ctx.errors.map(\.description).joined(separator: "\n")
@@ -234,13 +263,28 @@ public final class LLVMCodeGenerator {
     // MARK: - Module Setup
 
     private func setupModuleTarget() {
+        // An explicit target wins: a musl object carries the musl triple,
+        // never the host's gnu or darwin one (GitLab #606).
+        if let targetTriple {
+            // A cross triple whose target this process never initialised
+            // leaves the module unstamped; the emitter passes the same
+            // triple to `llc -mtriple` / `clang -target`, which decides the
+            // object either way.
+            if let target = try? Target(triple: targetTriple) {
+                ctx.module.target = target
+            }
+            return
+        }
         // Set target triple based on platform
+        // The version comes from `MacOSDeploymentTarget`, not a literal: it
+        // has to match the runtime archive this object is linked against, and
+        // `14.0.0` did not (GitLab #601). See ARO-0093 §macOS.
         #if arch(arm64) && os(macOS)
-        if let target = try? Target(triple: "arm64-apple-macosx14.0.0") {
+        if let target = try? Target(triple: MacOSDeploymentTarget.triple(arch: "arm64")) {
             ctx.module.target = target
         }
         #elseif arch(x86_64) && os(macOS)
-        if let target = try? Target(triple: "x86_64-apple-macosx14.0.0") {
+        if let target = try? Target(triple: MacOSDeploymentTarget.triple(arch: "x86_64")) {
             ctx.module.target = target
         }
         #elseif os(Linux) && arch(x86_64)
@@ -317,6 +361,10 @@ public final class LLVMCodeGenerator {
         let funcType = types.featureSetFunctionType
         let function = ctx.module.declareFunction(funcName, funcType)
         ctx.currentFunction = function
+        // Remembered for two jobs: registering the feature set by name so
+        // HTTP dispatch can find it (GitLab #607), and anchoring it against
+        // dead-stripping (GitLab #616).
+        featureSetFunctions.append((aroName: fs.name, symbol: funcName))
 
         // Issue #231 — attach a DISubprogram so lldb can map this
         // function back to its `.aro` source location. Use the real
@@ -420,6 +468,56 @@ public final class LLVMCodeGenerator {
         _ = ctx.module.insertCall(externals.contextDrainDeferred, on: [ctxParam], at: ctx.insertionPoint)
         _ = ctx.module.insertCall(externals.contextPrintError, on: [ctxParam], at: ctx.insertionPoint)
         ctx.module.insertReturn(ctx.ptrType.null, at: ctx.insertionPoint)
+    }
+
+    /// Registers every compiled feature set by its ARO name (GitLab #607).
+    ///
+    /// One `aro_register_feature_set(name, &aro_fs_name)` per feature set,
+    /// emitted into `main` during bootstrap. The name is the feature set's
+    /// own — which for an HTTP handler is the `operationId` the contract
+    /// names — so dispatch is a dictionary lookup on exactly the string the
+    /// route table already holds, with no mangling to keep in sync between
+    /// the compiler and the runtime. That agreement was previously
+    /// maintained by hand in two places, and the comment in `ServiceBridge`
+    /// saying "must match LLVMCodeGenerator.mangleFeatureSetName()" is the
+    /// kind of instruction that is only ever read after it has been broken.
+    private func emitFeatureSetRegistration(at ip: InsertionPoint) {
+        for entry in featureSetFunctions {
+            guard let function = ctx.module.function(named: entry.symbol) else { continue }
+            let nameStr = ctx.stringConstant(entry.aroName)
+            _ = ctx.module.insertCall(
+                externals.registerFeatureSet,
+                on: [nameStr, function],
+                at: ip
+            )
+        }
+    }
+
+    /// Anchors every compiled feature set in `llvm.used` (GitLab #616).
+    ///
+    /// A compiled binary calls `aro_fs_application_start_*` from `main` and
+    /// nothing else: HTTP routes arrive at `ServiceBridge`'s
+    /// `dlsym(dlopen(nil), "aro_fs_<operationId>")`, which is a lookup no
+    /// linker can see. With link-time dead-code elimination on, `-dead_strip`
+    /// deleted three of the four feature sets in `Examples/HTTPServer` and the
+    /// server answered 501 for every route it had been asked to serve.
+    ///
+    /// `llvm.used` is the portable way to say "a symbol is reachable by a
+    /// mechanism the compiler cannot model": it lowers to `.no_dead_strip` on
+    /// Mach-O and to `SHF_GNU_RETAIN` on ELF, so `-dead_strip` and
+    /// `--gc-sections` both leave these functions alone while still collecting
+    /// the runtime code around them.
+    private func anchorFeatureSetFunctions() {
+        let anchored: [IRValue] = featureSetFunctionNames.compactMap { ctx.module.function(named: $0) }
+        guard !anchored.isEmpty else { return }
+
+        let arrayType = types.pointerArrayType(count: anchored.count)
+        let used = ctx.module.addGlobalVariable("llvm.used", arrayType)
+        ctx.module.setLinkage(.appending, for: used)
+        ctx.module.setInitializer(
+            ArrayConstant(of: ctx.ptrType, containing: anchored, in: &ctx.module),
+            for: used
+        )
     }
 
     private func featureSetFunctionName(_ name: String) -> String {
@@ -1798,6 +1896,15 @@ public final class LLVMCodeGenerator {
 
         // Phase 2: register embedded / static / Python / precompiled plugins.
         emitPluginRegistration(embeddedPlugins: embeddedPlugins, staticPlugins: staticPlugins, pythonPlugins: pythonPlugins, pythonBundle: pythonBundle, at: ip)
+
+        // Phase 2b: make every feature set findable by name (GitLab #607).
+        //
+        // Before any server starts, and before handler registration, because
+        // this is the table HTTP route dispatch reads. It replaces
+        // `dlsym(dlopen(nil), "aro_fs_<opId>")`, which cannot work in a fully
+        // static binary — there is no dynamic symbol table to search — and
+        // which is the only reason `-rdynamic` was on the link line.
+        emitFeatureSetRegistration(at: ip)
 
         // Phase 3: register feature-set metadata, event/observer handlers, and
         // user-defined actions.

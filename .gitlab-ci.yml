@@ -69,6 +69,15 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes:
         - "**/*"
+      # A merge request runs on the CI image its own Dockerfile produces
+      # (`docker:ci` pushes it in .pre), never on whatever `latest` is or is
+      # not. `latest` used to be the only tag, and the registry's cleanup
+      # policy deletes every tag older than 7 days — so a quiet week left no
+      # image at all, every job failed to pull, and `docker:ci`, which could
+      # have rebuilt it, sat in a later stage behind the jobs that needed it.
+      # It also means an MR that changes the image is tested on that image.
+      variables:
+        ARO_CI_IMAGE: "$CI_REGISTRY_IMAGE/aro-ci:mr-$CI_MERGE_REQUEST_IID"
 
 # Default settings for all jobs
 default:
@@ -345,14 +354,14 @@ harness:unit:
 # =============================================================================
 # The model promotion gate is a decision procedure, and it was never tested
 # =============================================================================
-# Train/script/release_gate.py decides whether a fine-tuned model may be
+# Train/lib/release_gate.py decides whether a fine-tuned model may be
 # distributed (GitLab #796). The gate it replaces could not fail: it asked for a
 # 40% syntax pass rate from a model that measured 75.5%.
 #
 # This job is now just the demo. When this branch was written it also ran
 # test_release_gate/test_release_metadata/test_system_prompt, with a note
 # saying it could fold into train:unit once !591 landed. !591 has landed, and
-# `train:unit` below runs all of Train/script/tests — those three included — so
+# `train:unit` below runs all of Train/lib/tests — those three included — so
 # running them twice would only be two places to update.
 #
 # The demo stays either way: it exits non-zero unless the gate actually
@@ -364,16 +373,16 @@ train:release-gate:
   needs:
     - job: train:unit
   script:
-    - python3 Train/script/release_gate.py --demo
+    - python3 Train/lib/release_gate.py --demo
 
 # =============================================================================
 # The training pipeline's own helpers are testable, and were untested in CI
 # =============================================================================
-# Train/script/tests/ has existed for a while and nothing ran it. The
+# Train/lib/tests/ has existed for a while and nothing ran it. The
 # evaluation statistics (GitLab #786), the fusion gate (#791) and the grounded
 # fact-checker (#801) are decision procedures — they decide whether a model is
 # promoted — so they need to stay correct without anyone remembering to run
-# them. Everything under Train/script/tests is stdlib-only by construction: no
+# them. Everything under Train/lib/tests is stdlib-only by construction: no
 # mlx, no model, no aro binary (the tests that would need one skip), so a slim
 # python image and pytest are the whole environment.
 #
@@ -394,7 +403,7 @@ train:unit:
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
   script:
     - pip install --no-cache-dir --quiet pytest PyYAML
-    - python3 -m pytest Train/script/tests -q
+    - python3 -m pytest Train/lib/tests -q
     # The held-out benchmark's freeze and its leakage gate, as named steps
     # rather than only as test cases (GitLab #785). `--verify` checks the
     # sha256 in MANIFEST.json, the structure of all 301 prompts, and
@@ -402,14 +411,14 @@ train:unit:
     # proves the pass@k reporting with no model and no `aro`. Both exit
     # non-zero on failure, so "the benchmark leaked" reads as its own red
     # step instead of as one assertion inside a 45-test file.
-    - python3 Train/script/held_out_benchmark.py --verify
-    - python3 Train/script/held_out_benchmark.py --stub
+    - python3 Train/lib/held_out_benchmark.py --verify
+    - python3 Train/lib/held_out_benchmark.py --stub
     # Train/ is Apple-Silicon-only where it touches mlx, but everything that
     # decides what the pipeline PRODUCES — the shared helpers, the
     # hyper-parameter table, the stall watchdog, the sandbox, the run archive —
     # is ordinary Python a Linux runner can prove (GitLab #803).
-    - python3 Train/script/check_hparams.py
-    - python3 Train/script/run_archive.py --dry-run --release ci || true
+    - python3 Train/scripts/check_hparams.py
+    - python3 Train/scripts/run_archive.py --dry-run --release ci || true
     # Not applicable off Apple Silicon: exit 2 is the expected answer here, and
     # asserting it keeps the preflight honest about saying so.
     #
@@ -419,13 +428,13 @@ train:unit:
     # with that same exit code, which read as the preflight being broken rather
     # than the assertion never running. `|| …` is a condition context, where
     # `set -e` does not fire.
-    - rc=0; python3 Train/script/mlx_preflight.py --no-record || rc=$?; test "$rc" -eq 2
+    - rc=0; python3 Train/scripts/mlx_preflight.py --no-record || rc=$?; test "$rc" -eq 2
 
 # =============================================================================
 # The oracle tests need the thing they are an oracle for (GitLab #900)
 # =============================================================================
 # `train:unit` runs on python:3.12-slim, which has no `aro`. Thirty-eight tests
-# across Train/script/tests are marked `skipif(aro_bin() is None)` — the gates
+# across Train/lib/tests are marked `skipif(aro_bin() is None)` — the gates
 # that decide whether a corpus pair is valid, the execution oracle, the pair
 # gate — so in CI they were collected, skipped, and reported as a pass.
 #
@@ -441,7 +450,7 @@ train:unit:
 # which fails it too if the marker is ever lost.
 train:oracle:
   stage: integration
-  image: $CI_REGISTRY_IMAGE/aro-ci:latest
+  image: $ARO_CI_IMAGE
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == "main"
@@ -459,7 +468,7 @@ train:oracle:
     # bare form is the fallback for an image that predates that.
     - python3 -m pip install --quiet --break-system-packages pytest PyYAML
       || python3 -m pip install --quiet pytest PyYAML
-    - python3 -m pytest Train/script/tests -q -m needs_binary -rs
+    - python3 -m pytest Train/lib/tests -q -m needs_binary -rs
 
 # =============================================================================
 # How much of the Learning course actually reaches the dataset (GitLab #907)
@@ -491,7 +500,7 @@ train:oracle:
 # roughly 95%; this floor does not assume it will be fixed.
 train:notebook-coverage:
   stage: integration
-  image: $CI_REGISTRY_IMAGE/aro-ci:latest
+  image: $ARO_CI_IMAGE
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == "main"
@@ -507,12 +516,12 @@ train:notebook-coverage:
     - ./aro-dist/aro --version
     - python3 -m pip install --quiet --break-system-packages pytest PyYAML
       || python3 -m pip install --quiet pytest PyYAML
-    - python3 Train/script/32_notebook_pairs.py --dry-run --min-coverage 0.85
+    - python3 Train/scripts/32_notebook_pairs.py --dry-run --min-coverage 0.85
   artifacts:
     when: always
     expire_in: 1 month
     paths:
-      - Train/data/32_notebooks/coverage.json
+      - Train/output/work/32_notebooks/coverage.json
 
 # =============================================================================
 # Fenced ARO blocks in the documentation must parse (GitLab #834)
@@ -564,7 +573,7 @@ doc-examples:
 # only ever visible as a quieter corpus, and commit a2368b0d ("Make the
 # documentation's ARO actually parse") shows the drift is real.
 #
-# `Train/Material` is already covered by `train:corpus`, and the fenced blocks
+# `Train/data/corpus/material` is already covered by `train:corpus`, and the fenced blocks
 # in `Proposals/` and `CLAUDE.md` by `doc-examples`. This job covers the two
 # mined sources that had nothing: every application under `Examples/`, and every
 # code cell of every Learning notebook.
@@ -606,6 +615,10 @@ test:
     - if: $CI_COMMIT_BRANCH =~ /^release\/.*/
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   needs:
+    # The image this job runs on is pushed by docker:ci in .pre; `needs:`
+    # bypasses stage order, so the wait has to be stated (see `workflow:`).
+    - job: docker:ci
+      optional: true
     - job: github-token
       artifacts: true
       optional: true
@@ -680,6 +693,10 @@ build:linux:
     - if: $CI_COMMIT_BRANCH =~ /^release\/.*/
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   needs:
+    # The image this job runs on is pushed by docker:ci in .pre; `needs:`
+    # bypasses stage order, so the wait has to be stated (see `workflow:`).
+    - job: docker:ci
+      optional: true
     - job: test
       optional: true
     - job: github-token
@@ -728,6 +745,11 @@ build:linux:
       fi
       COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
       BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+      # GitLab #624: the Swift that builds libARORuntime.a is the only
+      # toolchain it can safely be linked against on Linux, so record it.
+      # Named ARO_ to avoid shadowing the workflow-level SWIFT_VERSION.
+      ARO_SWIFT_VERSION=$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9.]*\).*/\1/p' | head -1)
+      ARO_SWIFT_VERSION=${ARO_SWIFT_VERSION:-unknown}
 
       cat > Sources/AROVersion/Version.swift << 'EOF'
       // ============================================================
@@ -747,6 +769,9 @@ build:linux:
 
           /// Build date in ISO 8601 format (embedded at build time)
           public static let buildDate: String = "BUILD_DATE_PLACEHOLDER"
+
+          /// Swift toolchain libARORuntime.a was compiled with (GitLab #624)
+          public static let swiftVersion: String = "TOOLCHAIN_SWIFT_PLACEHOLDER"
 
           /// Whether this is a release build
           public static let isRelease: Bool = {
@@ -769,6 +794,7 @@ build:linux:
       sed -i "s|VERSION_PLACEHOLDER|$VERSION|g" Sources/AROVersion/Version.swift
       sed -i "s|COMMIT_PLACEHOLDER|$COMMIT|g" Sources/AROVersion/Version.swift
       sed -i "s|BUILD_DATE_PLACEHOLDER|$BUILD_DATE|g" Sources/AROVersion/Version.swift
+      sed -i "s|TOOLCHAIN_SWIFT_PLACEHOLDER|$ARO_SWIFT_VERSION|g" Sources/AROVersion/Version.swift
 
       echo "Generated version file with:"
       echo "  Version: $VERSION"
@@ -787,8 +813,19 @@ build:linux:
     # Removing the archive first costs one re-archive and makes its contents
     # a function of the sources that actually exist.
     - rm -f .build/release/libARORuntime.a .build/*/release/libARORuntime.a
+    # The vendored static libgit2 first, with pkg-config pointed at it, aiming
+    # to link the toolchain itself against the archive (GitLab #610). Not yet
+    # effective: the ldd printout below still shows the distribution's
+    # libgit2.so — SwiftPM's link resolves `-lgit2` past this directory. Kept
+    # because the archive is needed for `aro build` below anyway, and the
+    # printout is how #610 will see it start working. zlib1g-dev: on Linux
+    # libgit2 uses the platform zlib (see build-static-libgit2.sh).
+    - apt-get update -qq && apt-get install -y --no-install-recommends cmake zlib1g-dev
+    - PREFIX="$PWD/Vendor/libgit2" ./Scripts/build-static-libgit2.sh
+    - export PKG_CONFIG_PATH="$PWD/Vendor/libgit2/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     - swift build -c release --static-swift-stdlib
-    - swift build -c release --product ARORuntime
+    - swift build -c release --product ARORuntime -Xswiftc -Xfrontend -Xswiftc -function-sections -Xcc -ffunction-sections -Xcc -fdata-sections
+    - echo "== aro toolchain dynamic dependencies ==" && (ldd .build/release/aro | grep -v -E "linux-vdso|ld-linux" || true)
 
     # Verify CLI works
     - .build/release/aro --help
@@ -796,9 +833,23 @@ build:linux:
     - .build/release/aro check ./Examples/UserService
 
     # Prepare artifact directory
-    - mkdir -p aro-dist
+    - mkdir -p aro-dist/lib/aro
     - cp .build/release/aro aro-dist/
     - cp .build/x86_64-unknown-linux-gnu/release/libARORuntime.a aro-dist/
+
+    # Ship the static libgit2 the default link mode looks for (GitLab #611).
+    #
+    # `Libgit2Locator.installedRelativePath` is `../lib/aro/libgit2.a`, and
+    # nothing put a file there — so every installed `aro` fell through to the
+    # host's libgit2 dylib and produced a binary carrying a third-party
+    # dynamic dependency that the standalone contract says it has none of.
+    # The archive was built per CI job and thrown away.
+    #
+    # `cmake` is not in the CI image; the script requires it and says so
+    # rather than producing a half-built archive.
+    # (built above, before the toolchain, which links it too)
+    - test -f Vendor/libgit2/lib/libgit2.a
+    - cp Vendor/libgit2/lib/libgit2.a aro-dist/lib/aro/libgit2.a
 
     # Show artifact contents
     - ls -la aro-dist/
@@ -807,6 +858,332 @@ build:linux:
     paths:
       - aro-dist/
     expire_in: 30 days
+
+# =============================================================================
+# Dynamic-dependency gate (GitLab #462)
+# =============================================================================
+# The standalone-binary contract (ARO-0093) is only true for as long as nobody
+# adds a link flag. `-lxml2` outlived Kanna by an entire migration and made
+# every produced binary depend on a system library it never called — nothing
+# noticed, because nothing was looking. This looks.
+#
+# Two gates, because there are two different promises.
+#
+# `static:deps` holds the toolchain binary to the *fully static* bar —
+# `ldd` must say "not a dynamic executable".
+#
+# The reason recorded here used to be "unreachable until the musl SDK
+# lands (#454): full Foundation on Linux is dynamic-only". **Both halves
+# were wrong** (GitLab #610, #600), and a gate whose recorded reason is
+# wrong is worse than one with no reason at all: it tells the next person
+# not to look.
+#
+# Foundation on Linux is not dynamic-only — `swift_static/linux` ships
+# `libFoundation.a` and friends, and they are linked inside the `-Bstatic`
+# bracket now. What actually keeps the *toolchain* off the bar is its own
+# third-party dependencies, which have nothing to do with Foundation or
+# musl:
+#
+#   libLLVM-20   — Swifty-LLVM, needed only inside `aro build`
+#   libzmq       — `aro kernel`, needed only for Jupyter
+#   libgit2      — Git actions
+#   libcurl      — behind FoundationNetworking
+#
+# None of those is blocked on a toolchain SDK; each is a decision about
+# static linking or lazy loading. The job prints them so the list stays
+# honest rather than living in this comment, and remains allow_failure
+# until they are dealt with.
+#
+# `static:deps:app` holds an actual `aro build` output to the bar that is
+# reachable *today*, which is narrower than it first looks: on Linux,
+# Foundation is still dynamic and drags in libcurl and ICU, so a produced
+# binary cannot yet meet the standalone bar however good the link line is.
+# What it can meet — and what this blocks on — is that the dependencies
+# this epic removed stay removed. `-lxml2` outlived Kanna by an entire
+# migration (#456) and libgit2 was linked into every binary whether the
+# program used Git or not (#455); nothing was watching either time.
+static:deps:
+  stage: build
+  image: swift:6.3-jammy
+  allow_failure: true
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: build:linux
+      artifacts: true
+  script:
+    - chmod +x Scripts/check-dynamic-deps.sh
+    # Print what the toolchain actually depends on before asserting
+    # anything, so a failure names the libraries rather than a profile
+    # (GitLab #610). This is the list the comment above used to assert
+    # from memory.
+    - |
+      echo "== third-party dynamic dependencies of the aro toolchain =="
+      ldd aro-dist/aro 2>/dev/null \
+        | grep -vE "linux-vdso|ld-linux|libc\.so|libm\.so|libpthread|libdl\.so|librt\.so|libstdc\+\+|libgcc_s" \
+        || echo "(ldd reported nothing)"
+      echo "=========================================================="
+    - ./Scripts/check-dynamic-deps.sh aro-dist/aro --platform linux --profile toolchain
+
+static:deps:app:
+  stage: build
+  image: $ARO_CI_IMAGE  # aro-dist/aro needs its libgit2 1.7 (see .static-musl-setup)
+  # allow_failure until the static Foundation link completes (GitLab #600).
+  #
+  # This job had been **skipped in every pipeline of the epic** — it needs
+  # build:linux's artifacts and that job was not completing — so it had never
+  # run once. Making it run surfaced a genuine chain, each fix reaching the
+  # next real thing: cmake missing → libzmq5 missing → 546 undefined
+  # references → 368.
+  #
+  # The `Synchronization` and `CFURLSession*` survivors did not move when the
+  # archives were reordered, when `static-stdlib-args.lnk` was consulted, or
+  # when the set was wrapped in `--start-group` — and the inference drawn from
+  # that, that the archives were not shipped, was wrong. The `ls` below is
+  # what settled it: the image ships `lib_CFURLSessionInterface.a`,
+  # `lib_CFXMLInterface.a` and `libswiftSynchronization.a`. They were never
+  # missing. They were never *named* — the linker's list spelled the first one
+  # `CFURLSessionInterface`, without the leading underscore the toolchain
+  # files it under, and `swift:6.3-jammy` ships no `static-stdlib-args.lnk`
+  # for the fallback to read. `Linker.foundationArchives` names all three now.
+  #
+  # Still `allow_failure` until a pipeline shows this green, exactly as
+  # `static:deps`, `static:musl` and `static:musl:alpine` are for their own
+  # unfinished halves.
+  allow_failure: true
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: build:linux
+      artifacts: true
+  before_script:
+    # A vendored static libgit2 is what keeps the produced binary free
+    # of a libgit2 .so (#455). Building it here is the point: if the
+    # script breaks, this job fails rather than silently falling back
+    # to the shared library and passing for the wrong reason.
+    # libgit2 and LLVM are runtime dependencies of the `aro` binary
+    # itself, not just of what it builds. Without them the toolchain
+    # cannot start: "error while loading shared libraries:
+    # libgit2.so.1.1". `integration:linux` installs the same set for the
+    # same reason.
+    - apt-get update -qq
+    # `libzmq5` joined the list when this job first actually ran (GitLab
+    # #610). It had been skipped in every prior pipeline — it `needs`
+    # build:linux's artifacts, and that job was not completing — so the
+    # toolchain's own runtime dependencies had never been exercised here.
+    # The first real run got as far as
+    #   ./aro-dist/aro: error while loading shared libraries: libzmq.so.5
+    # which is #610's point exactly: `aro` needs libLLVM, libzmq, libgit2
+    # and libcurl to *start*, and the release tarball's instructions
+    # mention none of them.
+    - apt-get install -y -qq --no-install-recommends cmake >/dev/null
+    # What the toolchain actually ships to link against (GitLab #600). The
+    # remaining undefined references name archives; this says whether they
+    # exist.
+    - ls -1 /usr/lib/swift_static/linux/*.a 2>/dev/null | xargs -n1 basename || echo "(no swift_static/linux)"
+    # And whether the toolchain's own argument list is there to fall back on.
+    # It is not, on this image — which is why the archive names above have to
+    # be right rather than merely close (GitLab #600).
+    - ls -l /usr/lib/swift_static/linux/static-stdlib-args.lnk 2>/dev/null || echo "(no static-stdlib-args.lnk)"
+    # llvm-20 and clang-20, not just libllvm20: `aro build` shells out to
+    # `llc` and links with clang, so the shared library alone gets as far
+    # as "llc not found. Please install LLVM".
+    - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
+    - export PATH="/usr/lib/llvm-20/bin:$PATH"
+    - chmod +x Scripts/build-static-libgit2.sh Scripts/check-dynamic-deps.sh
+    - ./Scripts/build-static-libgit2.sh
+  script:
+    - ./aro-dist/aro build Examples/HelloWorld --static
+    - ./Scripts/check-dynamic-deps.sh Examples/HelloWorld/HelloWorld --platform linux --profile regression
+    # The binary has to run, not merely link. A dependency-free binary
+    # that segfaults on startup passes every dependency check there is.
+    - ./Examples/HelloWorld/HelloWorld
+    # GitLab #616: record the size as a metric so the MR widget shows the
+    # delta against the target branch. Size regressed to 38.9 MB for a
+    # one-feature-set application without anyone noticing, because nothing
+    # ever wrote the number down. This is deliberately not a threshold —
+    # a hard limit invites raising the limit; a visible delta invites
+    # asking what grew.
+    - echo "aro_build_binary_bytes{example=\"HelloWorld\",profile=\"static\"} $(stat -c %s Examples/HelloWorld/HelloWorld)" > binary-size.txt
+    - cat binary-size.txt
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - Examples/HelloWorld/HelloWorld
+    reports:
+      metrics: binary-size.txt
+
+# =============================================================================
+# Fully static via musl (GitLab #454, #457, #458, #606, #614, #622)
+# =============================================================================
+# The epic's headline acceptance, checked the way it is written: `ldd` prints
+# "not a dynamic executable", and the binary runs on alpine and
+# debian:bookworm-slim with *nothing* installed.
+#
+# Two things this used to get wrong, both fixed:
+#
+# - It concluded swift.org had published no Static Linux SDK for 6.3. It had;
+#   the URL asked for bundle version 0.0.1, and every SDK since Swift 6.2.4 is
+#   0.1.0. The URL and its checksum now come from swift.org's own release
+#   index, so neither is guessed.
+# - It blamed the expected failure on the FoundationEssentials migration
+#   (#452, #453). The SDK ships full Foundation — Networking and XML, with
+#   static libcurl, libxml2, OpenSSL and zlib behind them (#622) — so what was
+#   actually missing was a musl build of the runtime archive and of libgit2
+#   (#606). Both are built here, from the same toolchain as the SDK.
+#
+# The aarch64 half is a cross build on this x86_64 runner (#614): the SDK
+# carries both architectures, and `aro build --target aarch64-linux-musl`
+# emits for the target triple. The result runs under qemu-user, which a fully
+# static binary needs nothing else for.
+# Runs on the CI image: `aro-dist/aro` was built there and needs its libgit2
+# (1.7 on noble), LLVM 20 and libzmq to start — swift:6.3-jammy has libgit2
+# 1.1, and `aro` exited 127 on "libgit2.so.1.7: cannot open shared object
+# file" before it had built anything. The image also has llc; clang and ld.lld
+# come from its Swift toolchain, the release the SDK was built for.
+.static-musl-setup: &static-musl-setup
+  - apt-get update -qq
+  - apt-get install -y -qq --no-install-recommends cmake pkg-config file >/dev/null
+  - export PATH="$PATH:/usr/lib/llvm-20/bin"
+  - chmod +x Scripts/*.sh
+  - |
+    SWIFT_VER="$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9][0-9.]*\).*/\1/p' | head -1)"
+    read -r SDK_URL SDK_SUM < <(python3 - "$SWIFT_VER" <<'PY'
+    import json, sys, urllib.request
+    want = sys.argv[1]
+    for r in json.load(urllib.request.urlopen("https://www.swift.org/api/v1/install/releases.json")):
+        if r["name"] != want:
+            continue
+        for p in r["platforms"]:
+            if p.get("platform") == "static-sdk":
+                v = p["version"]
+                print(f"https://download.swift.org/swift-{want}-release/static-sdk/swift-{want}-RELEASE/"
+                      f"swift-{want}-RELEASE_static-linux-{v}.artifactbundle.tar.gz", p["checksum"])
+                sys.exit(0)
+    sys.exit(f"no Static Linux SDK listed for Swift {want}")
+    PY
+    )
+    echo "Swift ${SWIFT_VER}: ${SDK_URL}"
+    swift sdk install "$SDK_URL" --checksum "$SDK_SUM"
+    swift sdk list
+
+static:musl:
+  stage: build
+  image: $ARO_CI_IMAGE
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: build:linux
+      artifacts: true
+  before_script: *static-musl-setup
+  script:
+    - mkdir -p aro-musl-dist/lib/aro
+    - |
+      for ARCH in x86_64 aarch64; do
+        TRIPLE="${ARCH}-swift-linux-musl"
+        ./Scripts/build-static-libgit2.sh --musl --arch "$ARCH"
+        PKG_CONFIG_PATH="$PWD/Vendor/libgit2-musl/$ARCH/lib/pkgconfig" \
+        PKG_CONFIG_LIBDIR="$PWD/Vendor/libgit2-musl/$ARCH/lib/pkgconfig" \
+          swift build -c release --swift-sdk "$TRIPLE" --product ARORuntime \
+            -Xswiftc -Xfrontend -Xswiftc -function-sections -Xcc -ffunction-sections -Xcc -fdata-sections
+        mkdir -p "aro-musl-dist/lib/aro/$TRIPLE"
+        cp ".build/$TRIPLE/release/libARORuntime.a" "aro-musl-dist/lib/aro/$TRIPLE/"
+        cp "Vendor/libgit2-musl/$ARCH/lib/libgit2.a" "aro-musl-dist/lib/aro/$TRIPLE/"
+        # The link-only SDK, so application CI needs no Swift toolchain (#458).
+        ./Scripts/package-musl-sdk.sh --out aro-musl-dist/lib/aro/swift-sdk --arch "$ARCH"
+      done
+    # From here on, only what a user of the release would have: the toolchain
+    # binary plus aro-musl-dist laid out beside it.
+    - cp aro-dist/aro aro-musl-dist/aro-bin && mkdir -p aro-musl-dist/bin && mv aro-musl-dist/aro-bin aro-musl-dist/bin/aro
+    - export ARO_SWIFT_SDK="$PWD/aro-musl-dist/lib/aro/swift-sdk"
+    - |
+      for TARGET in x86_64-linux-musl aarch64-linux-musl; do
+        ./aro-musl-dist/bin/aro build --check-toolchain --target "$TARGET" Examples/HelloWorld
+        for EX in HelloWorld HTTPServer Computations; do
+          ./aro-musl-dist/bin/aro build "Examples/$EX" --target "$TARGET"
+          mkdir -p "musl-out/$TARGET"
+          mv "Examples/$EX/$EX" "musl-out/$TARGET/$EX"
+          file "musl-out/$TARGET/$EX"
+          ./Scripts/check-dynamic-deps.sh "musl-out/$TARGET/$EX" --platform linux --profile static
+        done
+      done
+    - echo "aro_build_binary_bytes{example=\"HelloWorld\",profile=\"musl\"} $(stat -c %s musl-out/x86_64-linux-musl/HelloWorld)" > binary-size.txt
+    - cat binary-size.txt
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - musl-out/
+      - aro-musl-dist/lib/
+    reports:
+      metrics: binary-size.txt
+
+# The binaries where they are supposed to work: no Swift, no glibc, nothing
+# installed. This is the acceptance criterion of #450.
+static:musl:alpine:
+  stage: integration
+  image: alpine:3.20
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: static:musl
+      artifacts: true
+  script:
+    - B=musl-out/x86_64-linux-musl
+    - $B/HelloWorld | tee out.txt && grep -q "Hello" out.txt
+    - $B/Computations > /dev/null
+    # A server, not just a print: route dispatch in a binary with no dynamic
+    # symbol table is what #607 fixed.
+    - ($B/HTTPServer > server.log 2>&1 &) ; sleep 3
+    - wget -qO- http://127.0.0.1:8080/health
+    # The arm64 cross build, under qemu-user (#614).
+    - apk add --no-cache qemu-aarch64 >/dev/null
+    - qemu-aarch64 musl-out/aarch64-linux-musl/HelloWorld | grep -q "Hello"
+
+static:musl:debian:
+  stage: integration
+  image: debian:bookworm-slim
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: static:musl
+      artifacts: true
+  script:
+    - musl-out/x86_64-linux-musl/HelloWorld | grep -q "Hello"
+    - musl-out/x86_64-linux-musl/Computations > /dev/null
+
+# The glibc `--static` output in a container with no Swift installed (#619).
+# `static:deps:app` runs it inside swift:6.3-jammy, which has every Swift .so
+# present, so "it ran" proved nothing about what it needs.
+static:deps:app:debian:
+  stage: integration
+  # The same glibc the binary was built against (noble, 2.39) and no Swift:
+  # a glibc build needs at least the glibc of its build host — bookworm's 2.36
+  # failed on GLIBC_2.38 — which is the reason the musl target exists.
+  image: ubuntu:24.04
+  allow_failure: true
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  needs:
+    - job: static:deps:app
+      artifacts: true
+  script:
+    # The glibc contract keeps libcurl dynamic (ARO-0093 §Linux).
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends libcurl4t64 ca-certificates >/dev/null
+    - ./Examples/HelloWorld/HelloWorld | grep -q "Hello"
 
 # SOLARO Linux job was removed (ADR-001 follow-up 2026-06): SOLARO is
 # now a native SwiftUI/AppKit macOS app — see .github/workflows/build.yml
@@ -1230,7 +1607,7 @@ repl:smoke:
 # The training catalogs are generated from the runtime, not hand-maintained
 # (GitLab #779)
 # =============================================================================
-# Train/script/aro_action_catalog.json and its two siblings are the ground
+# Train/lib/aro_action_catalog.json and its two siblings are the ground
 # truth the corpus is graded against: the verb-authority gate, the syntax-QA
 # answers and the hallucination metric all read them. They were extracted by
 # scanning Swift sources and had drifted a month behind — `Reverse` was
@@ -1257,16 +1634,16 @@ train:catalogs:
   script:
     - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
     - export ARO_BIN="$CI_PROJECT_DIR/aro-dist/aro"
-    - python3 Train/script/extract_action_catalog.py --check
-    - python3 Train/script/extract_action_verbs.py --check
-    - python3 Train/script/extract_qualifier_catalog.py --check
+    - python3 Train/lib/extract_action_catalog.py --check
+    - python3 Train/lib/extract_action_verbs.py --check
+    - python3 Train/lib/extract_qualifier_catalog.py --check
     # The FIXTRAIN rules' corrected examples are run through `aro check` here
     # (GitLab #811). train:unit runs the same file on a slim image where those
     # cases skip for want of a binary; this is where they execute.
     # PEP 668: noble's system Python is externally-managed (#897).
     - python3 -m pip install --quiet --break-system-packages pytest
       || python3 -m pip install --quiet pytest
-    - python3 -m pytest Train/script/tests/test_fixtrain_examples.py -q
+    - python3 -m pytest Train/lib/tests/test_fixtrain_examples.py -q
 
 # =============================================================================
 # The corpus is re-validated when the language changes (GitLab #783)
@@ -1275,9 +1652,9 @@ train:catalogs:
 # and then never asked again, so rows survived teaching a `where` form, a
 # qualifier and a `Compare` shape the language had since changed. This runs
 # the re-validator over the training data that lives in the repository —
-# Train/Material/curated.jsonl, the highest-weighted source in the mixture —
+# Train/data/corpus/material/curated.jsonl, the highest-weighted source in the mixture —
 # against the binary from this very pipeline. The generated corpora under
-# Train/data/ are not in the repository; the same command validates them on
+# Train/output/work/ are not in the repository; the same command validates them on
 # the training host.
 train:corpus:
   stage: integration
@@ -1298,7 +1675,7 @@ train:corpus:
   script:
     - export LD_LIBRARY_PATH="/usr/lib/llvm-20/lib:$LD_LIBRARY_PATH"
     - export ARO_BIN="$CI_PROJECT_DIR/aro-dist/aro"
-    - python3 Train/script/revalidate_corpus.py Train/Material/curated.jsonl --jobs 4 --fail-under 100 --report corpus-validation.json
+    - python3 Train/lib/revalidate_corpus.py Train/data/corpus/material/curated.jsonl --jobs 4 --fail-under 100 --report corpus-validation.json
   artifacts:
     when: always
     paths:
@@ -1384,6 +1761,11 @@ release:
   image: registry.gitlab.com/gitlab-org/release-cli:latest
   needs:
     - job: build:linux
+    # The musl runtime, libgit2 and link-only SDK for both architectures
+    # (GitLab #458), shipped as their own asset: ~100 MB compressed that only
+    # `--target *-linux-musl` users need.
+    - job: static:musl
+      artifacts: true
       artifacts: true
     - job: build:solaro:linux
       artifacts: true
@@ -1420,7 +1802,11 @@ release:
     # Package Linux binary
     - cd aro-dist
     - chmod +x aro
-    - tar -czvf ../aro-linux-amd64.tar.gz aro libARORuntime.a
+    - tar -czvf ../aro-linux-amd64.tar.gz aro libARORuntime.a lib/aro/libgit2.a
+    # Unpacks over an aro install (`tar xz -C <prefix>`): lib/aro/<triple>/
+    # and lib/aro/swift-sdk/ are where `aro build --target *-linux-musl`
+    # looks, so a CI box needs aro, clang, ld.lld and llc — no Swift.
+    - (cd ../aro-musl-dist && tar -czf ../aro-musl-sdk-linux.tar.gz lib)
     - cd ..
 
     # Show package contents
@@ -1443,6 +1829,7 @@ release:
   artifacts:
     paths:
       - aro-linux-amd64.tar.gz
+      - aro-musl-sdk-linux.tar.gz
       - solaro-linux-amd64.tar.gz
       - aro_kernel-py3-none-any.whl
       - aro_kernel-sdist.tar.gz
@@ -1465,6 +1852,7 @@ release:
       | Platform | Architecture | Download |
       |----------|--------------|----------|
       | Linux | x86_64 | [aro-linux-amd64.tar.gz]($CI_PROJECT_URL/-/releases/$CI_COMMIT_TAG/downloads/aro-linux-amd64.tar.gz) |
+      | Fully static Linux targets (x86_64 + aarch64, `--target *-linux-musl`) | any | [aro-musl-sdk-linux.tar.gz]($CI_PROJECT_URL/-/releases/$CI_COMMIT_TAG/downloads/aro-musl-sdk-linux.tar.gz) — unpack over the aro install |
       | SOLARO Linux | x86_64 | [solaro-linux-amd64.tar.gz]($CI_PROJECT_URL/-/releases/$CI_COMMIT_TAG/downloads/solaro-linux-amd64.tar.gz) |
       | SOLARO macOS | Apple silicon | [solaro-macos-arm64.dmg]($CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/solaro/${CI_COMMIT_TAG#v}/solaro-macos-arm64.dmg) |
       | Jupyter kernel | any | [aro_kernel-py3-none-any.whl]($CI_PROJECT_URL/-/releases/$CI_COMMIT_TAG/downloads/aro_kernel-py3-none-any.whl) |
@@ -1525,6 +1913,9 @@ release:
         - name: 'aro-linux-amd64.tar.gz'
           url: '$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_TAG/raw/aro-linux-amd64.tar.gz?job=release'
           filepath: '/aro-linux-amd64.tar.gz'
+        - name: 'aro-musl-sdk-linux.tar.gz'
+          url: '$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_TAG/raw/aro-musl-sdk-linux.tar.gz?job=release'
+          filepath: '/aro-musl-sdk-linux.tar.gz'
           link_type: 'package'
         - name: 'solaro-linux-amd64.tar.gz'
           url: '$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_TAG/raw/solaro-linux-amd64.tar.gz?job=release'
@@ -1629,7 +2020,9 @@ docker:buildsystem:
 # builds the image is also the first to require it, and every job would fail
 # pulling a tag that is not there yet.
 docker:ci:
-  stage: build
+  # First, before anything that runs on the image (see `workflow:` above).
+  stage: .pre
+  needs: []
   image:
     name: gcr.io/kaniko-project/executor:v1.23.2-debug
     entrypoint: [""]
@@ -1639,10 +2032,6 @@ docker:ci:
     # Build it on merge requests that change the image itself, so a broken
     # Dockerfile is caught by the change that breaks it rather than on main.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes:
-        - docker/ci/Dockerfile
-        - docker/ci/shallow-probe.c
-        - .gitlab-ci.yml
   variables:
     IMAGE_NAME: $CI_REGISTRY_IMAGE/aro-ci
   before_script:
@@ -1653,7 +2042,9 @@ docker:ci:
     # what every job will pull, and an unmerged branch must not replace it.
     - |
       if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
-        DESTINATION="--no-push"
+        # The MR's own tag, which its jobs run on. Layers come from the cache
+        # repo, so an unchanged Dockerfile costs minutes, not a rebuild.
+        DESTINATION="--destination=$IMAGE_NAME:mr-$CI_MERGE_REQUEST_IID"
       elif [ -n "$CI_COMMIT_TAG" ]; then
         DESTINATION="--destination=$IMAGE_NAME:$CI_COMMIT_TAG --destination=$IMAGE_NAME:latest"
       else
@@ -1703,6 +2094,44 @@ docker:runtime:
 # =============================================================================
 # Mastodon Stage - Post Daily Cards (scheduled pipelines only)
 # =============================================================================
+# The base image for fully static (musl) binaries: scratch + TLS roots (GitLab #625).
+docker:runtime-static:
+  stage: build
+  image:
+    name: gcr.io/kaniko-project/executor:v1.23.2-debug
+    entrypoint: [""]
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main"
+  variables:
+    IMAGE_NAME: $CI_REGISTRY_IMAGE/aro-runtime-static
+  before_script:
+    # Create Docker config for registry authentication
+    - mkdir -p /kaniko/.docker
+    - echo "{\"auths\":{\"$CI_REGISTRY\":{\"auth\":\"$(echo -n $CI_REGISTRY_USER:$CI_REGISTRY_PASSWORD | base64 -w 0)\"}}}" > /kaniko/.docker/config.json
+  script:
+    # Determine tag
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        TAG="$CI_COMMIT_TAG"
+        DESTINATIONS="--destination=$IMAGE_NAME:$TAG --destination=$IMAGE_NAME:latest"
+      else
+        TAG="latest"
+        DESTINATIONS="--destination=$IMAGE_NAME:$TAG"
+      fi
+    # Build and push with Kaniko (remote layer cache speeds repeat builds).
+    - /kaniko/executor
+      --context=docker/runtime-static/
+      --dockerfile=docker/runtime-static/Dockerfile
+      --cache=true
+      --cache-repo=${CI_REGISTRY_IMAGE}/cache
+      --cache-ttl=168h
+      $DESTINATIONS
+
+# =============================================================================
+# Mastodon Stage - Post Daily Cards (scheduled pipelines only)
+# =============================================================================
+
 post:mastodon:
   stage: mastodon
   image: node:20-bookworm

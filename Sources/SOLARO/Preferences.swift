@@ -65,6 +65,9 @@ enum Preferences {
     // MARK: - Build (#763)
 
     static var buildOptimize: Bool { flag(.buildOptimize) }
+    static var buildStrip: Bool { flag(.buildStrip) }
+    static var buildSize: Bool { flag(.buildSize) }
+    static var buildSign: Bool { flag(.buildSign) }
 
     // MARK: - Signing
 

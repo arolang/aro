@@ -6,7 +6,11 @@
 //  Part of ARO-0053: Terminal Shadow Buffer Optimization
 //
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Represents a single cell in the terminal screen buffer with character and styling
 public struct ScreenCell: Equatable, Sendable {

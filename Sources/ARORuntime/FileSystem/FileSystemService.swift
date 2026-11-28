@@ -49,7 +49,6 @@ public struct FileInfo: Sendable, Equatable {
 
     /// Convert to dictionary for ARO context binding
     public func toDictionary() -> [String: any Sendable] {
-        let dateFormatter = ISO8601DateFormatter()
         var dict: [String: any Sendable] = [
             "name": name,
             "path": path,
@@ -59,13 +58,13 @@ public struct FileInfo: Sendable, Equatable {
         ]
 
         if let created = created {
-            dict["created"] = dateFormatter.string(from: created)
+            dict["created"] = AROISO8601.string(from: created)
         }
         if let modified = modified {
-            dict["modified"] = dateFormatter.string(from: modified)
+            dict["modified"] = AROISO8601.string(from: modified)
         }
         if let accessed = accessed {
-            dict["accessed"] = dateFormatter.string(from: accessed)
+            dict["accessed"] = AROISO8601.string(from: accessed)
         }
         if let permissions = permissions {
             dict["permissions"] = permissions
@@ -89,7 +88,7 @@ public struct FileInfo: Sendable, Equatable {
 /// result set in an async buffer.
 final class URLCursor: @unchecked Sendable {
     private let urls: [URL]
-    private let lock = NSLock()
+    private let lock = AROLock()
     private var index: Int = 0
 
     init(urls: [URL]) {
@@ -271,7 +270,7 @@ public final class AROFileSystemService: FileSystemService, FileMonitorService, 
 
     private let eventBus: EventBus
     private var monitors: [String: FileMonitor] = [:]
-    private let lock = NSLock()
+    private let lock = AROLock()
     private let fileManager = FileManager.default
 
     // MARK: - Initialization

@@ -17,7 +17,11 @@
 // and feature-set exit. Adding too few force points yields broken
 // effect ordering; adding too many erodes the laziness benefit.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 public enum LazyActionPolicy {
 

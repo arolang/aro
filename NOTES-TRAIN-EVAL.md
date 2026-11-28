@@ -31,14 +31,14 @@ Branch: `train/training-eval` off `origin/main` (0f5625de).
 - **#806** — curriculum inverted: prose first, programs last; correction cap 4000 vs
   code_generation 3000; eval-derived adds 5440 correction pairs.
 - **#813** — "good" == `aro check` passed (3495/4000), 494 keyword. Fix: 100-item human
-  slice per release under `Train/eval/human/`, plus functional tests.
+  slice per release under `Train/data/eval/human/`, plus functional tests.
 
 ## Environment verified
 
 - `aro` on PATH: `/opt/homebrew/bin/aro`, version `0.12.0`.
 - `python3` 3.12.10, `pytest` 9.0.3.
-- `Train/script/tests/` already exists: 8 test modules, pure-python, run with
-  `python3 -m pytest Train/script/tests/` or `python3 -m unittest discover`.
+- `Train/lib/tests/` already exists: 8 test modules, pure-python, run with
+  `python3 -m pytest Train/lib/tests/` or `python3 -m unittest discover`.
 - `.gitlab-ci.yml` has small `stage: test` jobs (`proposals`, `action-reference`,
   `grammar-appendix`, `harness:unit`) each a slim image + one script line.
   No Train job exists yet — that is the shape to follow.
@@ -55,13 +55,13 @@ Branch: `train/training-eval` off `origin/main` (0f5625de).
 5. #806 — curriculum ordering by stage, 2x weight on execution-verified pairs,
    correction cap <= code_generation.
 6. #813 — functional benchmark ("it ran and produced what was asked for") +
-   human-rated slice under Train/eval/human/.
+   human-rated slice under Train/data/eval/human/.
 
 ## Evidence found (local, gitignored artefacts in the MAIN checkout — not in the worktree)
 
-`/Users/kris/Projects/ARO/ARO-Lang/Train/data/rounds/round_results.json` and
-`/Users/kris/Projects/ARO/ARO-Lang/Train/data/07_eval/report.json` exist locally
-(both under gitignored `Train/data/`). They confirm the audit claims exactly.
+`/Users/kris/Projects/ARO/ARO-Lang/Train/output/work/rounds/round_results.json` and
+`/Users/kris/Projects/ARO/ARO-Lang/Train/output/work/07_eval/report.json` exist locally
+(both under gitignored `Train/output/work/`). They confirm the audit claims exactly.
 
 ### #787 — the loop's own record
 
@@ -187,7 +187,7 @@ binary is missing, and `generate_with_repair` accepts `passed is None` — with 
 
 ### Commit 1 — #786 (eval sample sizes)
 
-Added `Train/script/eval_stats.py`: Wilson intervals, `proportion()` (rate +
+Added `Train/lib/eval_stats.py`: Wilson intervals, `proportion()` (rate +
 interval + resolution + underpowered flag), `compare()` with an
 `indistinguishable` verdict, `required_n` / `detectable_effect` /
 `sufficiency_report`, unbiased `pass_at_k`, `converged_by_overlap` (replaces
@@ -196,7 +196,7 @@ Constants: `MIN_PROMPTS_PER_TASK = 100`, `SAMPLES_PER_PROMPT = 3`,
 `EVAL_SEED = 20260921`, `EXEC_TIMEOUT_SECONDS = 10`. Stdlib only (Acklam's
 normal quantile, so no scipy on the slim CI image).
 
-44 tests in `Train/script/tests/test_eval_stats.py`, including the recorded
+44 tests in `Train/lib/tests/test_eval_stats.py`, including the recorded
 2026-08 series as a fixture.
 
 NB21 wired: `N_PER_TASK_EVAL` 12 -> 100, `n_code` 60 -> 100, every rate now
@@ -206,7 +206,7 @@ written into round_results.json. `train_utils.check_convergence` marked
 superseded (kept for old records and its tests).
 
 CI: new `train:unit` job, `python:3.12-slim` + pytest over
-`Train/script/tests` (197 tests before this branch, all passing; nothing in
+`Train/lib/tests` (197 tests before this branch, all passing; nothing in
 that directory needs mlx or the aro binary).
 
 CLI run against the real 2026-08 record:
@@ -246,7 +246,7 @@ base — compounding LoRA fuses" is **stale**. NB21 cell 15 lines 51-61 anchors
 round only for the downstream notebooks. The degradation is not compounding
 fuses.
 
-Added `Train/script/loop_policy.py` (23 tests):
+Added `Train/lib/loop_policy.py` (23 tests):
 - `select_promotion` — promote only when distinguishably better than the
   baseline (round -1 where present) plus a 2-point absolute floor; reports
   `wasted_rounds`, the rounds after the winner that did not beat it.
@@ -275,7 +275,7 @@ rounds this eval size could distinguish at 5 points each: 5 (the run did 8)
 
 ### Commit 3 — #791 (sequential fusion, no gate)
 
-Added `Train/script/fusion_gate.py` (18 tests):
+Added `Train/lib/fusion_gate.py` (18 tests):
 - `evaluate_fuse` / `require_fuse_gate` — a metric blocks the fuse only when it
   loses more than 2 points AND the measurements are distinguishable at 95%.
   Both halves matter: a 20-point swing on NB25's 5 held-out chats is one chat.
@@ -325,7 +325,7 @@ metrics disagreeing on this case is pinned by
 `TheOldMetricMissesItTest.test_the_two_metrics_disagree_on_exactly_this_case`,
 with NB20's scoring function copied verbatim into the test for the comparison.
 
-Added `Train/script/fact_check.py` (33 tests):
+Added `Train/lib/fact_check.py` (33 tests):
 - `load_catalog` reads `aro_action_verbs.json`, `aro_action_catalog.json` and
   `aro_qualifier_catalog.json` — all generated from the runtime's registries.
 - `hallucinated_verbs` / `hallucinated_qualifiers` / `bad_prepositions` /
@@ -361,7 +361,7 @@ Log the prepositions `for`, `to`, `with`. Not touched — CLAUDE.md is out of
 scope for this branch.
 ### Commit 5 — #806 (inverted curriculum)
 
-Added `Train/script/curriculum.py` (28 tests):
+Added `Train/lib/curriculum.py` (28 tests):
 - `CURRICULUM_STAGES` = one_liner -> feature_set -> application -> repair;
   `stage_of` classifies from task_type first, then the shape of the answer.
 - `order_by_curriculum` orders the training FILE (mlx_lm reads it in order),
@@ -396,13 +396,13 @@ at the repo root: 4000 rows; `judge_method` = `aro_check` 3495, `keyword` 494,
 values, all failure text.
 
 **Found and fixed: a format declared and never implemented.**
-`Train/eval_prompts.json` has carried one entry with `"grade_by":
+`Train/data/eval/eval_prompts.json` has carried one entry with `"grade_by":
 "execution_output"`, `fixtures` and `expected_output` since GitLab #486, and a
 grep for `grade_by` anywhere else in the repository returned nothing. It is
 read now, and its reference answer passes.
 
 Added:
-- `Train/script/functional_eval.py` — implements `execution_output` (write the
+- `Train/lib/functional_eval.py` — implements `execution_output` (write the
   program + fixtures to a temp dir, `aro run` under a 10s timeout, normalise
   and compare) and `aro_test` (the generated application must pass a checked-in
   Given/When/Then file). Normalisation and the placeholder vocabulary are a
@@ -411,11 +411,11 @@ Added:
   program's contract is its answer, not its framing; `strict` and `occurrence`
   are per-task. `aro check` survives only as a third mode and is reported
   separately so a headline cannot be built from it.
-- `Train/eval/functional/tasks.json` — **18 tasks, every reference solution
+- `Train/data/eval/functional/tasks.json` — **18 tasks, every reference solution
   verified against aro 0.12.0**: `18/18 reference solutions pass`.
   16 `execution_output`, 2 `aro_test`. Nothing in the benchmark is graded by
   parsing alone (pinned by a test).
-- `Train/eval/human/RUBRIC.md` + `Train/script/human_eval.py` — a 100-item
+- `Train/data/eval/human/RUBRIC.md` + `Train/scripts/human_eval.py` — a 100-item
   stratified, seeded slice per release; four yes/no/n-a axes; `n/a` excluded
   from a denominator rather than counted as a pass; an "incorrect" verdict
   without a note is a validation error; scores come back with intervals and a

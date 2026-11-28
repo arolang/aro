@@ -3,7 +3,11 @@
 // ARO Runtime - Periodic Event Scheduling
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 /// Schedules a periodic domain event emission at a fixed interval.

@@ -3,7 +3,11 @@
 // ARO MCP - Model Context Protocol Server
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// ARO MCP Server
 /// Exposes ARO capabilities to LLMs via the Model Context Protocol

@@ -3,6 +3,11 @@
 // ARO Runtime - Action Registry
 // ============================================================
 
+// Full Foundation, deliberately: the shadowing warning below writes to
+// `FileHandle.standardError`, and `FileHandle` is in the Compat README's
+// "Hard" bucket — it is not in `FoundationEssentials`, so the conditional
+// import compiled on macOS (where Essentials is absent) and failed on Linux.
+// It goes conditional when phase 5 replaces FileHandle, not before.
 import Foundation
 import AROParser
 
@@ -38,7 +43,7 @@ public final class ActionRegistry: @unchecked Sendable {
     public static let shared = ActionRegistry()
 
     /// Lock guarding all mutable state below.
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     /// Mapping from verb (lowercase) to action type
     private var actions: [String: any ActionImplementation.Type]

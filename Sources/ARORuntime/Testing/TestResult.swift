@@ -3,7 +3,11 @@
 // ARO Runtime - Test Result Types
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - Test Status
 

@@ -5,6 +5,7 @@
 
 import Foundation
 import AROToolchain
+import AROVersion
 
 /// Emits LLVM IR to object files using llc command-line tool
 public final class LLVMEmitter {
@@ -34,8 +35,28 @@ public final class LLVMEmitter {
     public func emitObject(
         irPath: String,
         to outputPath: String,
-        optimize: OptimizationLevel = .none
+        optimize: OptimizationLevel = .none,
+        targetTriple: String? = nil
     ) throws {
+        // A non-host target — the musl target, possibly another CPU — is
+        // emitted with `llc -mtriple`, on any host (GitLab #606, #615). The
+        // host branches below would hand back a Mach-O or a gnu object, which
+        // an ELF musl link rejects somewhere unhelpful.
+        if let targetTriple {
+            let llcPath = try findLLC()
+            try runProcess([
+                llcPath,
+                "-mtriple=\(targetTriple)",
+                "-relocation-model=pic",
+                "-function-sections",
+                "-data-sections",
+                "-filetype=obj",
+                optimize.rawValue,
+                "-o", outputPath,
+                irPath,
+            ])
+            return
+        }
         #if os(Windows)
         // On Windows, use clang to compile LLVM IR to object files
         // The standard LLVM Windows distribution doesn't include llc
@@ -83,6 +104,15 @@ public final class LLVMEmitter {
         // Modern Linux distributions require PIE by default; without this flag,
         // x86_64 gets R_X86_64_32 relocations that are incompatible with PIE
         args.append("-relocation-model=pic")
+
+        // GitLab #616: one section per function/datum, so the linker's
+        // `--gc-sections` has something to drop. It is also what makes the
+        // `llvm.used` anchor on the feature-set entry points lower to
+        // SHF_GNU_RETAIN (`.text.aro_fs_x,"axR"`) — with a single monolithic
+        // `.text` there is no per-function section to mark, and "retained"
+        // degenerates to "all of it".
+        args.append("-function-sections")
+        args.append("-data-sections")
 
         args.append("-filetype=obj")
         args.append(optimize.rawValue)
@@ -219,13 +249,16 @@ public final class CCompiler {
     /// - `staticLink`: link Swift libraries as static archives (`.a`) so the
     ///   binary runs on machines without Swift installed. On Linux this maps to
     ///   `-Wl,-Bstatic -lswiftCore ... -Wl,-Bdynamic` against the toolchain's
-    ///   `swift_static/linux/` directory. (libc / pthread / libgit2 still link
-    ///   dynamically — a fully static binary requires the static-linux-musl
-    ///   SDK; see `aro build --static --target linux-musl` once implemented.)
+    ///   `swift_static/linux/` directory; Foundation and libgit2 are linked in
+    ///   too. (libc, libm, libpthread, libdl and libcurl stay dynamic — a
+    ///   fully static binary is `--target linux-musl`, which links against
+    ///   the Swift Static Linux SDK instead; see `StaticLinuxSDK.swift`.)
     /// - `dynamicLink`: link Swift libraries as shared objects (`.so`) and
     ///   embed `$ORIGIN` in the rpath so the loader looks next to the binary.
     ///   The build step then copies the required `.so`s alongside the
-    ///   executable, producing a self-contained directory.
+    ///   executable, producing a self-contained directory. (On macOS only
+    ///   libgit2 is affected; its dylib is copied beside the binary and
+    ///   referenced via `@executable_path`.)
     public enum LinkMode: String, Sendable {
         case staticLink
         case dynamicLink
@@ -248,18 +281,25 @@ public final class CCompiler {
         public var deadStrip: Bool = false
         public var linkMode: LinkMode = .staticLink
 
+        /// Which platform the output runs on (GitLab #454). `.linuxMusl`
+        /// links against the Swift Static Linux SDK, which is the only
+        /// configuration that yields "not a dynamic executable".
+        public var buildTarget: BuildTarget = .native
+
         public init(
             optimize: Bool = false,
             optimizeForSize: Bool = false,
             strip: Bool = false,
             deadStrip: Bool = false,
-            linkMode: LinkMode = .staticLink
+            linkMode: LinkMode = .staticLink,
+            buildTarget: BuildTarget = .native
         ) {
             self.optimize = optimize
             self.optimizeForSize = optimizeForSize
             self.strip = strip
             self.deadStrip = deadStrip
             self.linkMode = linkMode
+            self.buildTarget = buildTarget
         }
     }
 
@@ -294,6 +334,17 @@ public final class CCompiler {
         outputType: OutputType = .executable,
         options: LinkOptions
     ) throws {
+        // The musl target is a different link entirely — its own sysroot,
+        // its own archives, `-static`, lld — and it is the same link on every
+        // host, which is what makes a cross build from macOS possible
+        // (GitLab #615). So it does not thread through the host's
+        // `#if os(...)` branches below.
+        if options.buildTarget.isMusl {
+            try linkMusl(objectFiles: objectFiles, outputPath: outputPath,
+                         outputType: outputType, options: options)
+            return
+        }
+
         #if os(Linux)
         debugLog("[LINKER] ===== ENTERED link() method =====")
         debugLog("[LINKER] link() called with objectFiles: \(objectFiles)")
@@ -332,12 +383,16 @@ public final class CCompiler {
         #if os(Linux)
         debugLog("[LINKER] 2. Adding object files...")
 
-        // On Linux, export all symbols to the dynamic symbol table
-        // This is required for dlsym() to find feature set functions (aro_fs_*)
-        // when handling HTTP requests in compiled binaries
-        if outputType == .executable {
-            args.append("-rdynamic")
-        }
+        // No `-rdynamic` (GitLab #607).
+        //
+        // It was here so `dlsym` could find `aro_fs_*` for HTTP route
+        // dispatch. That lookup is gone: `main` registers every feature set
+        // by name through `aro_register_feature_set`, which works in every
+        // link mode — including the fully static one, where there is no
+        // dynamic symbol table for `dlsym` to search and every route 500'd.
+        //
+        // Removing it is not just tidiness. `-rdynamic` exports every symbol,
+        // which is what made `--gc-sections` below collect almost nothing.
         #endif
 
         // Object files
@@ -364,6 +419,26 @@ public final class CCompiler {
         debugLog("[LINKER] 4. Processing runtime library...")
         #endif
 
+        // The libgit2 search path goes in *before* any other `-L`, and the
+        // reason is a bug that only shows up in an installed ARO.
+        //
+        // `-lgit2` is autolinked, so it resolves against `-L` order. The
+        // next block adds the runtime library's own directory — and for
+        // anyone who installed ARO with Homebrew that directory *is*
+        // `/opt/homebrew/lib`, which holds `libgit2.dylib` because the
+        // formula depends on it. The vendored archive's `-L` came later
+        // and lost: a Homebrew-installed `aro build` put the Homebrew
+        // dylib back into `otool -L`, silently, with the archive still on
+        // the link line and nothing reporting a problem.
+        //
+        // Search order is not link order: the archive itself stays where
+        // it was, after the objects that reference `git_*`, because that
+        // part does matter.
+        #if !os(Windows)
+        let libgit2Linkage = resolveLibgit2(linkMode: options.linkMode)
+        args.append(contentsOf: Libgit2Locator.searchPathArguments(for: libgit2Linkage))
+        #endif
+
         // Runtime library (ARORuntime contains C-callable bridge via @_cdecl)
         if let runtimePath = runtimeLibraryPath {
             #if os(Windows)
@@ -376,17 +451,21 @@ public final class CCompiler {
             args.append("-L\(libDir)")
             args.append("-lARORuntime")
 
-            // Add rpath - format depends on compiler
-            #if os(Linux)
-            // swiftc requires -Xlinker format
-            args.append("-Xlinker")
-            args.append("-rpath")
-            args.append("-Xlinker")
-            args.append(libDir)
-            #else
-            // clang uses -Wl, format
-            args.append("-Wl,-rpath,\(libDir)")
-            #endif
+            // No rpath here, and there never should have been one
+            // (GitLab #602). `runtimeLibraryPath` always names an
+            // *archive* — `findARORuntimeLibrary` looks for
+            // `libARORuntime.a` and nothing else — so the loader has
+            // nothing to find in this directory at run time. What the
+            // rpath did do is write the build machine's layout into
+            // every shipped binary:
+            //
+            //   LC_RPATH /Users/<someone>/Projects/ARO/ARO-Lang/.build/debug
+            //
+            // which leaks the developer's paths and, when it points at
+            // a user-writable directory, gives a planted dylib priority
+            // over the system one for any `@rpath` reference the binary
+            // carries. `-L` is the half that matters; it resolves at
+            // link time and leaves no trace in the output.
             #endif
         }
 
@@ -396,10 +475,42 @@ public final class CCompiler {
 
         // Platform-specific libraries
         #if os(macOS)
-        // Link Swift runtime libraries needed by libARORuntime.a
+        // Declare the minimum OS in LC_BUILD_VERSION so the contract is in the
+        // binary rather than only in prose (ARO-0093 §macOS, GitLab #601).
+        // `vtool -show-build` is what reads it back, and what
+        // `check-dynamic-deps.sh` now records.
+        args.append(MacOSDeploymentTarget.linkerFlag)
+
+        // Link Swift runtime libraries needed by libARORuntime.a.
+        //
+        // These are Apple's, from `/usr/lib/swift` — there is no static Swift
+        // runtime for macOS at all: `swift_static/macosx` in the Xcode 26
+        // toolchain holds two `.swiftmodule` files and no archives. So the
+        // macOS contract is "system-only dependencies, minimum macOS N", not
+        // "the Swift runtime links statically" (GitLab #601).
         if let swiftLibPath = findSwiftLibPath() {
             args.append("-L\(swiftLibPath)")
-            args.append("-Wl,-rpath,\(swiftLibPath)")
+            // `-L` resolves at link time and leaves no trace. The rpath
+            // that used to accompany it named the *build machine's* Xcode:
+            //
+            //   LC_RPATH /Applications/Xcode.app/.../usr/lib/swift/macosx
+            //
+            // A directory the target does not have, and the thing the
+            // macOS contract says the output carries none of (ARO-0093
+            // §macOS, GitLab #602).
+            //
+            // `/usr/lib/swift` replaces it, and is not the same kind of
+            // entry. The back-deployment compatibility shims — currently
+            // `libswiftCompatibilitySpan.dylib` — are referenced as
+            // `@rpath/…` by design, so a binary with no rpath at all
+            // fails to launch with "Library not loaded: @rpath/
+            // libswiftCompatibilitySpan.dylib · no LC_RPATH's found".
+            // This is the path every Swift executable on macOS carries;
+            // `swiftc` emits it, and SwiftPM puts it first in `aro`'s own
+            // load commands. It names an OS directory, so it leaks
+            // nothing about the build machine and — being SIP-protected —
+            // is not a directory anything can plant a dylib in.
+            args.append("-Wl,-rpath,/usr/lib/swift")
 
             // Explicitly link Swift libraries with -l flags
             // These must come after -lARORuntime so the linker can resolve symbols
@@ -415,20 +526,50 @@ public final class CCompiler {
         }
         args.append("-lSystem")
 
-        // libgit2 (Homebrew). libARORuntime.a references git_* symbols from
-        // the GitService implementation; without -lgit2 the link fails.
-        if let libgit2Dir = findLibgit2Dir() {
-            args.append("-L\(libgit2Dir)")
-            args.append("-Wl,-rpath,\(libgit2Dir)")
-        }
+        // libgit2. `libARORuntime.a` references git_* from GitService, and
+        // `Clibgit2` autolinks `-lgit2` into every object that imports it,
+        // so the dependency exists whether or not this code names it
+        // (GitLab #455). What we control is which file it resolves to: a
+        // search path holding a self-contained `libgit2.a` and no dylib
+        // makes the same directive pull the archive, which is the
+        // difference between meeting the ARO-0093 standalone contract and
+        // shipping one Homebrew path in `otool -L`.
+        //
+        // Which is exactly what `--dynamic` asks for. libgit2 is the
+        // only third-party library in a macOS link — the Swift runtime
+        // is Apple's — so the link mode has nothing else to act on
+        // here, and passing it on is what stops `--dynamic` from being
+        // a flag that changes nothing.
+        args.append(contentsOf: Libgit2Locator.linkerArguments(for: libgit2Linkage))
         args.append("-lgit2")
 
         // Dead code stripping (macOS specific)
         if options.deadStrip {
             args.append("-Wl,-dead_strip")
+            // GitLab #616: identical-code folding. clang hands ld64
+            // `-no_deduplicate` whenever it is driven without `-O`, which is
+            // exactly how `aro build` drives it, so ICF never ran. Asking for
+            // it back is worth more than the dead-strip itself: 3 453 880 B of
+            // 39 184 088 on Examples/HelloWorld, against 1 815 112 B for
+            // `-dead_strip` alone. Folding merges bodies, not names, so every
+            // `aro_fs_*` symbol HTTP dispatch resolves by dlsym survives.
+            args.append("-Wl,-deduplicate")
         }
         #elseif os(Linux)
-        // Add Swift library path for runtime libraries
+        // GitLab #454: the musl target is a different link entirely —
+        // its own sysroot, its own archives, and `-static`. Handling it
+        // by patching the glibc path below would mean every flag there
+        // needing a musl caveat; it gets its own branch instead.
+        // Which Foundation C shims the link actually took, for the system
+        // libraries they wrap (GitLab #600). Declared out here because the
+        // `-lcurl` that `_CFURLSessionInterface` needs belongs *outside* the
+        // `-Bstatic` bracket, which is past the end of the block that knows
+        // the answer.
+        var linkedFoundationArchives: [String] = []
+        // Whether this is a `-Bstatic` link, for the C++ runtime and zlib
+        // below (GitLab #626).
+        var linkingStatically = false
+
         if let swiftLibPath = findSwiftLibPath() {
             // Check which compiler we're using
             let compiler = args[0]
@@ -445,13 +586,51 @@ public final class CCompiler {
             // sibling so `--static` links against the archives.
             let swiftStaticLibPath = swiftLibPath
                 .replacingOccurrences(of: "/swift/linux", with: "/swift_static/linux")
+            // The shipped archive and the host toolchain must be the same
+            // Swift series (GitLab #624). Local builds record no version and
+            // skip this; see `SwiftRuntimeVersionGuard`.
+            if let refusal = SwiftRuntimeVersionGuard.mismatch(
+                hostToolchainVersion: SwiftRuntimeVersionGuard.hostToolchainVersion()
+            ) {
+                throw LinkerError.linkFailed(refusal)
+            }
+
             let staticAvailable = options.linkMode == .staticLink
                 && FileManager.default.fileExists(atPath: swiftStaticLibPath)
                 && FileManager.default.fileExists(atPath: "\(swiftStaticLibPath)/libswiftCore.a")
+
+            // `--static` that cannot link statically is an error, not a
+            // quieter build (GitLab #605).
+            //
+            // This printed a note, linked dynamically with an `$ORIGIN`
+            // rpath, and exited 0 — and copied no bundle either, because
+            // bundling keys off `effectiveLinkMode`, which was still
+            // `.staticLink`. So the output was a dynamically-linked binary
+            // with an rpath pointing at libraries nobody had put there: it
+            // passed every check the developer ran and failed on the
+            // container it was built for.
+            //
+            // The branch's own musl path already refuses in this situation
+            // and says why. The glibc path did the opposite, which is the
+            // worse half of an inconsistency — a flag whose meaning depends
+            // on what happens to be installed is not a flag.
             if options.linkMode == .staticLink && !staticAvailable {
-                FileHandle.standardError.write(Data("[LINKER] --static requested but swift_static/linux not found at \(swiftStaticLibPath); falling back to dynamic link with $ORIGIN rpath.\n".utf8))
+                throw LinkerError.linkFailed("""
+                    --static requires the Swift static SDK, and \
+                    \(swiftStaticLibPath)/libswiftCore.a is not there.
+
+                    Install the static stdlib for this toolchain, or point \
+                    SWIFT_LIB_PATH at a toolchain that has one — its \
+                    swift_static/linux directory is what --static links \
+                    against.
+
+                    Use --dynamic if a binary that resolves Swift from the \
+                    host is what you want; that is a different deployment \
+                    unit, and saying so is the point of the two flags.
+                    """)
             }
             let useStatic = staticAvailable
+            linkingStatically = useStatic
 
             args.append("-L\(swiftLibPath)")
             if useStatic {
@@ -459,16 +638,29 @@ public final class CCompiler {
             }
 
             if usingSwiftc {
-                // swiftc needs -Xlinker format for rpath
-                // The swiftLibPath rpath has to be there in BOTH modes: Foundation
-                // on Linux is dynamic regardless of --static, so the loader has
-                // to find libFoundation.so somewhere. Only the $ORIGIN rpath is
-                // mode-specific (it pairs with the --dynamic .so bundling).
-                args.append("-Xlinker")
-                args.append("-rpath")
-                args.append("-Xlinker")
-                args.append(swiftLibPath)
+                // swiftc needs -Xlinker format for rpath.
+                //
+                // A static link carries **no rpath at all** (GitLab #600). The
+                // toolchain path used to be emitted in both modes, justified by
+                // "Foundation on Linux is dynamic regardless of --static" — which
+                // is not true of the toolchain we build against: `swift_static/linux`
+                // ships libFoundation.a and friends, and the ARO toolchain itself
+                // is built `--static-swift-stdlib`. With the archives linked in,
+                // an rpath into the build machine's toolchain is the one thing
+                // standing between the output and running on a host with no Swift.
+                //
+                // `--dynamic` still carries it, deliberately (GitLab #602 asks
+                // for `$ORIGIN` alone). That mode's deployment unit is the
+                // binary *plus* the bundled `.so`s, and the bundle list is
+                // still the stale Swift 5 one (GitLab #604) — dropping the
+                // toolchain path before the bundle is complete would break
+                // `--dynamic` on the build machine too, which is a worse
+                // failure than a leaked path. It goes when #604 lands.
                 if !useStatic {
+                    args.append("-Xlinker")
+                    args.append("-rpath")
+                    args.append("-Xlinker")
+                    args.append(swiftLibPath)
                     args.append("-Xlinker")
                     args.append("-rpath")
                     args.append("-Xlinker")
@@ -478,6 +670,24 @@ public final class CCompiler {
                 if useStatic {
                     args.append("-Xlinker")
                     args.append("-Bstatic")
+                    // Resolve the archives as a group (GitLab #600).
+                    //
+                    // A static linker resolves left to right and takes one
+                    // pass, so an archive can only satisfy something named
+                    // *before* it. These are mutually dependent — Foundation
+                    // calls DispatchIO, swiftDispatch calls back into
+                    // Foundation — and no single ordering satisfies both.
+                    // Hand-ordering got it to 538 undefined references, all
+                    // of them Synchronization, DispatchIO and CFURLSession:
+                    // archives named too early to be seen by what needed
+                    // them.
+                    //
+                    // `--start-group` makes the linker repeat the set until
+                    // it stops resolving anything, which is the standard
+                    // answer to circular static dependencies and removes the
+                    // ordering question rather than answering it again.
+                    args.append("-Xlinker")
+                    args.append("--start-group")
                 }
                 args.append("-lswiftCore")
                 args.append("-lswift_Concurrency")
@@ -487,23 +697,23 @@ public final class CCompiler {
                 args.append("-lBlocksRuntime")
                 args.append("-lswift_StringProcessing")
                 args.append("-lswift_RegexParser")
+                args.append(contentsOf: Self.stdlibExtras(in: swiftStaticLibPath, static: useStatic))
+                linkedFoundationArchives = Self.foundationArchives(in: swiftStaticLibPath, static: useStatic)
+                args.append(contentsOf: linkedFoundationArchives)
                 if useStatic {
+                    args.append("-Xlinker")
+                    args.append("--end-group")
                     args.append("-Xlinker")
                     args.append("-Bdynamic")
                 }
-                // Foundation on Linux is dynamic-only: it depends on libcurl /
-                // libxml / libicu and is not shipped in swift_static. Keep it
-                // dynamic in both modes; the bundling pass in BuildCommand
-                // copies it next to the binary for `--dynamic`.
-                args.append("-lFoundation")
-                args.append("-lFoundationEssentials")
-                args.append("-lFoundationNetworking")
             } else {
                 // clang uses -Wl format for rpath. Same logic as the swiftc
-                // branch above: swiftLibPath rpath in both modes (Foundation
-                // stays dynamic on Linux), $ORIGIN only in --dynamic mode.
-                args.append("-Wl,-rpath,\(swiftLibPath)")
+                // branch above.
                 if !useStatic {
+                    // See the swiftc branch: a static link needs no toolchain
+                    // rpath, and keeping one ties the binary to the build
+                    // machine (GitLab #600).
+                    args.append("-Wl,-rpath,\(swiftLibPath)")
                     args.append("-Wl,-rpath,$ORIGIN")
                 }
 
@@ -517,11 +727,29 @@ public final class CCompiler {
                     // swiftrt.o must be linked FIRST to initialize Swift runtime before any Swift code runs
                     args.insert(rtPath, at: 1)  // Insert right after compiler, before object files
                 } else {
-                    FileHandle.standardError.write(Data("[LINKER] WARNING: swiftrt.o not found - binary may hang\n".utf8))
+                    // Also an error (GitLab #605). "Binary may hang" is not
+                    // a warning anyone can act on after the fact, and a hang
+                    // is the least debuggable failure there is: `swiftrt.o`
+                    // initialises the Swift runtime before any Swift code
+                    // runs, so without it the binary is not merely degraded.
+                    throw LinkerError.linkFailed("""
+                        swiftrt.o was not found under \(swiftLibPath).
+
+                        It initialises the Swift runtime before main, and a \
+                        binary linked without it hangs rather than failing, \
+                        so this stops here instead.
+
+                        Point SWIFT_LIB_PATH at a complete toolchain \
+                        directory.
+                        """)
                 }
 
                 if useStatic {
                     args.append("-Wl,-Bstatic")
+                    // Same group as the swiftc branch above (GitLab #600):
+                    // these archives are mutually dependent and a single
+                    // left-to-right pass cannot satisfy them.
+                    args.append("-Wl,--start-group")
                 }
                 args.append("-lswiftCore")
                 args.append("-lswift_Concurrency")
@@ -532,13 +760,13 @@ public final class CCompiler {
                 args.append("-lswift_StringProcessing")
                 args.append("-lswift_RegexParser")
                 args.append("-lswiftSwiftOnoneSupport")
+                args.append(contentsOf: Self.stdlibExtras(in: swiftStaticLibPath, static: useStatic))
+                linkedFoundationArchives = Self.foundationArchives(in: swiftStaticLibPath, static: useStatic)
+                args.append(contentsOf: linkedFoundationArchives)
                 if useStatic {
+                    args.append("-Wl,--end-group")
                     args.append("-Wl,-Bdynamic")
                 }
-                // Foundation stays dynamic on Linux (see comment in swiftc branch).
-                args.append("-lFoundation")
-                args.append("-lFoundationEssentials")
-                args.append("-lFoundationNetworking")
             }
         } else {
             FileHandle.standardError.write(Data("[LINKER] WARNING: Swift library path not found\n".utf8))
@@ -547,14 +775,69 @@ public final class CCompiler {
         args.append("-lpthread")
         args.append("-ldl")
         args.append("-lm")
-        args.append("-lstdc++")  // C++ standard library for BoringSSL
-        args.append("-lz")       // zlib for compression
-        args.append("-lxml2")    // libxml2 for Kanna HTML/XML parsing
+        // The C++ runtime (BoringSSL) and zlib. Under `--static` they are
+        // linked as archives when the host has them (GitLab #626) — both
+        // ship on the Swift images (`libstdc++.a` with GCC, `libz.a` with
+        // zlib1g-dev) — which leaves libc, libm, libpthread, libdl and
+        // libcurl as the whole dynamic remainder. Where an archive is
+        // missing the shared library is used, as before, and `--verbose`
+        // says which.
+        let staticCxxAndZlib = linkingStatically
+            ? Self.staticArchivesAvailable(["libstdc++.a", "libz.a"], compiler: args[0])
+            : []
+        for (flag, archive) in [("-lstdc++", "libstdc++.a"), ("-lz", "libz.a")] {
+            if staticCxxAndZlib.contains(archive) {
+                args.append(contentsOf: ["-Wl,-Bstatic", flag, "-Wl,-Bdynamic"])
+            } else {
+                if linkingStatically { debugLog("[LINKER] \(archive) not found; \(flag) links the shared library") }
+                args.append(flag)
+            }
+        }
+        // libstdc++.a needs libgcc_eh's unwinder rather than libgcc_s.so.
+        if staticCxxAndZlib.contains("libstdc++.a") {
+            args.append("-static-libgcc")
+        }
+
+        // What the Foundation C shims call into, when they were linked
+        // (GitLab #600). `lib_CFURLSessionInterface.a` is a thin wrapper
+        // over libcurl and `lib_CFXMLInterface.a` over libxml2, so naming
+        // the archive without the library it wraps trades one set of
+        // undefined references for another.
+        //
+        // Outside the `-Bstatic` bracket deliberately: these are the
+        // host's, and a glibc `--static` build was never claiming
+        // otherwise — ARO-0093 lists libc, libcurl and libz as the
+        // dynamic remainder on Linux. `--target linux-musl` takes the
+        // branch above instead and resolves them from the SDK.
+        if linkedFoundationArchives.contains("-l_CFURLSessionInterface") {
+            args.append("-lcurl")
+        }
+        // No `-lxml2`, even though `lib_CFXMLInterface.a` is named
+        // above. The archive is offered so that a program reaching
+        // FoundationXML links rather than fails; nothing in this tree
+        // does — `grep -rn 'import FoundationXML' Sources/` is empty —
+        // so naming libxml2 unconditionally put a dependency in every
+        // produced binary that no produced binary calls. That is the
+        // same mistake `-lxml2` made when it outlived the Kanna → SwiftSoup
+        // migration (GitLab #456), and `static:deps:app` caught it the
+        // second time within one pipeline.
+        // No unconditional -lxml2: the Parse action moved from Kanna to pure-Swift
+        // SwiftSoup, so nothing in the runtime links libxml2 any more
+        // (GitLab #456). The flag survived the migration and was
+        // making every produced binary depend on a system library it
+        // never called — the opposite of what --static is for.
+        // Same reasoning as the macOS branch (GitLab #455): the autolink
+        // directive names `-lgit2` regardless, so the search path decides
+        // whether it resolves to an archive or a shared object — and
+        // under `--dynamic` the shared object is the answer the user
+        // asked for.
+        args.append(contentsOf: Libgit2Locator.linkerArguments(for: libgit2Linkage))
         args.append("-lgit2")    // libgit2 for Git actions
 
-        // Export symbols to dynamic symbol table for dlsym lookup
-        // Required for HTTP binaries to find compiled feature set functions at runtime
-        args.append("-rdynamic")
+        // No `-rdynamic` here either (GitLab #607). The comment that used to
+        // sit here said "the feature-set lookup uses the static registry
+        // instead" — describing a registry that did not exist yet. It does
+        // now, so the claim and the code agree.
 
         // Dead code stripping on Linux
         if options.deadStrip {
@@ -623,13 +906,21 @@ public final class CCompiler {
             args.append("-L\(umPath)")
         }
 
-        // Link against Windows CRT libraries to resolve __imp_strdup, __imp__wassert etc.
-        // Use DLL versions (no 'lib' prefix) to match what Swift uses
-        args.append("-lucrt")               // Universal CRT (basic C runtime)
-        args.append("-lvcruntime")          // VC runtime (exceptions, etc.)
-        args.append("-lmsvcrt")             // MS VC runtime (strdup, etc.)
-        args.append("-llegacy_stdio_definitions")  // Legacy stdio (additional POSIX functions)
-        args.append("-loldnames")           // POSIX name mappings (strdup -> _strdup)
+        // The C runtime. GitLab #461 asks for the static CRT (`/MT`)
+        // so the .exe does not need the VC redistributable installed.
+        //
+        // That is only half the promise, and the smaller half. The
+        // Swift runtime on Windows ships as DLLs — the toolchain has no
+        // `swift_static` equivalent — so the .exe still needs
+        // swiftCore.dll and friends on PATH regardless of the CRT
+        // choice. Linking the static CRT is worth doing anyway: it
+        // removes one class of "works on my machine" for a flag we
+        // already accept, and it is the piece that will still be
+        // correct when the runtime side becomes possible.
+        //
+        // Fully-static Windows is therefore *not* claimed. See
+        // ARO-0093 for what `--static` does and does not mean here.
+        args.append(contentsOf: WindowsCRT.libraries(linkMode: options.linkMode))
         args.append("-lkernel32")           // Windows kernel functions
         args.append("-luser32")             // Windows user functions
         args.append("-lws2_32")             // Windows sockets (networking)
@@ -739,11 +1030,375 @@ public final class CCompiler {
         return findSwiftLibPath()
     }
 
-    /// Locate the directory containing libgit2.dylib on macOS (Homebrew).
-    /// Returns nil if libgit2 is on the default search path or cannot be found —
-    /// callers still append `-lgit2` and let clang resolve it.
-    private func findLibgit2Dir() -> String? {
-        ToolResolver.firstDirectory(containing: "libgit2.dylib", in: Toolchain.libraryDirectories)
+    /// Decide how libgit2 links, and say so when it cannot be static.
+    ///
+    /// A dynamic fallback is a real outcome, not a detail: the binary
+    /// will carry a third-party dependency and fail the ARO-0093 check.
+    /// Naming the fix at build time beats letting the gate report it
+    /// later with no context (GitLab #455).
+    /// Link a fully static Linux executable against the Swift Static Linux
+    /// SDK (GitLab #454, #606).
+    ///
+    /// Fails rather than falling back. `--target *-linux-musl` is a request
+    /// for a binary with no dynamic dependencies; quietly producing a
+    /// glibc-linked one — or linking a glibc runtime archive or a glibc
+    /// libgit2 into it — hands back something that passes every local check
+    /// and fails on the `alpine` container it was built for. Every missing
+    /// piece is an error naming the fix.
+    ///
+    /// The line mirrors `swiftc -static-executable` with the same SDK:
+    /// `swiftrt.o`, the objects, the runtime archive, then every Swift,
+    /// Foundation and C archive as one group — full Foundation, because the
+    /// SDK ships it (GitLab #622).
+    private func linkMusl(
+        objectFiles: [String],
+        outputPath: String,
+        outputType: OutputType,
+        options: LinkOptions
+    ) throws {
+        guard outputType == .executable else {
+            throw LinkerError.linkFailed("--target \(options.buildTarget.rawValue) produces executables only")
+        }
+        guard let triple = options.buildTarget.triple,
+              let arch = options.buildTarget.architecture else {
+            throw LinkerError.linkFailed("--target \(options.buildTarget.rawValue) has no triple")
+        }
+        guard let sdk = StaticLinuxSDK.locate(triple: triple, executablePath: CommandLine.arguments.first) else {
+            throw LinkerError.linkFailed("""
+                --target \(options.buildTarget.rawValue) needs the Swift Static Linux SDK, and no \
+                SDK for \(triple) was found.
+
+                Install it (the SDK must match the Swift release the runtime was built with):
+                  \(StaticLinuxSDK.installCommand(swiftVersion: StaticLinuxSDK.suggestedSwiftVersion(host: SwiftRuntimeVersionGuard.hostToolchainVersion())))
+
+                Or point at an existing one:
+                  export \(StaticLinuxSDK.overrideEnvVar)=/path/to/sdk
+                """)
+        }
+        debugLog("[LINKER] musl SDK: \(sdk.sysroot)")
+        guard FileManager.default.fileExists(atPath: sdk.swiftrtObject) else {
+            throw LinkerError.linkFailed("""
+                The Static Linux SDK at \(sdk.sysroot) has no \(sdk.swiftrtObject). \
+                Without it the binary carries no Swift metadata registration and \
+                crashes on first use; reinstall the SDK.
+                """)
+        }
+        guard let runtimePath = runtimeLibraryPath else {
+            throw LinkerError.linkFailed("--target \(options.buildTarget.rawValue): no musl libARORuntime.a")
+        }
+        guard let libgit2 = Libgit2Locator.resolveMusl(
+            architecture: arch,
+            searchRoots: Libgit2Locator.toolchainRoots(runtimeLibraryPath: runtimePath)
+                + [FileManager.default.currentDirectoryPath]) else {
+            throw LinkerError.linkFailed("""
+                --target \(options.buildTarget.rawValue) needs libgit2 built for musl, and none was found.
+
+                Build it:
+                  Scripts/build-static-libgit2.sh --musl --arch \(arch)
+
+                Or point at one:
+                  export \(Libgit2Locator.muslOverrideEnvVar)=/path/to/libgit2.a
+                """)
+        }
+        let linker = try Self.muslLinker()
+
+        var args = [linker.clang]
+        args.append(contentsOf: StaticLinuxSDK.linkerArguments(for: sdk))
+        if let ldPath = linker.ldPath {
+            args.append("--ld-path=\(ldPath)")
+        }
+        args.append(sdk.swiftrtObject)
+        args.append(contentsOf: objectFiles)
+        args.append(contentsOf: ["-o", outputPath])
+
+        // The runtime by path: `-lARORuntime` would search `-L` order, and
+        // the glibc archive sitting in a neighbouring directory must not be
+        // the one it finds.
+        args.append(runtimePath)
+        args.append(contentsOf: Libgit2Locator.linkerArguments(for: libgit2))
+        args.append(contentsOf: StaticLinuxSDK.libraryArguments(for: sdk))
+
+        if options.deadStrip || options.optimizeForSize || options.strip {
+            args.append(contentsOf: ["-Xlinker", "--gc-sections"])
+        }
+        if options.strip {
+            args.append("-s")
+        }
+        try runProcess(args)
+    }
+
+    /// The clang that drives a musl link, and `ld.lld` when it is not where
+    /// clang would look for it.
+    ///
+    /// `ARO_MUSL_CC` wins. Otherwise the clang beside `swift` — the Swift
+    /// toolchain's own, the same one `swift build --swift-sdk` uses and the
+    /// release the SDK was built for — then any clang. A Swift toolchain on
+    /// Linux ships `ld.lld`; on macOS it comes from Homebrew (`brew install
+    /// lld`, or `llvm`), and Apple's linker cannot write ELF, so a missing
+    /// `ld.lld` is an error rather than a link that fails cryptically.
+    /// The clang a musl link is driven by, without asking about lld.
+    public static func muslClang() -> String? {
+        let env = ProcessInfo.processInfo.environment
+        if let override = env["ARO_MUSL_CC"], !override.isEmpty { return override }
+        if let swift = ToolResolver.searchPATH("swift") {
+            let sibling = URL(fileURLWithPath: swift).resolvingSymlinksInPath()
+                .deletingLastPathComponent().appendingPathComponent("clang").path
+            if FileManager.default.isExecutableFile(atPath: sibling) { return sibling }
+        }
+        return Toolchain.find("clang")
+    }
+
+    public static func muslLinker() throws -> (clang: String, ldPath: String?) {
+        let env = ProcessInfo.processInfo.environment
+        guard let clang = muslClang() else {
+            throw LinkerError.linkFailed("--target linux-musl needs clang to link; none was found")
+        }
+
+        let clangDir = URL(fileURLWithPath: clang).resolvingSymlinksInPath().deletingLastPathComponent().path
+        if FileManager.default.isExecutableFile(atPath: "\(clangDir)/ld.lld") {
+            return (clang, nil)
+        }
+        let candidates = [
+            env["ARO_LLD"],
+            ToolResolver.searchPATH("ld.lld"),
+            "/opt/homebrew/opt/lld/bin/ld.lld",
+            "/opt/homebrew/opt/llvm@20/bin/ld.lld",
+            "/opt/homebrew/opt/llvm/bin/ld.lld",
+            "/usr/local/opt/lld/bin/ld.lld",
+            "/usr/local/opt/llvm/bin/ld.lld",
+            "/usr/bin/ld.lld",
+        ].compactMap { $0 }
+        for candidate in candidates where FileManager.default.isExecutableFile(atPath: candidate) {
+            return (clang, candidate)
+        }
+        throw LinkerError.linkFailed("""
+            --target linux-musl links with ld.lld, and none was found.
+            \(isDarwinHost ? "On macOS: brew install lld" : "Install lld (apt-get install lld), or the Swift toolchain, which ships it.")
+            Or point ARO_LLD at one.
+            """)
+    }
+
+    /// Which of `archives` the link compiler can find, by asking it
+    /// (`-print-file-name` answers with a path when the file is on its
+    /// search path, and with the bare name when it is not).
+    static func staticArchivesAvailable(_ archives: [String], compiler: String) -> Set<String> {
+        var found = Set<String>()
+        for archive in archives {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: compiler)
+            process.arguments = ["-print-file-name=\(archive)"]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = FileHandle.nullDevice
+            // A compiler that cannot be asked is one whose archives we do not
+            // know about: the shared library is then the safe answer.
+            guard (try? process.run()) != nil else { continue }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            let answer = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if answer.hasPrefix("/"), FileManager.default.fileExists(atPath: answer) {
+                found.insert(archive)
+            }
+        }
+        return found
+    }
+
+    private static var isDarwinHost: Bool {
+        #if os(macOS)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    private func resolveLibgit2(linkMode: LinkMode) -> Libgit2Linkage {
+        let linkage = Libgit2Locator.resolve(
+            linkMode: linkMode,
+            searchRoots: Libgit2Locator.toolchainRoots(runtimeLibraryPath: runtimeLibraryPath))
+        switch (linkMode, linkage) {
+        case (.dynamicLink, .dynamicLibrary):
+            debugLog("[LINKER] libgit2: linking the shared library (--dynamic). "
+                   + "The binary will need libgit2 installed on the host.")
+        case (.dynamicLink, .staticArchive):
+            // Asked for dynamic, got static. Say so at normal verbosity:
+            // the user picked the flag to get a smaller binary that
+            // resolves libgit2 from the host, and this one will not.
+            let warning = "[aro build] --dynamic: no libgit2 shared library on this host; "
+                        + "linking the static archive instead.\n"
+            FileHandle.standardError.write(Data(warning.utf8))
+        case (.staticLink, .dynamicLibrary):
+            // Normal verbosity, not debugLog (GitLab #611). This is the
+            // default link mode failing to keep its own promise: nothing
+            // ships `lib/aro/libgit2.a` yet, so on an installed `aro` this
+            // branch is the *common* case, and the output carries a
+            // libgit2 dylib — a third-party dynamic dependency the
+            // standalone contract says it has none of. A build that
+            // quietly produces a binary the gate would reject teaches the
+            // user nothing until the target machine does.
+            let warning = "[aro build] --static: no static libgit2 found; linking the shared library. "
+                        + "The binary will depend on libgit2 being installed on the target. "
+                        + "Run Scripts/build-static-libgit2.sh, or set "
+                        + "\(Libgit2Locator.overrideEnvVar)=/path/to/libgit2.a\n"
+            FileHandle.standardError.write(Data(warning.utf8))
+        case (.staticLink, .staticArchive):
+            debugLog("[LINKER] libgit2: linking the static archive")
+        }
+        return linkage
+    }
+
+
+
+    // MARK: - Foundation on Linux (GitLab #600)
+
+    /// The Foundation libraries to name on a Linux link, in dependency order.
+    ///
+    /// These used to be emitted *after* `-Wl,-Bdynamic`, with the comment that
+    /// "Foundation on Linux is dynamic-only … not shipped in swift_static".
+    /// That is false for the toolchain ARO builds against:
+    ///
+    /// ```
+    /// $ docker run --rm swift:6.3-jammy ls /usr/lib/swift_static/linux
+    /// libFoundation.a  libFoundationEssentials.a  libFoundationInternationalization.a
+    /// libFoundationNetworking.a  libFoundationXML.a  lib_FoundationICU.a …
+    /// ```
+    ///
+    /// The ARO toolchain is itself built `--static-swift-stdlib` and imports
+    /// Foundation everywhere, which is direct proof the archives link. The
+    /// claim was the stated reason a glibc `--static` build could not be
+    /// standalone, and it was repeated into the proposal, the README and two
+    /// CI jobs.
+    ///
+    /// `swift_static/linux/static-stdlib-args.lnk` is the toolchain's own
+    /// authority for this list. Each name here is checked against the
+    /// directory before it is emitted, so a toolchain that ships a different
+    /// subset links with what it has rather than failing on a missing archive.
+    ///
+    /// In dynamic mode the list is the three shared objects it always was.
+    static func foundationArchives(in staticLibPath: String, static useStatic: Bool) -> [String] {
+        guard useStatic else {
+            return ["-lFoundation", "-lFoundationEssentials", "-lFoundationNetworking"]
+        }
+
+        // Ask the toolchain first (GitLab #600).
+        //
+        // `static-stdlib-args.lnk` is what `swiftc --static-stdlib` itself
+        // reads, so it names every archive in the order the toolchain wants
+        // them — including the ones a hand-kept list forgets. The list below
+        // forgot `CFURLSessionInterface`, `swiftSynchronization` and the
+        // Dispatch archives, which is 546 undefined references at link time:
+        //
+        //     undefined reference to 'CFURLSessionEasyCodeCOULDNT_CONNECT'
+        //     undefined reference to '$s15Synchronization12_MutexHandleV…'
+        //     undefined reference to '$s8Dispatch0A2IOC4read…'
+        //
+        // Only `-l` entries naming an archive that is actually present are
+        // taken. The file also names system libraries (`-lcurl`, `-licuuc`)
+        // which are not in `swift_static` and must stay outside the
+        // `-Bstatic` bracket; they are filtered out there.
+        //
+        // **Added to the Foundation list, not substituted for it.** The file
+        // is the *stdlib* argument list and does not name `-lFoundation` at
+        // all; using it alone traded 546 undefined references for 2184, now
+        // for `FileHandle` and `NSCondition` themselves. The two lists cover
+        // different halves and the link needs both.
+
+        // Dependency order, most dependent first: the umbrella modules, then
+        // what they rest on. A static linker resolves left to right, so
+        // `-lFoundation` has to precede `-l_FoundationICU`.
+        let candidates = [
+            "FoundationNetworking",
+            "FoundationXML",
+            "Foundation",
+            "FoundationInternationalization",
+            "FoundationEssentials",
+            "_FoundationICU",
+            "_FoundationCollections",
+            "_FoundationCShims",
+            "CoreFoundation",
+
+            // The C shims the two umbrella modules above rest on, by the
+            // names the toolchain actually files them under (GitLab #600).
+            //
+            // This is what the remaining 368 undefined references were.
+            // `CFURLSessionEasyHandleInit` and the rest live in
+            // `lib_CFURLSessionInterface.a` — with a **leading underscore**,
+            // which is why a list spelling it `CFURLSessionInterface` found
+            // nothing and why the symbols did not move when the archives were
+            // reordered or wrapped in `--start-group`. The `ls` in
+            // `static:deps:app` settles it: the image ships
+            // `lib_CFURLSessionInterface.a`, `lib_CFXMLInterface.a` and
+            // `libswiftSynchronization.a`. They were never missing; they were
+            // never named.
+            //
+            // The other half of the earlier inference was that
+            // `static-stdlib-args.lnk` would supply them. It does when the
+            // toolchain ships it, and `swift:6.3-jammy` does not — so naming
+            // them here is what makes the link work on the image CI runs.
+            "_CFURLSessionInterface",
+            "_CFXMLInterface"
+        ]
+        let available = candidates.filter {
+            FileManager.default.fileExists(atPath: "\(staticLibPath)/lib\($0).a")
+        }
+        // A toolchain with none of them is one where the old claim was true;
+        // fall back rather than link nothing.
+        guard !available.isEmpty else {
+            return ["-lFoundation", "-lFoundationEssentials", "-lFoundationNetworking"]
+        }
+
+        var out = available.map { "-l\($0)" }
+
+        // Then whatever else the toolchain says it needs and this list does
+        // not already name: `CFURLSessionInterface` (Foundation's curl shim),
+        // `swiftSynchronization`, Dispatch's archives. Those three were 546
+        // undefined references before the file was consulted at all.
+        if let fromToolchain = archivesFromStaticStdlibArgs(in: staticLibPath) {
+            let already = Set(out)
+            out.append(contentsOf: fromToolchain.filter { !already.contains($0) })
+        }
+        return out
+    }
+
+    /// Standard-library archives beyond the fixed set above, when the
+    /// toolchain ships them.
+    ///
+    /// `libswiftSynchronization.a` is the one that matters (GitLab #600):
+    /// `Synchronization.Mutex` is referenced from Foundation and from ARO's
+    /// own runtime, and it was in the 368 undefined references purely because
+    /// nothing named it. Guarded by existence rather than appended blindly —
+    /// the module is new enough that an older toolchain has no archive for it
+    /// and `-lswiftSynchronization` would fail the link outright.
+    ///
+    /// Empty in dynamic mode: the shared libraries come from the toolchain's
+    /// rpath and need no naming.
+    static func stdlibExtras(in staticLibPath: String, static useStatic: Bool) -> [String] {
+        guard useStatic else { return [] }
+        return ["swiftSynchronization", "swiftObservation"]
+            .filter { FileManager.default.fileExists(atPath: "\(staticLibPath)/lib\($0).a") }
+            .map { "-l\($0)" }
+    }
+
+    /// The `-l` entries of `static-stdlib-args.lnk` that name an archive
+    /// present in `staticLibPath`, in the file's own order.
+    ///
+    /// Returns nil when the file is absent or unreadable, so the caller
+    /// falls back to its own list rather than linking nothing.
+    static func archivesFromStaticStdlibArgs(in staticLibPath: String) -> [String]? {
+        let path = "\(staticLibPath)/static-stdlib-args.lnk"
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+
+        var seen = Set<String>()
+        var out: [String] = []
+        for token in text.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }) {
+            guard token.hasPrefix("-l") else { continue }
+            let name = String(token.dropFirst(2))
+            guard !name.isEmpty else { continue }
+            // Present as an archive here, or it belongs to the dynamic side.
+            guard FileManager.default.fileExists(atPath: "\(staticLibPath)/lib\(name).a") else { continue }
+            guard seen.insert(name).inserted else { continue }
+            out.append("-l\(name)")
+        }
+        return out
     }
 
     private func computeSwiftLibPath() -> String? {

@@ -24,6 +24,7 @@ env:
   REGISTRY: ghcr.io
   BUILDSYSTEM_IMAGE: ghcr.io/arolang/aro-buildsystem
   RUNTIME_IMAGE: ghcr.io/arolang/aro-runtime
+  RUNTIME_STATIC_IMAGE: ghcr.io/arolang/aro-runtime-static
 
 jobs:
   # ===========================================================================
@@ -88,6 +89,29 @@ jobs:
           labels: ${{ steps.meta-runtime.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # scratch + TLS roots, the base for fully static (musl) binaries
+      # (GitLab #625). Nothing to compile, so it is cheap on both platforms.
+      - name: Extract metadata for static runtime
+        id: meta-runtime-static
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.RUNTIME_STATIC_IMAGE }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=sha,prefix=
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push static runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./docker/runtime-static
+          file: ./docker/runtime-static/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta-runtime-static.outputs.tags }}
+          labels: ${{ steps.meta-runtime-static.outputs.labels }}
 
       # Build buildsystem image (includes ARO CLI)
       - name: Build and push buildsystem image

@@ -3,7 +3,11 @@
 // ARO Runtime - Contract Magic System Object
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 /// Magic system object representing the OpenAPI contract

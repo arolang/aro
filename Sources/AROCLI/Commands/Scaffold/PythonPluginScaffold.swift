@@ -48,7 +48,6 @@ struct PythonPluginScaffold: PluginScaffold {
         var provides = """
         - type: python-plugin
           path: src/
-          handler: \(handle.lowercased())
           python:
             min-version: '3.9'
             requirements: requirements.txt

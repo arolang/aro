@@ -14,6 +14,7 @@
 // I've used and keeps the symbol-table snapshots coherent.
 
 import Foundation
+import Dispatch
 import AROParser
 
 public actor DebugController {

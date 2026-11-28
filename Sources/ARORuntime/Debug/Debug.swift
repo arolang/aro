@@ -10,7 +10,11 @@
 // thread-local pointer load — cheap enough that the production hot path
 // pays effectively nothing.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 public enum Debug {
     /// Active debug controller for the current Swift Task tree. `nil`

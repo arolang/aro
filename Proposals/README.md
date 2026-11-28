@@ -86,6 +86,7 @@ is put together. 0006 explains why there is no error handling to learn.
 | 87 | [Plugin SDK](ARO-0087-plugin-sdk.md) | SDK and developer experience across Swift, Rust, C, Python |
 | 91 | [Jupyter Kernel](ARO-0091-jupyter-kernel.md) | `aro repl --json`, native ZMQ kernel, notebook semantics |
 | 92 | [The `aro ask` Assistant](ARO-0092-ask-assistant.md) | Local model, tool registry, approval model, `.context` |
+| 93 | [Standalone Binary Contract](ARO-0093-standalone-binaries.md) | What `aro build` output may depend on, per platform; `--static` / `--dynamic` / `--target` |
 | 94 | [Caller-Scoped Repositories](ARO-0094-caller-scoped-repositories.md) | `session` / `connection` repository scope over HTTP, WebSocket and TCP; session cookies (draft) |
 
 ## Runtime & Compiler Internals

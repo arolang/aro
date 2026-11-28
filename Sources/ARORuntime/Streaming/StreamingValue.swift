@@ -3,7 +3,11 @@
 //
 // Protocol and wrapper for values that can be either lazy (streamed) or eager (materialized).
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Protocol for values that may be lazy (streamed) or eager (materialized).
 ///

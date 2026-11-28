@@ -6,7 +6,11 @@
 //  Part of ARO-0053: Terminal Shadow Buffer Optimization
 //
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Tracks the current terminal styling state to minimize ANSI escape code emissions
 /// Only emits new codes when the desired state differs from current state

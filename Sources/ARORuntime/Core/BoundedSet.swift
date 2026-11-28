@@ -3,7 +3,11 @@
 // ARO Runtime - Bounded FIFO-evicting set
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import DequeModule
 
 // MARK: - BoundedSet
@@ -88,7 +92,7 @@ struct BoundedSet<Element: Hashable> {
 /// `ExecutionEngine` event-dispatch path).
 final class VisitedURLStore: @unchecked Sendable {
     private var set: BoundedSet<String>
-    private let lock = NSLock()
+    private let lock = AROLock()
 
     init(maxSize: Int = 100_000) {
         set = BoundedSet(maxSize: maxSize)

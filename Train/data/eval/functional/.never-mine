@@ -1,0 +1,16 @@
+This directory is the functional benchmark (GitLab #813, #932): the tasks the
+promotion gate and post-release validation grade by RUNNING what the model
+wrote. Nothing in it may be mined into a training corpus.
+
+The marker is load-bearing: `Train/lib/leakage.py`'s `corpus_files()` skips any
+directory holding a file named `.never-mine`, and `leakage.assert_mineable()`
+raises when pipeline code names a file in here by hand. The generated release
+set is also named `generated.benchmark.json`, and `.benchmark.` in a file name
+is excluded wherever the file sits.
+
+Before this marker, `tasks.json` was itself a mineable corpus file — the
+leakage gate found each of its prompts as an exact match of itself.
+
+If you want more training data, generate it from the same templates with
+different parameters, outside this directory. A benchmark the model has been
+trained on measures recall, not ARO.

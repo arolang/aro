@@ -3,7 +3,7 @@
 // AROAsk — the shipped prompt still matches the code (GitLab #880)
 // ============================================================
 //
-// `Train/release/aro_system_prompt.txt` is 323 lines, names specific tools,
+// `Train/output/release/aro_system_prompt.txt` is 323 lines, names specific tools,
 // shows worked ARO, and is copied into the model directory at packaging time
 // so it ships to HuggingFace. Nothing tested it. A tool rename, a qualifier
 // that stops existing, or an example the parser no longer accepts reached
@@ -25,18 +25,11 @@ import Foundation
 @Suite("System prompt drift (#880)")
 struct PromptDriftTests {
 
-    /// The shipped prompt, if this checkout has it. A package built without
-    /// `Train/` is not a failure — there is simply nothing to check.
+    /// The prompt the model is trained on and the CLI serves (GitLab #920).
+    /// Compiled in, so these checks always run — they used to run only when
+    /// a `Train/output/release/` file happened to exist.
     private func shippedPrompt() -> String? {
-        var dir = URL(fileURLWithPath: #filePath)
-        for _ in 0..<6 {
-            dir = dir.deletingLastPathComponent()
-            let candidate = dir.appendingPathComponent("Train/release/aro_system_prompt.txt")
-            if FileManager.default.fileExists(atPath: candidate.path) {
-                return try? String(contentsOf: candidate, encoding: .utf8)
-            }
-        }
-        return nil
+        TrainedSystemPrompt.text
     }
 
     private var registeredToolNames: Set<String> {
@@ -120,25 +113,10 @@ struct PromptDriftTests {
                 "the shipped prompt teaches qualifiers ARO does not have: \(unknown.sorted())")
     }
 
-    /// After #867 the catalogue is generated into this section, so the
-    /// section has to still be there for the substitution to find.
-    @Test("The prompt still has the section the catalogue replaces")
-    func promptHasTheToolSection() {
-        guard let prompt = shippedPrompt() else { return }
-        #expect(prompt.contains(ToolPromptCatalogue.sectionHeader),
-                "the generated catalogue has nowhere to go — it would be appended instead")
-    }
-
-    /// Substituting into the real shipped prompt must leave one list, not
-    /// two that disagree.
-    @Test("Substitution into the shipped prompt leaves one tool list")
-    func substitutionWorksOnTheRealPrompt() {
-        guard let prompt = shippedPrompt() else { return }
-        let tool = AskToolDescriptor(name: "read_file", description: "Read.",
-                                     parameters: .object([:]), riskLevel: .readonly) { _ in "" }
-        let out = ToolPromptCatalogue.substituted(into: prompt, tools: [tool])
-        #expect(out.components(separatedBy: ToolPromptCatalogue.sectionHeader).count - 1 == 1)
-        // The sections after the tool list must survive.
-        #expect(out.contains("THE STANDARD WORKFLOW"))
+    /// The trained prompt has no AVAILABLE TOOLS section, so nothing is
+    /// substituted into it: the model is served the bytes it was trained on.
+    @Test("The trained prompt is not rewritten by the tool catalogue")
+    func trainedPromptIsNotSubstituted() {
+        #expect(!ToolPromptCatalogue.hasSection(TrainedSystemPrompt.text))
     }
 }

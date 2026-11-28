@@ -3,7 +3,11 @@
 // ARO Runtime - Data Pipeline Action Implementations (ARO-0018)
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 // MARK: - Map Action

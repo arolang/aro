@@ -3,7 +3,11 @@
 // ARO Runtime - Structured HTTP Request Result (GitLab #130)
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Structured result returned by `RequestAction`.
 ///

@@ -3,7 +3,11 @@
 // ARO Runtime - System Object Protocol
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - System Object Capabilities
 

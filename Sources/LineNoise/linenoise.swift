@@ -28,7 +28,11 @@
  */
 
 #if os(Linux) || os(FreeBSD)
+#if canImport(Glibc)
     import Glibc
+#elseif canImport(Musl)
+    import Musl
+#endif
 #else
     import Darwin
 #endif

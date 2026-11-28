@@ -1,9 +1,15 @@
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 #if os(Windows)
@@ -125,8 +131,8 @@ public struct InputHandler: Sendable {
         // fflush(nil) flushes all open output streams; avoids referencing the C global 'stdout'
         #if canImport(Darwin)
         Darwin.fflush(nil)
-        #elseif canImport(Glibc)
-        Glibc.fflush(nil)
+        #elseif canImport(Glibc) || canImport(Musl)
+        libcFlushAll()
         #endif
     }
 }

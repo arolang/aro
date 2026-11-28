@@ -3,7 +3,11 @@
 // ARO Runtime - External Service Call Action
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 // MARK: - Call Action

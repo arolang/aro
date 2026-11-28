@@ -3,7 +3,11 @@
 // ARO Runtime - Output Context for Response Formatting
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Output context determines how responses and logs are formatted
 ///

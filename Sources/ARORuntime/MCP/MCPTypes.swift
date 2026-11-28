@@ -3,7 +3,11 @@
 // ARO MCP - Model Context Protocol Types
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - MCP Protocol Version
 

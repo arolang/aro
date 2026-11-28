@@ -38,8 +38,39 @@ aro diff --graph main..my-branch          # Feature-graph diff: nodes, statement
 aro diff --graph main..my-branch --html report.html   # Same comparison, two graphs side by side
 aro build ./MyApp     # Compile to native binary (LLVM IR + object file)
 aro build ./MyApp --verbose --optimize  # Verbose build with optimizations
-aro build ./MyApp --static   # Default. Static Swift runtime; single file. (Linux: Foundation still dynamic.)
-aro build ./MyApp --dynamic  # Bundle libswift*.so / libFoundation*.so next to the binary; rpath=$ORIGIN.
+aro build ./MyApp --static   # Default. Swift runtime, Foundation and libgit2 linked in.
+                             # Linux (glibc): libc, libm, libpthread, libdl, libcurl stay
+                             #   dynamic; libstdc++/libz are archived when the host has them (GitLab #626).
+                             # macOS: system-only deps, minimum macOS N; the Swift runtime is
+                             #   /usr/lib/swift, part of the OS. See ARO-0093 §macOS.
+aro build ./MyApp --dynamic  # Smaller binary; resolves Swift/libgit2 from the host.
+                             # Linux also copies libswift*.so next to it; rpath=$ORIGIN.
+                             # macOS copies libgit2 + its non-system deps beside it as
+                             #   @executable_path/…, re-signs ad hoc; no host rpath (GitLab #602, GitLab #603).
+                             # Mutually exclusive with --static and with --target linux-musl.
+aro build ./MyApp --target linux-musl   # FULLY static (ldd: "not a dynamic executable"),
+                             # runs on scratch/alpine/debian-slim. Full Foundation links
+                             # statically from the Swift Static Linux SDK (GitLab #622).
+aro build ./MyApp --target aarch64-linux-musl   # Or x86_64-; aliases arm64-/amd64-.
+                             # Cross builds work, from macOS too: llc -mtriple=<arch>-unknown-
+                             # linux-musl + clang/ld.lld (`brew install lld`; ARO_LLD,
+                             # ARO_MUSL_CC override) (GitLab #614, GitLab #615). Needs, FOR THE TARGET, never
+                             # glibc stand-ins (GitLab #606): the SDK (swift-<ver>-RELEASE_static-linux-
+                             # 0.1.0 bundle since 6.2.4, or ARO_SWIFT_SDK), a musl libARORuntime.a
+                             # (ARO_MUSL_LIB_PATH; `swift build -c release --swift-sdk
+                             # <arch>-swift-linux-musl --product ARORuntime`) and a musl libgit2.a
+                             # (`Scripts/build-static-libgit2.sh --musl --arch <arch>`).
+                             # Native plugins are rebuilt for the target; Python is refused.
+aro build --check-toolchain --target linux-musl ./MyApp   # List every tool/archive that
+                             # build needs, where each was found, how to get the rest;
+                             # exits 1 if a required piece is missing (GitLab #609).
+ARO_BIN=.build/debug/aro ARO_BUILD_TARGET=linux-musl \
+  perl Tests/IntegrationTestsRunner/run-tests.pl   # Every example's compiled half
+                             # through the musl target, same expected output.
+aro build ./MyApp --sign "Developer ID Application: You (TEAMID)" --notarize <profile>
+                             # macOS distribution: --sign implies the hardened runtime,
+                             # --notarize submits the zip and waits. A bare executable
+                             # cannot be stapled, so ship that zip (ARO-0093, GitLab #617).
 ARO_STATIC_PYTHON=/path/to/dist aro build ./MyApp   # Carry CPython, so a Python plugin
                       # can go in a standalone binary (GitLab #856). Needs a real static
                       # libpython<ver>.a; a stock python.org install ships a symlink to the dylib.
@@ -86,7 +117,28 @@ aro mcp                  # Start the MCP server (Model Context Protocol).
 aro ask                  # Interactive AI coding assistant with tool calling
 aro ask "fix this"       # One-shot prompt; uses native MLX on macOS,
                          # llama-server on Linux (auto-downloaded)
-aro ask --export-training Train/seeds/ask_feedback
+aro ask --json "write a greeter"   # One turn as one JSON object: reply,
+                         # first answer, messages, tool calls, self-repair
+                         # attempts apart, rendered trajectory, per-round
+                         # telemetry (ARO-0092 §7, GitLab #946)
+aro ask --json --batch < requests.jsonl   # one {"prompt","cwd","fresh","id"}
+                         # per line in, one record per line out, model
+                         # loaded once
+aro ask --stats "…"      # + rounds, prompt/cached tokens, prefill, TTFT,
+                         # decode tok/s on stderr; --telemetry-log FILE
+                         # appends the per-round rows as JSONL (GitLab #942)
+aro ask --serve          # Keep the model resident; one-shot `aro ask`
+                         # invocations generate on it over a local socket
+                         # (idle timeout 900 s; --no-resident opts out, #936)
+aro ask --dump-request "write a greeter"
+                         # The first request, as JSON, without loading a
+                         # model: the exact system prompt and tool schemas
+                         # the model is served (GitLab #920, #937)
+aro ask --seed 7 "…"     # Sample from a seed, not the clock: same prompt +
+                         # model + settings → same tokens (ARO_ASK_SEED=7 does
+                         # the same; the flag wins). Carried on EVERY request,
+                         # so each one replays on its own (GitLab #953)
+aro ask --export-training Train/data/corpus/seeds/ask_feedback
                          # Opt-in: turn this project's .context.repairs.jsonl
                          # into training seeds. Re-validates each pair against
                          # this build, strips paths/usernames, labels it with
@@ -657,6 +709,13 @@ Python installation it would have depended on; `--dynamic` builds it with a warn
 saying the same, because that mode never promised a single file.
 `ARO_ALLOW_EMBEDDED_PYTHON=1` builds anyway, for people who build on the machine that
 will run it.
+
+**`--target *-linux-musl` rebuilds native plugins for the target** (GitLab #459) —
+Swift with `swift build --swift-sdk <triple>`, Rust with `cargo rustc --target
+<arch>-unknown-linux-musl --crate-type=staticlib` (needs `rustup target add`), C with
+clang `--target … --sysroot=<sdk>`. Host-built objects are never reused. Python plugins
+are refused outright, and a plugin installed after the build needs a `--dynamic` build
+for the native target, since a musl binary has no `dlopen`.
 
 Whether a compiled binary may `dlopen` a plugin at all is recorded at link time —
 the generated `main` calls `aro_set_build_link_mode`, and `DynamicLoading` answers
@@ -1241,7 +1300,8 @@ Proposals/              # Language specifications
 ├── ARO-0088-concurrency-model.md
 ├── ARO-0089-ranges.md
 ├── ARO-0090-streaming-io-and-materialization.md
-└── ARO-0091-jupyter-kernel.md
+├── ARO-0091-jupyter-kernel.md
+└── ARO-0093-standalone-binaries.md
 ```
 
 ## Language Proposals
@@ -1299,6 +1359,7 @@ The `Proposals/` directory contains language specifications:
 | **0090 Streaming I/O** | Request bodies that stream vs. bodies that become values, `x-aro-max-body`, anchoring |
 | **0091 Jupyter Kernel** | `aro repl --json` protocol, notebook cell semantics, output capture |
 | **0092 `aro ask` Assistant** | Local model, tool registry, approval model, `.context` |
+| **0093 Standalone Binaries** | What `aro build` output may depend on, per platform; `--static` / `--dynamic` / `--target` |
 
 Proposal identifiers are unique and every `ARO-NNNN` reference must resolve —
 enforced by `Scripts/check-proposals.py`, which runs in CI. When citing a GitLab

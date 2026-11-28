@@ -25,6 +25,11 @@
 //     window loses the window's changes. `Commit` is how a program says
 //     "now", and shutdown flushes what is outstanding.
 
+// Full Foundation, deliberately: the atomic write below needs `FileHandle`,
+// `fsync` and `rename`, and the service holds an `NSLock` — none of which is
+// in `FoundationEssentials`. The Compat README files all of these under the
+// "Hard" bucket; the conditional import compiled on macOS (no Essentials
+// there) and failed on Linux. It goes conditional when phase 5 lands.
 import Foundation
 
 /// Where the runtime's live `StoreFlushService` can be found.

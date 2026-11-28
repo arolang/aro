@@ -3,7 +3,11 @@
 // ARO Runtime - Sleep / Delay Action (ARO-0054)
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 /// Suspends the current feature set for a specified duration without

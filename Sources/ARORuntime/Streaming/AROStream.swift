@@ -4,7 +4,11 @@
 // A lazy sequence that defers computation until iteration.
 // Inspired by Apache Spark's RDD but optimized for single-machine execution.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// A lazy, streamable sequence that defers computation until consumed.
 ///

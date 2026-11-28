@@ -302,6 +302,16 @@ enum SolaroPrefs: String, CaseIterable {
     // every project, and the sheet shows the current choice anyway.
     case buildOptimize    = "solaro.build.optimize"
     case buildLinkage     = "solaro.build.linkage"
+    /// `aro build --target` — native, or a fully static Linux binary
+    /// (GitLab #454, #615). Remembered like the rest: someone shipping
+    /// to Linux containers ships every project there.
+    case buildTarget      = "solaro.build.target"
+    case buildStrip       = "solaro.build.strip"
+    case buildSize        = "solaro.build.size"
+    /// Whether to pass `--sign` with the certificate chosen under
+    /// Settings → Signing. The certificate itself stays in
+    /// `signingIdentity`; this is only the per-build intention.
+    case buildSign        = "solaro.build.sign"
     /// Clear a notebook's outputs on the way to disk (#769). The
     /// standard fix for notebook diff noise, and the book sells `.repl`
     /// on diffing well.

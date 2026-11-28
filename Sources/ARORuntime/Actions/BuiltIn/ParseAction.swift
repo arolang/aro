@@ -500,12 +500,12 @@ public struct ParseHtmlAction: ActionImplementation {
 
         // Remove trailing whitespace from each line
         let lines = result.components(separatedBy: "\n")
-        result = lines.map { $0.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression) }.joined(separator: "\n")
+        result = lines.map { RegexCache.shared.replacingAll(in: $0, pattern: "\\s+$", with: "") }.joined(separator: "\n")
 
         // Collapse 3+ consecutive newlines into 2 in a single regex pass.
         // The earlier `while contains/replace` loop was O(n²) on whitespace-heavy
         // pages — each iteration replaced one overlap at a time.
-        result = result.replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
+        result = RegexCache.shared.replacingAll(in: result, pattern: "\n{3,}", with: "\n\n")
 
         // Remove blank lines at start and end
         result = result.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -700,8 +700,7 @@ public struct ParseHtmlAction: ActionImplementation {
 
     /// Normalize whitespace: collapse multiple spaces/newlines into single space
     private func normalizeWhitespace(_ text: String) -> String {
-        return text
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        return RegexCache.shared.replacingAll(in: text, pattern: "\\s+", with: " ")
     }
 
     /// Extract language class from code element (e.g., "language-swift" -> "swift")

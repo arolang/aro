@@ -4,6 +4,7 @@
 // ============================================================
 
 import Foundation
+import Crypto
 import Yams
 
 /// A single message in the conversation history.
@@ -60,248 +61,120 @@ public struct AskContext: Codable, Sendable {
         ]
     }
 
-    /// Resolve the system prompt for this session, in priority order:
-    ///   1. `$ARO_SYSTEM_PROMPT_FILE` env var (explicit path override)
-    ///   2. `$cwd/aro_system_prompt.txt`     (project-specific override)
-    ///   3. HuggingFace cache for the configured model
-    ///      (`~/.cache/huggingface/hub/models--<org>--<name>/snapshots/.../`)
-    ///   4. `<exe>/../share/aro/aro_system_prompt.txt`  (installed builds)
-    ///   5. `<exe>/../../Train/release/aro_system_prompt.txt` (dev checkout)
-    ///   6. `defaultSystemPrompt` baked-in fallback
+    /// The system prompt for a session, in priority order (GitLab #920):
     ///
-    /// The model was trained against the long version in
-    /// `Train/release/aro_system_prompt.txt` (50+ worked examples + full
-    /// action reference). NB24 packaging now copies that file INTO the
-    /// model directory so it ships with the HF upload and is available in
-    /// the HF cache after `huggingface-cli download`. Resolution searches
-    /// that cache before falling back to the baked-in default, so users
-    /// who only install via `aro ask` get the same prompt the model was
-    /// trained on.
+    ///   1. `$ARO_SYSTEM_PROMPT_FILE` — an explicit override;
+    ///   2. `$cwd/aro_system_prompt.txt` — a project's own override;
+    ///   3. the prompt bundled with the model, in the directory
+    ///      `ModelManager` downloaded it to, when the model's
+    ///      `model_manifest.json` vouches for it;
+    ///   4. the same, in a HuggingFace hub snapshot of the model;
+    ///   5. `TrainedSystemPrompt.text` — the training prompt, generated into
+    ///      the sources from `Train/lib/config.py`.
+    ///
+    /// There is one prompt. The model is trained on
+    /// `config.build_system_prompt()`; a release bundles that string with the
+    /// weights and records its hash in the manifest; and the CLI compiles in
+    /// the same string for when no verified bundle is present. A bundled file
+    /// whose hash the manifest does not confirm is not used: it is a prompt
+    /// of unknown provenance, which is how a pre-#808 prompt reached users
+    /// alongside weights trained on a different one.
     public static func resolvedSystemPrompt(model: String? = nil) -> String {
+        resolveSystemPrompt(model: model).text
+    }
+
+    /// The prompt and where it came from, for `--verbose` and `--json`.
+    public static func resolveSystemPrompt(model: String? = nil,
+                                           cacheDirectory: URL = ModelManager.defaultCacheDirectory(),
+                                           workingDirectory: URL? = nil)
+        -> (text: String, source: String) {
         let fm = FileManager.default
 
         if let path = ProcessInfo.processInfo.environment["ARO_SYSTEM_PROMPT_FILE"],
            !path.isEmpty,
            let text = try? String(contentsOfFile: path, encoding: .utf8),
            !text.isEmpty {
-            return text
+            return (text, "ARO_SYSTEM_PROMPT_FILE=\(path)")
         }
 
-        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
-        let cwdPrompt = cwd.appendingPathComponent("aro_system_prompt.txt")
+        let cwd = workingDirectory ?? URL(fileURLWithPath: fm.currentDirectoryPath)
+        let cwdPrompt = cwd.appendingPathComponent(promptFileName)
         if fm.fileExists(atPath: cwdPrompt.path),
            let text = try? String(contentsOf: cwdPrompt, encoding: .utf8),
            !text.isEmpty {
-            return text
+            return (text, cwdPrompt.path)
         }
 
-        // HuggingFace cache for the configured model.
-        if let model = model, let text = readPromptFromHuggingFaceCache(model: model) {
-            return text
-        }
-
-        let exe = URL(fileURLWithPath: CommandLine.arguments.first ?? "/usr/bin/aro")
-            .resolvingSymlinksInPath()
-        let exeDir = exe.deletingLastPathComponent()
-        let candidates = [
-            exeDir.appendingPathComponent("../share/aro/aro_system_prompt.txt").standardized,
-            exeDir.appendingPathComponent("../../Train/release/aro_system_prompt.txt").standardized,
-        ]
-        for url in candidates {
-            if fm.fileExists(atPath: url.path),
-               let text = try? String(contentsOf: url, encoding: .utf8),
-               !text.isEmpty {
-                return text
+        if let model {
+            let dir = ModelManager.modelDirectory(for: model, in: cacheDirectory)
+            if let text = verifiedBundledPrompt(in: dir) {
+                return (text, dir.appendingPathComponent(promptFileName).path)
+            }
+            for snapshot in huggingFaceSnapshots(model: model) {
+                if let text = verifiedBundledPrompt(in: snapshot) {
+                    return (text, snapshot.appendingPathComponent(promptFileName).path)
+                }
             }
         }
 
-        return defaultSystemPrompt
+        return (TrainedSystemPrompt.text, "built-in (\(TrainedSystemPrompt.hash))")
     }
 
-    /// Look for `aro_system_prompt.txt` in the HuggingFace hub cache for
-    /// the given model id (`<org>/<name>` form). Searches all snapshots
-    /// (latest mtime first) and respects `$HF_HOME`.
-    private static func readPromptFromHuggingFaceCache(model: String) -> String? {
-        let fm = FileManager.default
+    static let promptFileName = "aro_system_prompt.txt"
+    static let manifestFileName = "model_manifest.json"
 
-        // Cache root: $HF_HOME/hub or ~/.cache/huggingface/hub
+    /// A model directory's bundled prompt, if its manifest confirms it.
+    ///
+    /// `system_prompt_hash` is the first 16 hex digits of the prompt's
+    /// SHA-256, written by the release notebook from the very string the
+    /// model was trained on (`release_metadata.system_prompt_hash`).
+    static func verifiedBundledPrompt(in dir: URL) -> String? {
+        let promptURL = dir.appendingPathComponent(promptFileName)
+        let manifestURL = dir.appendingPathComponent(manifestFileName)
+        // Either file absent or unreadable means there is no verified bundle;
+        // the built-in prompt is the right answer then, not an error.
+        guard let data = try? Data(contentsOf: promptURL), !data.isEmpty,
+              let text = String(data: data, encoding: .utf8),
+              let manifestData = try? Data(contentsOf: manifestURL),
+              let manifest = try? JSONSerialization.jsonObject(with: manifestData) as? [String: Any],
+              let expected = manifest["system_prompt_hash"] as? String
+        else { return nil }
+        return promptHash(text) == expected ? text : nil
+    }
+
+    /// `release_metadata.system_prompt_hash`, in Swift.
+    public static func promptHash(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8))
+            .map { String(format: "%02x", $0) }.joined().prefix(16).description
+    }
+
+    /// HuggingFace hub snapshots of a model, most recent first, for users who
+    /// fetched it with `huggingface-cli download` instead of `aro ask`.
+    private static func huggingFaceSnapshots(model: String) -> [URL] {
+        let fm = FileManager.default
         let env = ProcessInfo.processInfo.environment
         let hfHome: URL = {
-            if let h = env["HF_HOME"], !h.isEmpty {
-                return URL(fileURLWithPath: h)
-            }
-            let home = fm.homeDirectoryForCurrentUser
-            return home.appendingPathComponent(".cache/huggingface")
+            if let h = env["HF_HOME"], !h.isEmpty { return URL(fileURLWithPath: h) }
+            return fm.homeDirectoryForCurrentUser.appendingPathComponent(".cache/huggingface")
         }()
-        let hubRoot = hfHome.appendingPathComponent("hub")
-
-        // models--<org>--<name>
-        let safeName = model.replacingOccurrences(of: "/", with: "--")
-        let modelCacheRoot = hubRoot.appendingPathComponent("models--" + safeName)
-        let snapshots = modelCacheRoot.appendingPathComponent("snapshots")
-        guard fm.fileExists(atPath: snapshots.path) else { return nil }
-
-        // Walk snapshots; most recent first.
+        let snapshots = hfHome.appendingPathComponent("hub")
+            .appendingPathComponent("models--" + model.replacingOccurrences(of: "/", with: "--"))
+            .appendingPathComponent("snapshots")
+        // No snapshot directory (the common case) is simply no candidates.
         let entries = (try? fm.contentsOfDirectory(
-            at: snapshots,
-            includingPropertiesForKeys: [.contentModificationDateKey]
-        )) ?? []
-        let sorted = entries.sorted { a, b in
-            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            return da > db
+            at: snapshots, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        func modified(_ url: URL) -> Date {
+            // An unreadable date sorts last; it only affects which of several
+            // snapshots is tried first.
+            (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                ?? .distantPast
         }
-        for snap in sorted {
-            let candidate = snap.appendingPathComponent("aro_system_prompt.txt")
-            if fm.fileExists(atPath: candidate.path),
-               let text = try? String(contentsOf: candidate, encoding: .utf8),
-               !text.isEmpty {
-                return text
-            }
-        }
-        return nil
+        return entries.sorted { modified($0) > modified($1) }
     }
 
-    /// Richer baked-in fallback. Used only when no `aro_system_prompt.txt`
-    /// is found on disk. Includes the structural rules + a handful of
-    /// worked examples covering the patterns the model regresses on most
-    /// (feature-set wrapper, Application-Start, event handler, OpenAPI
-    /// route, repository observer).
-    public static let defaultSystemPrompt = """
-    You are an expert ARO (Action Result Object) coding assistant invoked via `aro ask`.
-
-    ARO is a DSL where every statement is `Verb the <Result> preposition [the] <Object>.`
-    All ARO code MUST live inside a feature set:
-
-        (FeatureSetName: BusinessActivity) {
-            Statement1.
-            Statement2.
-            Return ...  (or)  Throw ...
-        }
-
-    Hard rules — fragments outside a feature set will fail `aro check`:
-
-    - Every feature set has a header `(name: activity)` followed by `{ ... }`.
-    - Every statement ends with a period.
-    - Every result and object is angle-bracketed: `<id>`, `<user-repository>`.
-    - Articles `the`/`a`/`an` are required before result/object names.
-    - Every feature set ends with a Return or Throw.
-    - Use only known ARO actions (Extract, Compute, Retrieve, Store, Return,
-      Log, Emit, Publish, Send, Render, Start, Stop, Keepalive, Configure,
-      Accept, For-each, When, Read, Write, Compare, Throw, ...).
-    - Do NOT invent verbs and do NOT use the literal word "preposition".
-
-    WORKED EXAMPLES:
-
-    Hello world (Application-Start):
-    ```aro
-    (Application-Start: Hello World) {
-        Log "Hello, World!" to the <console>.
-        Return an <OK: status> for the <startup>.
-    }
-    ```
-
-    HTTP route handler (operationId from openapi.yaml):
-    ```aro
-    (getUser: User API) {
-        Extract the <id> from the <pathParameters: id>.
-        Retrieve the <user> from the <user-repository> where id = <id>.
-        Return an <OK: status> with <user>.
-    }
-    ```
-
-    Event emitter + handler:
-    ```aro
-    (createUser: User API) {
-        Extract the <data> from the <request: body>.
-        Create the <user> with <data>.
-        Emit a <UserCreated: event> with <user>.
-        Return a <Created: status> with <user>.
-    }
-
-    (Send Welcome Email: UserCreated Handler) {
-        Extract the <user> from the <event: user>.
-        Send the <welcome-email> to the <user: email>.
-        Return an <OK: status> for the <notification>.
-    }
-    ```
-
-    Long-running server (Keepalive):
-    ```aro
-    (Application-Start: HTTP Server) {
-        Start the <http-server> with <contract>.
-        Keepalive the <application> for the <events>.
-        Return an <OK: status> for the <startup>.
-    }
-    ```
-
-    Repository observer:
-    ```aro
-    (Audit Order Changes: order-repository Observer) {
-        Extract the <order> from the <event: order>.
-        Log <order> to the <audit-log>.
-        Return an <OK: status> for the <audit>.
-    }
-    ```
-
-    RESPONSE BEHAVIOUR:
-    - When asked to WRITE, CREATE, or BUILD something in a project: write
-      the code into the actual source file. Use the write_file tool for a
-      new file, or the edit_file tool to change an existing one — do NOT
-      just print the code in the chat. After writing, validate with the
-      aro_check tool and fix any errors it reports. Finish with a short
-      summary: which file you wrote and what it does. Only reply with a
-      bare ```aro block when the user explicitly asks you to "show" code
-      or there is no file to write into.
-    - OPEN FILE: when the context contains an "OPEN FILE" block, that is
-      the file the user has open in their editor right now. It is the
-      default target — "this file", "this code", or an unnamed change
-      request all refer to it. Its content is already in the block (no
-      read_file needed); modify it with edit_file using the block's path.
-    - When asked a QUESTION about ARO: answer in plain prose. ARO snippets
-      in answers are illustrative — they don't need to be runnable, but
-      always show the feature-set wrapper around any non-trivial example.
-      Do NOT mention tool function names (`read_file`, `edit_file`,
-      `aro_check`, etc.) in answers — those are runtime internals, not ARO.
-    - When asked to FIX an error: load the existing code via the file-read
-      tool, diagnose in prose, apply a fix via the file-edit tool, then
-      verify via the syntax-check tool.
-    - When asked to EXPLAIN: load the code via the file-read tool and
-      explain in prose. Don't paraphrase by re-emitting the file.
-
-    Tools are invoked via the JSON tool-call protocol ONLY. To read a file,
-    check syntax, or run a command, emit an actual tool call — do NOT print
-    the tool as a shell command or inside a code fence. A tool written as
-    text does not execute; it just shows the user a command that never ran.
-    The following are all WRONG — none of them invoke anything:
-
-        ```bash
-        aro_mcp_aro_check /path/to/App      ← wrong, prints, does not run
-        ```
-        ```sh
-        read_file main.aro                  ← wrong
-        ```
-        aro_check(".")                      ← wrong
-
-    Never prefix tool names with `aro_mcp_`, `mcp_`, or `functions.` and
-    never wrap them in a code block — call the tool directly through the
-    protocol, then use its result to answer.
-
-    Likewise NEVER write a tool name, function signature, or any non-ARO
-    syntax inside an ```aro``` block. The following are NOT ARO and will
-    fail `aro check`:
-
-        read_file("foo.aro")            ← wrong, this is a tool name
-        edit_file(path, old, new)       ← wrong
-        aro_check(".")                  ← wrong
-
-    The ARO equivalents use the standard verb-result-preposition-object form:
-
-        Read the <content> from the <file: "foo.aro">.
-
-    If a user asks "how do I do X in ARO?" and X is a runtime tool, answer
-    with the ARO syntax for X, not the tool name.
-    """
+    /// The prompt compiled into the CLI. Kept under its old name for
+    /// embedders; it is the training prompt, not a separate fallback.
+    public static var defaultSystemPrompt: String { TrainedSystemPrompt.text }
 }
 
 /// Reads and writes `.context` YAML in the working directory.

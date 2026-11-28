@@ -211,13 +211,11 @@ public enum WherePredicateMatcher {
 
         case "matches":
             // Regex matching
-            do {
-                let regex = try RegexCache.shared.regex(expectedStr)
-                let range = NSRange(actualStr.startIndex..., in: actualStr)
-                return regex.firstMatch(in: actualStr, range: range) != nil
-            } catch {
-                return false
-            }
+            // RegexCache vends a native `Regex` on this branch, not an
+            // `NSRegularExpression`, so the NSRange dance is gone. `matches`
+            // exists for exactly this call shape and returns false on an
+            // invalid pattern, which is what the `catch` here did.
+            return RegexCache.shared.matches(expectedStr, in: actualStr)
 
         case "in":
             // Support array values (ARO-0042)

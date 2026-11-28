@@ -74,6 +74,10 @@ struct CompilationStrategy: Sendable {
         /// `BuildCommand` (GitLab #815) so the plugin pre-compile stage and
         /// this pipeline cannot disagree about which build they are in.
         var linkMode: CCompiler.LinkMode
+        /// Link target (GitLab #454). `.linuxMusl` selects the Swift Static
+        /// Linux SDK so the output has no dynamic dependencies at all — the
+        /// one configuration where "static" means what the word says.
+        var buildTarget: BuildTarget = .native
         var verbose: Bool
         var keepIntermediate: Bool
         var emitLLVM: Bool
@@ -85,6 +89,9 @@ struct CompilationStrategy: Sendable {
         #if os(macOS)
         var sign: String? = nil
         var hardenedRuntime: Bool = false
+        /// `xcrun notarytool` keychain profile to submit the signed binary
+        /// under (ARO-0093 §Distributing a macOS binary, GitLab #617).
+        var notarizeProfile: String? = nil
         #endif
     }
 
@@ -108,12 +115,20 @@ struct CompilationStrategy: Sendable {
     ///
     /// `--dynamic` wins when both are given: it was asked for explicitly, while
     /// `--static` is also the default.
-    static func resolveLinkMode(staticLink: Bool, dynamicLink: Bool) throws -> CCompiler.LinkMode {
-        if staticLink && dynamicLink {
-            print("Error: --static and --dynamic are mutually exclusive.")
+    static func resolveLinkMode(staticLink: Bool, dynamicLink: Bool,
+                                target: BuildTarget = .native) throws -> CCompiler.LinkMode {
+        // Resolved once, here, before plugins are compiled (GitLab #815), by
+        // the decision table that can be tested without running a link
+        // (GitLab #450) and that knows a musl target cannot be dynamic (#454).
+        do {
+            return try CCompiler.LinkMode.resolve(
+                staticRequested: staticLink,
+                dynamicRequested: dynamicLink,
+                target: target)
+        } catch let conflict as LinkModeConflict {
+            print("Error: \(conflict.description)")
             throw ExitCode.failure
         }
-        return dynamicLink ? .dynamicLink : .staticLink
     }
 
     /// Run the native compilation pipeline.
@@ -126,6 +141,8 @@ struct CompilationStrategy: Sendable {
 
         do {
             let codeGenerator = LLVMCodeGenerator()
+            // A musl object carries the musl triple (GitLab #606).
+            codeGenerator.targetTriple = request.buildTarget.llvmTriple
             llvmResult = try codeGenerator.generate(
                 program: request.mergedProgram,
                 openAPISpecJSON: request.openAPISpecJSON,
@@ -189,7 +206,8 @@ struct CompilationStrategy: Sendable {
         let optLevel: LLVMEmitter.OptimizationLevel = (effectiveOptimize || effectiveSize) ? .o2 : .none
 
         do {
-            try emitter.emitObject(irPath: request.llPath.path, to: request.objectPath, optimize: optLevel)
+            try emitter.emitObject(irPath: request.llPath.path, to: request.objectPath, optimize: optLevel,
+                                   targetTriple: request.buildTarget.llvmTriple)
             if request.verbose {
                 print("  Object file created")
             }
@@ -200,9 +218,28 @@ struct CompilationStrategy: Sendable {
         }
 
         // Find the ARORuntime library (contains C-callable bridge via @_cdecl)
-        guard let runtimeLibPath = findARORuntimeLibrary() else {
+        //
+        // `--target linux-musl` needs the runtime compiled for musl. The
+        // glibc archive would link against the SDK's libc and fail on
+        // glibc-only symbols — or link and misbehave — so it is never a
+        // fallback here.
+        let runtimeLibrary = request.buildTarget.isMusl
+            ? Self.findMuslRuntimeLibrary(triple: request.buildTarget.triple ?? "")
+            : Self.findARORuntimeLibrary()
+        guard let runtimeLibPath = runtimeLibrary else {
             AROLogger.error("Runtime library not found", subsystem: "build")
-            print("Error: ARORuntime library not found.")
+            if request.buildTarget.isMusl {
+                print("""
+                    Error: no musl build of the ARO runtime was found.
+
+                    --target linux-musl links libARORuntime.a compiled for musl. Build it with:
+                      swift build -c release --swift-sdk \(request.buildTarget.triple ?? "<arch>-swift-linux-musl") --product ARORuntime
+
+                    or point ARO_MUSL_LIB_PATH at one (an installed aro looks in lib/aro/\(request.buildTarget.triple ?? "<triple>")/).
+                    """)
+            } else {
+                print("Error: ARORuntime library not found.")
+            }
             throw ExitCode.failure
         }
 
@@ -236,12 +273,29 @@ struct CompilationStrategy: Sendable {
 
         let effectiveLinkMode = request.linkMode
 
+        if request.verbose {
+            switch effectiveLinkMode {
+            case .staticLink:
+                print("  Link mode: static (one self-contained file)")
+            case .dynamicLink:
+                print("  Link mode: dynamic (resolves shared libraries from the host)")
+            }
+        }
+
         let linkOptions = CCompiler.LinkOptions(
             optimize: effectiveOptimize,
             optimizeForSize: effectiveSize,
             strip: effectiveStrip,
-            deadStrip: effectiveStrip || effectiveSize,  // Enable dead stripping when stripping or optimizing for size
-            linkMode: effectiveLinkMode
+            // GitLab #616: always. Dead-stripping and folding remove code the
+            // program cannot reach — they are not a size/speed trade the way
+            // `-Os` is, and gating them behind `--strip`/`--size` meant the
+            // default build carried 5 057 992 B of unreachable and duplicated
+            // runtime for no one's benefit (39 184 088 -> 34 126 088 on
+            // Examples/HelloWorld). It stays separate from `strip:`, which
+            // deletes the symbol table and with it source-level debugging.
+            deadStrip: true,
+            linkMode: effectiveLinkMode,
+            buildTarget: request.buildTarget
         )
 
         AROLogger.debug("LinkOptions created", subsystem: "build")
@@ -297,16 +351,44 @@ struct CompilationStrategy: Sendable {
             if request.verbose {
                 print("Bundling Swift runtime libraries into \(bundleDir.path)...")
             }
-            let copied = bundleSwiftRuntimeSOs(into: bundleDir, verbose: request.verbose)
+            let copied = bundleSwiftRuntimeSOs(
+                for: request.binaryPath, into: bundleDir, verbose: request.verbose)
             if request.verbose {
                 print("  \(copied) Swift/Foundation .so files copied")
             }
         }
         #endif
 
-        // Code signing (macOS only)
+        // macOS `--dynamic`: the same deployment unit as Linux's — the binary
+        // plus its non-system dylibs beside it, referenced through
+        // `@executable_path` (GitLab #603). Before signing, which must stay
+        // last.
         #if os(macOS)
-        if let signIdentity = request.sign {
+        if effectiveLinkMode == .dynamicLink && !request.buildTarget.isMusl {
+            do {
+                let bundled = try MacOSDylibBundler.bundle(
+                    binary: request.binaryPath.path,
+                    into: request.binaryPath.deletingLastPathComponent().path,
+                    verbose: request.verbose)
+                if request.verbose {
+                    print("  \(bundled.count) dylib(s) bundled beside the binary: \(bundled.joined(separator: ", "))")
+                }
+            } catch {
+                print("Error: \(error)")
+                throw ExitCode.failure
+            }
+        }
+        #endif
+
+        // Code signing (macOS only).
+        //
+        // This is the LAST step that touches the binary, and has to stay that
+        // way: a signature covers the bytes as they were when it was made, so
+        // anything that rewrites them afterwards — `install_name_tool`, `strip`,
+        // the `--dynamic` bundling pass — invalidates it, and Gatekeeper
+        // reports the result as damaged rather than unsigned (GitLab #617).
+        #if os(macOS)
+        if let signIdentity = request.sign, !request.buildTarget.isMusl {
             if request.verbose {
                 print("Signing binary with identity: \(signIdentity)...")
             }
@@ -315,9 +397,14 @@ struct CompilationStrategy: Sendable {
                 if request.verbose {
                     print("  Binary signed successfully")
                 }
+                if let profile = request.notarizeProfile {
+                    try notarize(binary: request.binaryPath, profile: profile, verbose: request.verbose)
+                }
             } catch {
                 print("Warning: Code signing failed: \(error)")
             }
+        } else if request.notarizeProfile != nil {
+            print("Warning: --notarize needs --sign; an unsigned binary cannot be notarised.")
         }
         #endif
 
@@ -342,7 +429,7 @@ struct CompilationStrategy: Sendable {
     /// `ToolResolver` is the probe at the end (GitLab #733): the hand-rolled
     /// loop that followed used to classify each candidate as absolute or
     /// relative with a three-branch `if` whose last two branches were identical.
-    private func findARORuntimeLibrary() -> String? {
+    static func findARORuntimeLibrary() -> String? {
         let fm = FileManager.default
 
         // Environment variable override: ARO_LIB_PATH points directly to the library file
@@ -416,6 +503,34 @@ struct CompilationStrategy: Sendable {
         return ToolResolver.firstExistingPath(searchPaths)
     }
 
+    /// Locate `libARORuntime.a` compiled for musl (`--target linux-musl`).
+    ///
+    /// A separate search from `findARORuntimeLibrary`, never a fallback to
+    /// it: the two archives are for different C libraries, and handing the
+    /// glibc one to a musl link is the mistake this exists to prevent.
+    static func findMuslRuntimeLibrary(triple: String) -> String? {
+        let fm = FileManager.default
+        if let envPath = ProcessInfo.processInfo.environment["ARO_MUSL_LIB_PATH"],
+           !envPath.isEmpty, fm.fileExists(atPath: envPath) {
+            return envPath
+        }
+        let executableDir = URL(fileURLWithPath: CommandLine.arguments[0])
+            .resolvingSymlinksInPath().deletingLastPathComponent()
+        let prefix = executableDir.deletingLastPathComponent()
+        var searchPaths: [String] = [
+            // A release lays it out per triple, beside the libgit2 archive.
+            prefix.appendingPathComponent("lib/aro/\(triple)/libARORuntime.a").path,
+            executableDir.appendingPathComponent("lib/aro/\(triple)/libARORuntime.a").path,
+            executableDir.appendingPathComponent("\(triple)/libARORuntime.a").path,
+        ]
+        // A development tree: `swift build --swift-sdk <triple>`.
+        for config in ["release", "debug"] {
+            searchPaths.append(".build/\(triple)/\(config)/libARORuntime.a")
+            searchPaths.append(executableDir.appendingPathComponent("../../\(triple)/\(config)/libARORuntime.a").standardized.path)
+        }
+        return ToolResolver.firstExistingPath(searchPaths)
+    }
+
     // MARK: - Post-link tooling
 
     #if os(macOS)
@@ -438,6 +553,62 @@ struct CompilationStrategy: Sendable {
         }
     }
 
+    /// Submit a signed binary to Apple's notary service and wait for the
+    /// verdict (ARO-0093 §Distributing a macOS binary, GitLab #617).
+    ///
+    /// The submission is a zip, because `notarytool` takes an archive and
+    /// because **a bare executable cannot be stapled**: the ticket has nowhere
+    /// to live in a Mach-O. So the zip this writes is the artefact to
+    /// distribute — Gatekeeper on the download side fetches the ticket from
+    /// Apple, which is what makes it run without a quarantine prompt.
+    ///
+    /// Credentials come from a keychain profile the user created once with
+    /// `xcrun notarytool store-credentials`; ARO never sees an Apple ID or an
+    /// app-specific password.
+    private func notarize(binary: URL, profile: String, verbose: Bool) throws {
+        let archive = binary.appendingPathExtension("zip")
+        try? FileManager.default.removeItem(at: archive)
+
+        guard let ditto = ToolResolver.findTool("ditto", fallbackPaths: ["/usr/bin/ditto"]) else {
+            print("Warning: ditto not found; cannot build the notarisation archive.")
+            return
+        }
+        let zip = Process()
+        zip.executableURL = URL(fileURLWithPath: ditto)
+        zip.arguments = ["-c", "-k", "--keepParent", binary.path, archive.path]
+        try zip.run()
+        zip.waitUntilExit()
+        guard zip.terminationStatus == 0 else {
+            print("Warning: could not archive \(binary.lastPathComponent) for notarisation.")
+            return
+        }
+
+        guard let xcrun = ToolResolver.findTool("xcrun", fallbackPaths: ["/usr/bin/xcrun"]) else {
+            print("Warning: xcrun not found; skipping notarisation.")
+            return
+        }
+        if verbose {
+            print("Submitting \(archive.lastPathComponent) to the notary service...")
+        }
+        let submit = Process()
+        submit.executableURL = URL(fileURLWithPath: xcrun)
+        submit.arguments = [
+            "notarytool", "submit", archive.path,
+            "--keychain-profile", profile,
+            "--wait"
+        ]
+        try submit.run()
+        submit.waitUntilExit()
+        if submit.terminationStatus == 0 {
+            print("Notarised. Distribute \(archive.lastPathComponent) — a bare")
+            print("executable cannot be stapled, so the archive is the artefact")
+            print("whose ticket Gatekeeper can find.")
+        } else {
+            print("Warning: notarisation failed (notarytool exited \(submit.terminationStatus)).")
+            print("  `xcrun notarytool log <submission-id> --keychain-profile \(profile)` has the reason.")
+        }
+    }
+
     private enum CodesignError: Error, CustomStringConvertible {
         case failed(status: Int32)
         var description: String { "codesign exited with status \(status)" }
@@ -454,58 +625,104 @@ struct CompilationStrategy: Sendable {
     /// Used by `--dynamic` mode so the produced binary plus the `.so`s next to
     /// it form a self-contained deployment unit — no system Swift install
     /// needed on the target.
-    private func bundleSwiftRuntimeSOs(into destination: URL, verbose: Bool) -> Int {
-        // The same list the linker pulled in. Suffix .so.5 / .so.6 etc. is
-        // resolved by also copying the unversioned symlink target.
-        let names = [
-            "libswiftCore",
-            "libswift_Concurrency",
-            "libswiftGlibc",
-            "libswiftDispatch",
-            "libBlocksRuntime",
-            "libswift_StringProcessing",
-            "libswift_RegexParser",
-            "libswiftSwiftOnoneSupport",
-            "libFoundation",
-            "libFoundationEssentials",
-            "libFoundationNetworking",
-            "libdispatch",
-            "libicudataswift",
-            "libicui18nswift",
-            "libicuucswift",
-        ]
+    private func bundleSwiftRuntimeSOs(
+        for binary: URL, into destination: URL, verbose: Bool
+    ) -> Int {
+        // Derived from the binary, not from a list (GitLab #604).
+        //
+        // This used to copy 15 hard-coded names. Three of them
+        // (`libicudataswift`, `libicui18nswift`, `libicuucswift`) do not
+        // exist in `swift:6.3-jammy` at all — they are Swift 5 spellings — and
+        // the list missed `lib_FoundationICU.so`,
+        // `libFoundationInternationalization.so`, `libFoundationXML.so`,
+        // `libswiftSynchronization.so`, `libswiftObservation.so` and
+        // `libswiftRegexBuilder.so`. `libgit2.so` was never copied either,
+        // while `--dynamic` *prefers* the host's.
+        //
+        // So the bundle did not run on a host without Swift, which is the one
+        // thing `--dynamic` is sold for. A list maintained by hand against a
+        // toolchain that keeps changing is the wrong shape: ask the binary
+        // what it actually needs.
+        //
+        // Everything `ldd` resolves is considered, and anything resolving
+        // inside the Swift lib directory is copied, plus libgit2 wherever it
+        // lives. The C library and its friends are deliberately left behind:
+        // they are the host contract `--dynamic` keeps, and copying a libc
+        // next to a binary is how you get two of them.
+        guard let needed = resolvedSharedLibraries(of: binary, verbose: verbose) else {
+            FileHandle.standardError.write(Data(
+                "[bundle] could not read \(binary.lastPathComponent)'s dynamic dependencies; nothing bundled\n".utf8))
+            return 0
+        }
         guard let swiftLibPath = findSwiftLibPath() else {
             FileHandle.standardError.write(Data("[bundle] swift lib path not found; skipping\n".utf8))
             return 0
         }
+
+        let swiftRoot = URL(fileURLWithPath: swiftLibPath).resolvingSymlinksInPath().path
         let fm = FileManager.default
         var copied = 0
-        let dirContents = (try? fm.contentsOfDirectory(atPath: swiftLibPath)) ?? []
-        for name in names {
-            // Match libfoo.so, libfoo.so.X, libfoo.so.X.Y to handle versioned
-            // SONAMEs the runtime loader expects.
-            let candidates = dirContents.filter { $0.hasPrefix("\(name).so") }
-            for entry in candidates {
-                let src = URL(fileURLWithPath: swiftLibPath).appendingPathComponent(entry)
-                let dst = destination.appendingPathComponent(entry)
-                try? fm.removeItem(at: dst)
-                do {
-                    // Resolve symlinks so the destination has the actual file,
-                    // not a dangling link into /usr/share/swift.
-                    let resolved = src.resolvingSymlinksInPath()
-                    try fm.copyItem(at: resolved, to: dst)
-                    copied += 1
-                    if verbose {
-                        print("    \(entry)")
-                    }
-                } catch {
-                    if verbose {
-                        print("    (skip) \(entry): \(error.localizedDescription)")
-                    }
+
+        for path in needed {
+            let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            let isSwift = resolved.path.hasPrefix(swiftRoot)
+            let isGit2 = name.hasPrefix("libgit2.so")
+            guard isSwift || isGit2 else { continue }
+
+            // Copy under the SONAME the loader will ask for, with the real
+            // file behind it — a symlink into /usr/share/swift is exactly
+            // the dependency this bundle exists to remove.
+            let dst = destination.appendingPathComponent(name)
+            try? fm.removeItem(at: dst)
+            do {
+                try fm.copyItem(at: resolved, to: dst)
+                copied += 1
+                if verbose { print("    \(name)") }
+            } catch {
+                if verbose {
+                    print("    (skip) \(name): \(error.localizedDescription)")
                 }
             }
         }
         return copied
+    }
+
+    /// Every shared library `binary` resolves to, via `ldd`.
+    ///
+    /// Returns nil when `ldd` cannot be run or says nothing useful, so the
+    /// caller can report that rather than silently bundling an empty set —
+    /// the failure this replaces was precisely a bundle that looked like it
+    /// had worked.
+    private func resolvedSharedLibraries(of binary: URL, verbose: Bool) -> [String]? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["ldd", binary.path]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()
+        do {
+            try process.run()
+        } catch {
+            if verbose { print("    (ldd unavailable: \(error.localizedDescription))") }
+            return nil
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              let text = String(data: data, encoding: .utf8) else { return nil }
+
+        // `        libswiftCore.so => /usr/lib/swift/linux/libswiftCore.so (0x…)`
+        var paths: [String] = []
+        for line in text.split(separator: "\n") {
+            guard let arrow = line.range(of: "=> ") else { continue }
+            let after = line[arrow.upperBound...]
+            guard let open = after.firstIndex(of: "(") else { continue }
+            let path = after[..<open].trimmingCharacters(in: .whitespaces)
+            guard !path.isEmpty, path != "not found" else { continue }
+            paths.append(path)
+        }
+        return paths.isEmpty ? nil : paths
     }
 
     /// Locate the Swift dynamic library directory the same way the linker does.

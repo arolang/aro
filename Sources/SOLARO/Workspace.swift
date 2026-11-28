@@ -763,7 +763,7 @@ struct WorkspaceView: View {
             )
         }
         .sheet(isPresented: $showBuildSheet) {
-            BuildSheet(projectName: project.displayName) { options in
+            BuildSheet(project: project) { options in
                 showConsole = true
                 consoleProcess.startBuild(project: project, options: options)
             }

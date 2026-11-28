@@ -6,12 +6,18 @@
 //  Part of ARO-0053: Terminal Shadow Buffer Optimization
 //
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 /// Shadow buffer for optimized terminal rendering
@@ -437,8 +443,8 @@ public final class ShadowBuffer {
         // fflush(nil) flushes all open output streams; avoids referencing the C global 'stdout'
         #if canImport(Darwin)
         Darwin.fflush(nil)
-        #elseif canImport(Glibc)
-        Glibc.fflush(nil)
+        #elseif canImport(Glibc) || canImport(Musl)
+        libcFlushAll()
         #endif
     }
 }

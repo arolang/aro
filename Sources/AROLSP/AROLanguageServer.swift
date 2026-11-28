@@ -12,6 +12,8 @@ import LanguageServerProtocol
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 /// ARO Language Server implementing the Language Server Protocol

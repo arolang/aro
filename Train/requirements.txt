@@ -34,7 +34,7 @@ matplotlib>=3.9
 tqdm>=4.66
 PyYAML>=6.0
 
-# ── Tests (Train/script/tests — run in CI) ───────────────────────────────
+# ── Tests (Train/lib/tests — run in CI) ───────────────────────────────
 pytest>=8.0
 
 # ── Hugging Face stack ───────────────────────────────────────────────────
@@ -52,7 +52,7 @@ safetensors==0.8.0
 # instantiation LoRA on a MoE teacher needs (see ISSUE-MLX.md). Below it,
 # training crashed unless you had built mlx from source with a one-line patch.
 # A floor lets bug fixes in while keeping the crash out — and
-# `Train/script/mlx_preflight.py` verifies the kernel is actually present in
+# `Train/scripts/mlx_preflight.py` verifies the kernel is actually present in
 # the installed metallib rather than trusting the version string alone.
 mlx>=0.32.2; sys_platform == "darwin"
 mlx-metal>=0.32.2; sys_platform == "darwin"

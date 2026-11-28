@@ -3,7 +3,11 @@
 // ARO Runtime - Event System Object
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - Event Object
 
@@ -43,7 +47,7 @@ public struct EventObject: SystemObject {
             // Return the full event
             var event: [String: any Sendable] = [
                 "type": eventType,
-                "timestamp": ISO8601DateFormatter().string(from: timestamp)
+                "timestamp": AROISO8601.string(from: timestamp)
             ]
             for (key, value) in payload {
                 event[key] = value
@@ -58,7 +62,7 @@ public struct EventObject: SystemObject {
         case "type":
             return eventType
         case "timestamp":
-            return ISO8601DateFormatter().string(from: timestamp)
+            return AROISO8601.string(from: timestamp)
         default:
             // Look in payload
             return try resolveNestedPath(parts, in: payload)

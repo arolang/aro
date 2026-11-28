@@ -2307,6 +2307,15 @@ public final class Parser {
                 compound += "-"
                 if peek().isWordShaped {
                     compound += advance().lexeme
+                } else if case .intLiteral = peek().kind,
+                          peek().lexeme.first?.isNumber == true {
+                    // `double-test-2`, `step-1-of-3` (GitLab #952). The lexer
+                    // emits the `2` as an integer — after `test` a `-` is the
+                    // binary operator, which is what keeps `<a>-2` a
+                    // subtraction in a statement — so the header takes an
+                    // unsigned integer where a hyphenated name continues.
+                    // Nothing else can follow a hyphen inside the header.
+                    compound += advance().lexeme
                 } else {
                     // Put back the hyphen conceptually by breaking
                     // (trailing hyphen without identifier is invalid)

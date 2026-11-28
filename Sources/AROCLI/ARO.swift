@@ -19,6 +19,8 @@ import AROAsk
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 @main
@@ -58,6 +60,7 @@ struct ARO: AsyncParsableCommand {
                 Example:
                   aro run ./Examples/HelloWorld     # Run with interpreter
                   aro build ./Examples/HelloWorld   # Compile to native binary
+                  aro build ./Examples/HelloWorld --target linux-musl   # Fully static Linux binary
                   aro test ./Examples/Calculator    # Run tests
                   aro compile myapp.aro             # Compile and check syntax
                   aro check myapp.aro               # Syntax check only

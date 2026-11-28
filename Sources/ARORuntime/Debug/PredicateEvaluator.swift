@@ -16,7 +16,11 @@
 // rare path where checkpoint() is called without a live `ExecutionContext`
 // — that path stays bug-compatible with the original #229 release.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 import AROParser
 
 enum PredicateEvaluator {

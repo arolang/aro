@@ -12,10 +12,10 @@ Branch: `train/infra` (from `main` @ d15b1250)
 
 ## Issues as read from GitLab (verbatim summaries)
 
-- **#792** last full run not reproducible: `Train/data/04_validated`, `05_dataset`,
-  `Train/models` empty; `knowledge_pairs` missing rows from several stages;
+- **#792** last full run not reproducible: `Train/output/work/04_validated`, `05_dataset`,
+  `Train/output/models` empty; `knowledge_pairs` missing rows from several stages;
   `requirements.txt` pins nothing; `config.PIPELINE_VERSION` still `2026.07`.
-  Fix: pin mlx/mlx-lm/transformers with a lock file; versioned `Train/runs/<release>/`;
+  Fix: pin mlx/mlx-lm/transformers with a lock file; versioned `Train/logs/runs/<release>/`;
   init stage must refuse to wipe later-stage outputs without `--fresh`; bump version.
 - **#793** patched mlx build nothing installs/checks. Fix: pin mlx, add one-iteration
   LoRA smoke test to init + `training.sh`, record mlx version.
@@ -26,7 +26,7 @@ Branch: `train/infra` (from `main` @ d15b1250)
 - **#804** generated programs write into the repo. Fix: `cwd=tmpdir`, sandboxed HOME,
   networking off; .gitignore the stray names.
 - **#812** only four stages log to `experiments.db`, untracked binary. Fix: log every
-  stage under one session id; export a committed CSV summary into `Train/runs/`.
+  stage under one session id; export a committed CSV summary into `Train/logs/runs/`.
 
 ## Log
 
@@ -45,7 +45,7 @@ this worktree has no gitignored pipeline outputs.
 - #804 **confirmed**: `eval_metrics.run_aro_program()` runs `subprocess.run(['aro','run',str(d)])`
   with **no `cwd=` and no `env=`**; same for `aro_check_dir()`, `config.aro_check_snippet()`,
   `30_fim_pairs.py`, `28_diagnostic_repairs.py`, `tools/run_prompts.py`.
-  Stray files present in the main checkout's `Train/script/`: `app.log` (34 B,
+  Stray files present in the main checkout's `Train/scripts/`: `app.log` (34 B,
   "Log started"), `test.txt` ("Hello, ARO!"), `decoded.txt` + `encoded.txt` (0 B),
   `events.jsonl` (1083 B).
   **Correction to #804**: `32_notebook_pairs.py` ALREADY passes `cwd=str(cwd)` to
@@ -77,14 +77,14 @@ Written:
 - `config.PIPELINE_VERSION` 2026.07 → 2026.09 with a changelog comment.
 - `config.RUN_ARCHIVE_ROOT` / `run_archive_dir()`; `NotAFreshRun`, `fresh_requested()`,
   `assert_fresh_allowed()`.
-- `Train/script/run_archive.py` (+ `--check`, `--dry-run`) and `Train/runs/README.md`.
+- `Train/scripts/run_archive.py` (+ `--check`, `--dry-run`) and `Train/logs/runs/README.md`.
 - `01_init` cell 4 now calls `assert_fresh_allowed(STAGE_DIRS)` before the rmtree.
 - README: "Reproducing a run" section listing the executable sequence.
-- `Train/script/tests/test_run_archive.py` — 10 tests.
+- `Train/lib/tests/test_run_archive.py` — 10 tests.
 
-Commands run: `pytest Train/script/tests/test_run_archive.py -q` → 10 passed;
-`pytest Train/script/tests -q` → 163 passed;
-`python3 Train/script/run_archive.py --dry-run` → reports both required artifacts
+Commands run: `pytest Train/lib/tests/test_run_archive.py -q` → 10 passed;
+`pytest Train/lib/tests -q` → 163 passed;
+`python3 Train/scripts/run_archive.py --dry-run` → reports both required artifacts
 missing in this worktree (expected — data/ is gitignored and absent here).
 
 ### #793 — done (commit 2)
@@ -96,7 +96,7 @@ missing in this worktree (expected — data/ is gitignored and absent here).
 So the float32 instantiation is upstream from 0.31.2 on (report was against 0.31.1).
 requirements.txt therefore floors `mlx>=0.32.2` rather than pinning a private build.
 
-Written: `Train/script/mlx_preflight.py` (metallib kernel scan; `--lora` one-iteration
+Written: `Train/scripts/mlx_preflight.py` (metallib kernel scan; `--lora` one-iteration
 smoke test; `--json`; exit 0/1/2), `tests/test_mlx_preflight.py` (12 tests, synthetic
 metallibs — no GPU needed), training.sh preflight gate (exit 3 on failure,
 `ARO_TRAIN_SKIP_MLX_PREFLIGHT=1` overrides), an 01_init preflight cell, ISSUE-MLX.md
@@ -104,9 +104,9 @@ status header, README env-var rows.
 
 Bug found while writing the tests: `_parse_version('1.0.0rc1')` returned (1,0,1).
 
-Commands: `python3 Train/script/mlx_preflight.py --no-record` → OK with a
+Commands: `python3 Train/scripts/mlx_preflight.py --no-record` → OK with a
 below-floor warning (system mlx 0.31.2); `Train/.venv/bin/python … --json` → ok true;
-`bash -n Train/training.sh` → clean; `pytest Train/script/tests -q` → 175 passed.
+`bash -n Train/training.sh` → clean; `pytest Train/lib/tests -q` → 175 passed.
 
 ### #795 — done (commit 3)
 
@@ -128,11 +128,11 @@ Picks where notebooks disagreed (full reasoning in the commit message):
 
 Commands: `check_hparams.py` → 8 notebooks clean; `--list` prints the table;
 per-cell `compile()` over all 9 edited notebooks → 0 syntax errors;
-`pytest Train/script/tests -q` → 189 passed.
+`pytest Train/lib/tests -q` → 189 passed.
 
 ### #803 — done (commit 4)
 
-`Train/script/stage_runner.py`: `StageOptions` (`--dry-run`/`--limit`, plus
+`Train/lib/stage_runner.py`: `StageOptions` (`--dry-run`/`--limit`, plus
 `from_env()` for notebooks via `ARO_TRAIN_DRY_RUN`/`ARO_TRAIN_LIMIT`), and
 `run_notebook()` with a **stall watchdog** — kills a stage that has written nothing
 for `ARO_TRAIN_STALL_TIMEOUT` (default 1800s) rather than capping wall clock, so a
@@ -146,14 +146,14 @@ CI: new `train-tests` job in the `test` stage (python:3.12-slim) running pytest,
 `check_hparams.py`, a `run_archive --dry-run`, and asserting `mlx_preflight` exits 2
 off Apple Silicon.
 
-Commands: `pytest Train/script/tests/test_stage_runner.py -q` → 14 passed;
+Commands: `pytest Train/lib/tests/test_stage_runner.py -q` → 14 passed;
 full suite → 203 passed; `py_compile` on all 9 scripts → OK; per-cell compile of the
-meta notebook → 0 syntax errors; `python3 Train/script/28_diagnostic_repairs.py
+meta notebook → 0 syntax errors; `python3 Train/scripts/28_diagnostic_repairs.py
 --dry-run --limit 3` → capped at 3 pairs as intended.
 
 ### #804 — done (commit 5)
 
-`Train/script/sandbox.py`: `sandbox_env()` (env allowlist + private HOME/TMPDIR +
+`Train/lib/sandbox.py`: `sandbox_env()` (env allowlist + private HOME/TMPDIR +
 dead-proxy offline vars), `prepare_workdir()`, `sandboxed_run()`, `program_dir()`,
 `mirrored_dir()`, `run_program_dir()`. All generated-code call sites routed through
 it: `config.aro_check_snippet`, `eval_metrics.run_aro_program` / `aro_check_dir`,
@@ -177,7 +177,7 @@ dropped out as non-reproducible between the two passes.
 `Sources/` on main (d15b1250). Relative paths resolve against
 `FileManager.default.currentDirectoryPath`, so `cwd=` on the subprocess is the lever.
 
-Commands: `pytest Train/script/tests/test_sandbox.py -q` → 17 passed;
+Commands: `pytest Train/lib/tests/test_sandbox.py -q` → 17 passed;
 full suite → 219 passed (before the new file) / see next run.
 
 ### #812 — done (commit 6)
@@ -189,16 +189,16 @@ pipeline_version, hparams_version, aro_version, rows_in, rows_out, drop_reasons)
 `config.save_notebook_pairs()` now records every data stage automatically (the one
 funnel they all use). Recording cells appended to 07, 22, 23, 24, 25, 27.
 `Train/.gitignore`: `experiments.db` (+ journal/wal).
-`Train/script/tests/conftest.py` points the suite at a temp DB.
+`Train/lib/tests/conftest.py` points the suite at a temp DB.
 
 **What replaced experiments.db**: nothing — it stays as the working store and stays
-gitignored. The *record* is `Train/runs/<release>/experiments.csv`, exported from it.
-`Train/runs/2026.09/experiments.csv` is committed here: the real 22 rows of the
+gitignored. The *record* is `Train/logs/runs/<release>/experiments.csv`, exported from it.
+`Train/logs/runs/2026.09/experiments.csv` is committed here: the real 22 rows of the
 September run, exported from a copy of the main checkout's database (the original
 was not modified).
 
 Commands: `experiment_db.py --export --release 2026.09 --db <copy of sept.db>`
-→ "wrote 22 run(s)"; `pytest Train/script/tests -q` → 228 passed;
+→ "wrote 22 run(s)"; `pytest Train/lib/tests -q` → 228 passed;
 `check_hparams.py` → clean; per-cell compile of all edited notebooks → 0 errors.
 
 ## Done

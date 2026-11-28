@@ -12,7 +12,11 @@
 // genuinely tunable, not just a local internal limit. Constants
 // stay public-let so they're cheap to read in hot paths.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Runtime-wide default values. Where a user-facing configuration
 /// system needs to override one of these, the Configure action /
@@ -144,7 +148,11 @@ public enum RuntimeDefaults {
         }
     }
 
-    private static let maxBodyLock = NSLock()
+    // `AROLock`, not `NSLock`: this file is flipped to
+    // `FoundationEssentials` (Compat/README.md). Arrived from `main` with
+    // GitLab #645, where the file is not flipped. The API is the same, which
+    // is why `AROLock` mirrors it.
+    private static let maxBodyLock = AROLock()
 
     nonisolated(unsafe) private static var _maxMaterializedBody: Int = {
         if let raw = ProcessInfo.processInfo.environment["ARO_MAX_BODY"],

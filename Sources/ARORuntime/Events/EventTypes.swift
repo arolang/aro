@@ -3,7 +3,11 @@
 // ARO Runtime - Standard Event Types
 // ============================================================
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - Base Event
 
