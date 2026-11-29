@@ -259,15 +259,16 @@ struct CurrencyNumberFormatTests {
 
     @Test("a payload with no amount is untouched by #906")
     func plainPayloadTakesTheFoundationRoute() throws {
-        // #904's route, byte for byte — the hot path must not have moved.
+        // #904's route — the hot path must not have moved. Not compared with
+        // JSONSerialization's bytes: since GitLab #908 a Float in an HTTP body
+        // is written in its shortest round-trip form, and Darwin's encoder
+        // prints 99.95 as 99.950000000000003 (Linux's prints 99.95), so the
+        // old comparison passed on Linux and failed on macOS.
         let payload: [String: any Sendable] = ["revenue": 99.95, "region": "EMEA"]
         #expect(!ResponsePayload.containsExactAmount(payload))
         let data = try ResponsePayload.jsonBody(payload)
         let text = try #require(String(data: data, encoding: .utf8))
-        let expected = try JSONSerialization.data(
-            withJSONObject: ["revenue": 99.95, "region": "EMEA"] as [String: Any],
-            options: [.sortedKeys])
-        #expect(text == String(data: expected, encoding: .utf8))
+        #expect(text == "{\"region\":\"EMEA\",\"revenue\":99.95}")
     }
 
     @Test("the two routes agree about everything that is not an amount")
