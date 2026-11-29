@@ -669,7 +669,12 @@ public actor EventBus {
                         await self.registerFlushContinuation(continuation, id: id)
                     }
                 }
-                return true
+                // The timeout below also resumes this continuation (so it never
+                // leaks), and the group returns whichever child finishes first.
+                // A constant `true` here let a timeout race in as "drained" —
+                // on Linux it often won (GitLab #947, MR !700). Report the
+                // state the bus is actually in.
+                return await self.isQuiescent()
             }
 
             // Task 2: Timeout — remove the specific continuation so the list never leaks
