@@ -53,7 +53,10 @@ import AROParser
 //     site 3 cannot throw (non-throwing C ABI) and exits with the same
 //     message; site 2 returns nil so the expression is left for runtime.
 //   - `+` is numeric; string joining uses `++` (`.concat`).
-//   - `*` with a String operand and an Int count is repetition.
+//   - `*` with a String operand and an Int count is repetition; any other
+//     count (Double, an exact amount, a Bool) is a type mismatch, never a
+//     truncated count or a numeric product (GitLab #911). Both sites read
+//     `ExpressionEvaluator.stringRepetition`.
 // When you change operator behaviour in one runtime site, mirror it in
 // the other and extend the cross-mode tests.
 // ============================================================
@@ -347,14 +350,12 @@ public struct ExpressionEvaluator: Sendable {
                 doubleOp: { $0 - $1 }
             )
         case .multiply:
-            // String repetition: "●" * 7 → "●●●●●●●" (like Python)
-            if let str = left as? String {
-                if let count = right as? Int    { return String(repeating: str, count: max(0, count)) }
-                if let count = right as? Double { return String(repeating: str, count: max(0, Int(count))) }
-            }
-            if let str = right as? String {
-                if let count = left as? Int    { return String(repeating: str, count: max(0, count)) }
-                if let count = left as? Double { return String(repeating: str, count: max(0, Int(count))) }
+            // String repetition: "●" * 7 → "●●●●●●●" (like Python). A count
+            // that is not an Int is a type mismatch, in both modes (GitLab #911).
+            switch Self.stringRepetition(left, right) {
+            case .repeated(let text): return text
+            case .mismatch(let message): throw ExpressionError.typeMismatch(message)
+            case nil: break
             }
             return try numericOperation(
                 left, right, symbol: "*",
@@ -729,6 +730,51 @@ public struct ExpressionEvaluator: Sendable {
         let l = try asDouble(left)
         let r = try asDouble(right)
         return doubleOp(l, r)
+    }
+
+    /// The outcome of `*` when one operand is text (GitLab #911).
+    enum StringRepetition: Equatable {
+        /// `"ab" * 3` → `"ababab"`.
+        case repeated(String)
+        /// Text with a count that is not an `Int`. Carries the diagnostic.
+        case mismatch(String)
+    }
+
+    /// `*` with exactly one String operand is repetition, and the count must
+    /// be an `Int` (ARO-0001 §4.4, GitLab #911).
+    ///
+    /// Shared by both runtime sites so they cannot drift apart again: the
+    /// interpreter used to truncate a `Double` count (`"2.40" * 3.0` →
+    /// `"2.402.402.40"`) while the compiled path multiplied it (`7.2`). A
+    /// String paired with a `Double` usually arrives by accident — a count
+    /// read out of JSON as a number — so neither guess is safe, and the
+    /// statement is reported instead.
+    ///
+    /// Returns nil when `*` is not a repetition question at all: no String
+    /// operand, or two of them (two numeric strings stay arithmetic, as they
+    /// are for every other operator that reads numeric text).
+    static func stringRepetition(
+        _ left: any Sendable, _ right: any Sendable
+    ) -> StringRepetition? {
+        let text: String
+        let count: any Sendable
+        switch (left, right) {
+        case (is String, is String):
+            return nil
+        case (let l as String, _):
+            text = l; count = right
+        case (_, let r as String):
+            text = r; count = left
+        default:
+            return nil
+        }
+        guard let n = count as? Int else {
+            return .mismatch(
+                "'*' repeats text by a whole-number count, but the count is "
+                + "\(type(of: count)) (\(count)). Convert it first: "
+                + "Transform the <times: int> from the <count>.")
+        }
+        return .repeated(String(repeating: text, count: max(0, n)))
     }
 
     /// Whether this operation must be done in exact base 10 (GitLab #906).

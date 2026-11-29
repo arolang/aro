@@ -585,9 +585,22 @@ arithmetic_op = "+" | "-" | "*" | "/" | "%" ;
 |----------|-------------|
 | `+` | Addition |
 | `-` | Subtraction |
-| `*` | Multiplication |
+| `*` | Multiplication; repetition when one operand is a String |
 | `/` | Division |
 | `%` | Modulo |
+
+`+` is arithmetic only; text is joined with `++`.
+
+**String repetition.** `*` with exactly one String operand repeats it:
+`"●" * 7` and `7 * "●"` are both `"●●●●●●●"`, and a count of zero or less is
+the empty string. The count must be an **Integer**. Any other count — a Float,
+an exact amount, a Boolean — is a type mismatch, reported for the statement in
+both `aro run` and `aro build`; it is never truncated to a count and never
+multiplied as a number (GitLab #911). A String and a Float are an odd pair to
+write on purpose: they usually arrive by accident, as a count read out of JSON,
+and either guess would be wrong silently. Convert the count first
+(`Transform the <times: int> from the <count>.`). Two String operands are not
+repetition; numeric text multiplies as a number, as it does for `-` and `/`.
 
 ### Comparison Operators
 
