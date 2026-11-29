@@ -150,11 +150,13 @@ public enum ShutdownDrain {
 
             record(pending)
             let plural = pending == 1 ? "handler" : "handlers"
-            FileHandle.standardError.write(Data((
+            // `AROStandardError`, not `FileHandle`: this file imports
+            // `FoundationEssentials` on Linux, which has no `FileHandle`.
+            AROStandardError.write(
                 "[WARNING] \(pending) event \(plural) still running after \(formatSeconds(stallTimeout)) "
                 + "without progress — abandoned at shutdown. Set ARO_EVENT_HANDLER_TIMEOUT "
                 + "to wait longer (0 waits indefinitely), or use Deliver to await the handlers.\n"
-            ).utf8))
+            )
             return .abandoned(pending: pending)
         }
     }
