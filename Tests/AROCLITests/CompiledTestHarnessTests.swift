@@ -151,19 +151,34 @@ struct CompiledTestHarnessTests {
     // MARK: - Filtering
 
     /// A harness binary is built once and run many times, so `--filter` travels
-    /// in the environment rather than being baked in.
-    ///
-    /// Set and unset are one test because the environment is process-wide and
-    /// the suite runs its tests in parallel — two cases would race over it.
-    @Test("ARO_TEST_FILTER selects tests by name, case-insensitively")
-    func testEnvironmentFilter() {
-        setenv("ARO_TEST_FILTER", "upper", 1)
+    /// in the environment rather than being baked in. The match itself is a
+    /// pure function of the name and the pattern, and is tested as one.
+    @Test("The test filter selects tests by name, case-insensitively")
+    func testFilterMatching() {
+        #expect(CompiledTestHarness.shouldRun("uppercase-simple", filter: "upper"))
+        #expect(CompiledTestHarness.shouldRun("UPPERCASE-mixed", filter: "upper"))
+        #expect(!CompiledTestHarness.shouldRun("length-of-hello", filter: "upper"))
+        #expect(CompiledTestHarness.shouldRun("length-of-hello", filter: nil))
+        #expect(CompiledTestHarness.shouldRun("length-of-hello", filter: ""))
+    }
 
+    /// `shouldRun(_:)` consults the settable filter, not the environment.
+    ///
+    /// This test used to `setenv("ARO_TEST_FILTER", …)`. With the suite running
+    /// in parallel that reallocated glibc's unlocked `environ` while another
+    /// suite read it, and the whole test process segfaulted on Linux (GitLab
+    /// #916). Nothing else in the process sets the filter, so restoring it is
+    /// enough.
+    @Test("shouldRun consults the harness filter, not the environment")
+    func testHarnessFilterSeam() {
+        let saved = CompiledTestHarness.filter
+        defer { CompiledTestHarness.filter = saved }
+
+        CompiledTestHarness.filter = "upper"
         #expect(CompiledTestHarness.shouldRun("uppercase-simple"))
-        #expect(CompiledTestHarness.shouldRun("UPPERCASE-mixed"))
         #expect(!CompiledTestHarness.shouldRun("length-of-hello"))
 
-        unsetenv("ARO_TEST_FILTER")
+        CompiledTestHarness.filter = nil
         #expect(CompiledTestHarness.shouldRun("length-of-hello"))
     }
 

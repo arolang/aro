@@ -31,10 +31,10 @@ public struct EnvironmentObject: SystemObject, Instantiable {
     public func read(property: String?) async throws -> any Sendable {
         guard let key = property else {
             // Return all environment variables as a dictionary
-            return ProcessInfo.processInfo.environment
+            return RuntimeEnvironment.programVariables()
         }
 
-        guard let value = ProcessInfo.processInfo.environment[key] else {
+        guard let value = RuntimeEnvironment.programValue(key) else {
             throw SystemObjectError.propertyNotFound(key, in: Self.identifier)
         }
 

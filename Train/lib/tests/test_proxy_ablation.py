@@ -139,6 +139,14 @@ class TestRun(unittest.TestCase):
         self.assertNotIn('HPARAMS', (TRAIN / 'scripts' / 'proxy_ablation.py').read_text()
                          .split('"""', 2)[2])
 
+    def test_window_holds_a_served_row(self):
+        # GitLab #946: at 2048 the proxy truncated every served agent row
+        # (~5-7k tokens) that the real stage trains on whole.
+        from seq_length import SERVED_CONTEXT_WINDOW
+        self.assertEqual(pa.PROXY_HP['max_seq_length'], SERVED_CONTEXT_WINDOW)
+        cmd = pa.train_command('m', 'd', 'a', pa.PROXY_HP, python='py')
+        self.assertEqual(cmd[cmd.index('--max-seq-length') + 1], str(SERVED_CONTEXT_WINDOW))
+
 
 class TestEntryPoint(unittest.TestCase):
     def test_training_sh_has_proxy(self):

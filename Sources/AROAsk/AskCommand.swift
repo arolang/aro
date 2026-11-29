@@ -277,6 +277,9 @@ public struct AskCommand: AsyncParsableCommand {
             var cwd: String?
             var fresh: Bool?
             var id: JSONValue?
+            /// This line's own sampling seed (GitLab #953); the batch's
+            /// `--seed` / `$ARO_ASK_SEED` when absent.
+            var seed: JSONValue?
         }
         guard let loaded = await first.currentBackend() else { throw LMBackendError.notStarted }
         defer { Task { await first.shutdown() } }
@@ -290,6 +293,16 @@ public struct AskCommand: AsyncParsableCommand {
                 continue
             }
             var config = base
+            do {
+                if let own = try SamplingSeed.resolve(line: line.seed) { config.seed = own }
+            } catch {
+                // Refused rather than sampled from the clock: the line asked
+                // to be reproducible (GitLab #953).
+                print(String(decoding: try encoder.encode(
+                    BatchLineError(error: "\(error)", id: line.id)), as: UTF8.self))
+                fflush(nil)
+                continue
+            }
             if let cwd = line.cwd {
                 config.workingDirectory = URL(fileURLWithPath: cwd, isDirectory: true).standardizedFileURL
             }
@@ -300,15 +313,13 @@ public struct AskCommand: AsyncParsableCommand {
             }
             if line.fresh == true { _ = try? await session.clear() }
             try await session.prepareRegistryOnly()
-            await session.installBackend(loaded.backend, contextLength: loaded.contextLength)
+            // The batch's one loaded model, seeded with this line's seed.
+            await session.installBackend(
+                SamplingSeed.backend(loaded.backend, seededWith: config.seed),
+                contextLength: loaded.contextLength)
             var record = await session.askRecorded(noThink ? "/no_think \(line.prompt)" : line.prompt)
             record.events = events.lines
-            switch line.id {
-            case .string(let s): record.id = s
-            case .number(let n): record.id = n.rounded() == n ? String(Int(n)) : String(n)
-            case .some(let other): record.id = CanonicalJSON.render(other)
-            case .none: break
-            }
+            record.id = BatchLineError.render(id: line.id)
             // Only the tools and MCP bridges are this session's; the model is
             // the batch's.
             await session.shutdownTools()
@@ -854,4 +865,29 @@ final class EventCollector: @unchecked Sendable {
     private var collected: [String] = []
     func append(_ line: String) { lock.lock(); collected.append(line); lock.unlock() }
     var lines: [String] { lock.lock(); defer { lock.unlock() }; return collected }
+}
+
+/// The record a `--batch` line gets when it is a request that cannot be run as
+/// asked — today, one whose `"seed"` is not a seed (GitLab #953). Like a line
+/// that is not a request at all, it carries `error`, plus the line's `id`.
+struct BatchLineError: Encodable {
+    var schema = 1
+    var error: String
+    var id: String?
+
+    init(error: String, id: JSONValue?) {
+        self.error = error
+        self.id = Self.render(id: id)
+    }
+
+    /// A request line's `id`, as the record echoes it: a string as itself, an
+    /// integral number without a fraction, anything else as canonical JSON.
+    static func render(id: JSONValue?) -> String? {
+        switch id {
+        case .string(let s): return s
+        case .number(let n): return n.rounded() == n ? String(Int(n)) : String(n)
+        case .some(let other): return CanonicalJSON.render(other)
+        case .none: return nil
+        }
+    }
 }

@@ -105,12 +105,46 @@ public enum CompiledTestHarness {
     }
 
     /// `--filter` is a run-time choice but a compiled binary is built once, so
-    /// the filter travels in the environment rather than being baked in.
-    /// Matching is the same `localizedCaseInsensitiveContains` the interpreter's
-    /// `TestRunner` uses.
+    /// the filter travels in the environment (`ARO_TEST_FILTER`) rather than
+    /// being baked in.
+    ///
+    /// The environment is read once, on first use, and then held here. It used
+    /// to be read on every `shouldRun`, and its unit test arranged the variable
+    /// with `setenv` — which, with the suite running in parallel, reallocated
+    /// glibc's unlocked `environ` under another suite's read and segfaulted the
+    /// test process on Linux (GitLab #916). Setting this is the seam instead;
+    /// `nil` or empty runs everything.
+    public static var filter: String? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            if case .resolved(let pattern) = filterState { return pattern }
+            let pattern = ProcessInfo.processInfo.environment["ARO_TEST_FILTER"]
+            filterState = .resolved(pattern)
+            return pattern
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            filterState = .resolved(newValue)
+        }
+    }
+
+    private enum FilterState {
+        case unread
+        case resolved(String?)
+    }
+    nonisolated(unsafe) private static var filterState: FilterState = .unread
+
+    /// Whether the test case `name` runs under the harness's filter.
     public static func shouldRun(_ name: String) -> Bool {
-        guard let pattern = ProcessInfo.processInfo.environment["ARO_TEST_FILTER"],
-              !pattern.isEmpty else { return true }
+        shouldRun(name, filter: filter)
+    }
+
+    /// Whether `name` passes `filter`. Matching is the same
+    /// `localizedCaseInsensitiveContains` the interpreter's `TestRunner` uses.
+    public static func shouldRun(_ name: String, filter pattern: String?) -> Bool {
+        guard let pattern, !pattern.isEmpty else { return true }
         return name.localizedCaseInsensitiveContains(pattern)
     }
 

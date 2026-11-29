@@ -123,7 +123,7 @@ public struct ExpressionEvaluator: Sendable {
 
             // Environment variable access: <env: VAR_NAME>
             if varRef.noun.base == "env", let varName = varRef.noun.specifiers.first {
-                return ProcessInfo.processInfo.environment[varName] ?? ""
+                return RuntimeEnvironment.programValue(varName) ?? ""
             }
 
             // ARO-0047: command-line parameters in an expression, so

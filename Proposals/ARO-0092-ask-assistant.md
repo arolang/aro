@@ -236,6 +236,20 @@ Rules:
 - A seed reproduces a run on **one** backend. MLX and llama.cpp sample with
   different random generators, so the same seed draws different tokens on each.
 - Temperature `0` is greedy decoding and needs no seed.
+- The seed travels with the request wherever the request goes: across the
+  resident server's socket (§2.6), into `--dump-request`'s output, and into the
+  `--json` record as `seed` (§7). A `--batch` line may carry its own `seed`,
+  which replaces the batch's seed for that line only; a line whose `seed` is
+  not a seed is answered with an error record, not sampled from the clock.
+- A seed fixes the sampler, not the arithmetic. With the KV prefix cache (§2.6)
+  warm, the shared prefix is not recomputed and the rest of the prompt is
+  prefilled in a different shape than a cold run would prefill it, so the
+  logits may differ in their last bits. Two in-process runs of one prompt go
+  through the same cache states and are not affected. A resident server's
+  cache holds whatever the previous one-shot left in it, and a `--batch` line
+  starts from the line before it, so a request that must replay on its own
+  there is run with `ARO_ASK_NO_PROMPT_CACHE=1` (on the server, for `--serve`),
+  which makes every request cold.
 
 On MLX, the library's samplers each hold their own `RandomState`, and every
 draw runs inside that state. A global `MLXRandom.seed` cannot reach it, and
@@ -352,6 +366,7 @@ interface the self-improving training loop drives (GitLab #946).
 | `schema` | `1` |
 | `id` | Echoed from a `--batch` request line |
 | `prompt`, `model`, `backend` | What was asked, of which model, on which backend |
+| `seed` | The seed the turn was sampled from (§2.7); absent when it was sampled from the clock |
 | `system_prompt` | `{source, sha256, hash}`: where the prompt came from (§2.4), its SHA-256 and the 16-digit release hash |
 | `reply` | The final answer, as `aro ask` prints it; `null` on failure |
 | `first_answer` | The answer before self-repair — equal to `reply` when none ran |
@@ -367,13 +382,15 @@ interface the self-improving training loop drives (GitLab #946).
 | `error` | Why the turn failed, or `null` |
 
 `--max-tokens` and `--max-rounds` bound a machine-driven turn: the training
-loop runs hundreds of them and needs each one finite more than complete. The
-sampler is seeded from the clock, so two runs of one prompt at a non-zero
-temperature need not agree; a caller that needs a turn reproduced stores it.
+loop runs hundreds of them and needs each one finite more than complete.
+Without `--seed` the sampler is seeded from the clock, so two runs of one
+prompt at a non-zero temperature need not agree; with one, the record's `seed`
+says how to sample the turn again (§2.7).
 
 `aro ask --json --batch` reads one request per stdin line —
-`{"prompt": "…", "cwd": "/path", "fresh": true, "id": …}`, every key but
-`prompt` optional — and prints one record per line, flushing after each, with
+`{"prompt": "…", "cwd": "/path", "fresh": true, "id": …, "seed": 7}`, every
+key but `prompt` optional, `seed` replacing `--seed` for that line — and
+prints one record per line, flushing after each, with
 the model loaded once for the whole batch. Each request runs in a session of
 its own in its `cwd` (the current directory by default), with its own tools and
 `.context`; `fresh: true` deletes that `.context` first. A line that is not a

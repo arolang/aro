@@ -69,6 +69,37 @@ public enum SamplingSeed {
         return value
     }
 
+    /// The seed a `--batch` request line states, if it states one.
+    ///
+    /// `nil` when the line has no `"seed"` (or `null`): the batch's own seed,
+    /// if any, applies. Anything but an integer in `range` throws, so a line
+    /// that asked to be reproducible is answered with an error rather than an
+    /// unseeded sample — the same rule as the flag and the environment.
+    public static func resolve(line value: JSONValue?) throws -> UInt64? {
+        switch value {
+        case .none, .some(.null):
+            return nil
+        case .some(.number(let n)):
+            guard n >= 0, n.rounded() == n, n <= Double(range.upperBound) else {
+                throw InvalidSeed(source: "seed", value: CanonicalJSON.render(.number(n)))
+            }
+            return UInt64(n)
+        case .some(let other):
+            throw InvalidSeed(source: "seed", value: CanonicalJSON.render(other))
+        }
+    }
+
+    /// `backend`, seeded with `seed` — or unseeded when `seed` is `nil`.
+    ///
+    /// An already-seeded backend is unwrapped first, so the seed given here is
+    /// the one that applies: a batch hands one loaded backend to every line,
+    /// and a line with its own seed must not inherit the previous line's.
+    public static func backend(_ backend: any LMBackend, seededWith seed: UInt64?) -> any LMBackend {
+        let base = (backend as? SeededBackend)?.base ?? backend
+        guard let seed else { return base }
+        return SeededBackend(base: base, seed: seed)
+    }
+
     /// `request` with `seed` filled in, unless it already carries one.
     ///
     /// A request that states its own seed keeps it, so a caller can still

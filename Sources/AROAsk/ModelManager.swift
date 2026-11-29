@@ -168,8 +168,9 @@ public actor ModelManager {
     /// Static so the prompt resolver can find a model's bundled files without
     /// an actor hop (GitLab #920): it used to look in the HuggingFace hub
     /// layout, where nothing this manager downloads ever lands.
-    public static func defaultCacheDirectory() -> URL {
-        let env = ProcessInfo.processInfo.environment
+    public static func defaultCacheDirectory(
+        environment env: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
         if let hfHome = env["HF_HOME"], !hfHome.isEmpty {
             return URL(fileURLWithPath: hfHome)
         }
@@ -185,9 +186,14 @@ public actor ModelManager {
         cacheDir.appendingPathComponent(modelId.replacingOccurrences(of: "/", with: "--"))
     }
 
-    public init(format: ModelFormat = .preferred()) throws {
+    /// - Parameter cacheDirectory: where models live. Defaults to
+    ///   `defaultCacheDirectory()`; tests pass a scratch directory here rather
+    ///   than `setenv("HF_HOME", …)`, which races every other suite's read of
+    ///   `environ` on Linux (GitLab #916).
+    public init(format: ModelFormat = .preferred(),
+                cacheDirectory: URL = ModelManager.defaultCacheDirectory()) throws {
         self.format = format
-        self.cacheDir = Self.defaultCacheDirectory()
+        self.cacheDir = cacheDirectory
         try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
 
         let data = Data(embeddedModelManifestJSON.utf8)

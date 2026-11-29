@@ -773,7 +773,7 @@ public extension VariableBinding {
         }
 
         if let envName = envVar,
-           let envVal = ProcessInfo.processInfo.environment[envName],
+           let envVal = RuntimeEnvironment.programValue(envName),
            let p = Int(envVal) {
             port = p
         }

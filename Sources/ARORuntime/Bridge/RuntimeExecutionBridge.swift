@@ -89,7 +89,7 @@ public func aro_context_require_environment(
     guard let ptr = contextPtr, let namePtr else { return }
     let name = String(cString: namePtr)
     let contextHandle = Unmanaged<AROCContextHandle>.fromOpaque(ptr).takeUnretainedValue()
-    if let value = ProcessInfo.processInfo.environment[name] {
+    if let value = RuntimeEnvironment.programValue(name) {
         contextHandle.context.bind(name, value: value)
     }
 }
@@ -807,7 +807,7 @@ func evaluateExpressionJSON(
 
         // Environment variable access: <env: VAR_NAME>
         if varName == "env", let envKey = specs.first {
-            return ProcessInfo.processInfo.environment[envKey] ?? "" as any Sendable
+            return RuntimeEnvironment.programValue(envKey) ?? "" as any Sendable
         }
 
         // ARO-0047: command-line parameters in an expression (GitLab #547).

@@ -82,14 +82,17 @@ struct LanguageGapRuntimeTests {
 
     @Test("A set environment variable beats the default")
     func setEnvBeatsDefault() async throws {
-        setenv("ARO_830_SET", "9090", 1)
-        defer { unsetenv("ARO_830_SET") }
-        let response = try await run("""
-        (Application-Start: Config) {
-            Extract the <value> from the <env: ARO_830_SET> default "8080".
-            Return an <OK: status> with <value>.
+        // The program's environment comes from the runtime's overlay, not
+        // `setenv` — which races other suites' reads of `environ` on Linux
+        // (GitLab #916).
+        let response = try await RuntimeEnvironment.withProgramVariables(["ARO_830_SET": "9090"]) {
+            try await run("""
+            (Application-Start: Config) {
+                Extract the <value> from the <env: ARO_830_SET> default "8080".
+                Return an <OK: status> with <value>.
+            }
+            """)
         }
-        """)
         #expect(value(response) == "9090")
     }
 
@@ -98,14 +101,14 @@ struct LanguageGapRuntimeTests {
     /// Defaulting on falsiness is the footgun ARO declined once already.
     @Test("A set-but-empty variable is a value, not an absence")
     func emptyEnvIsAValue() async throws {
-        setenv("ARO_830_EMPTY", "", 1)
-        defer { unsetenv("ARO_830_EMPTY") }
-        let response = try await run("""
-        (Application-Start: Config) {
-            Extract the <value> from the <env: ARO_830_EMPTY> default "8080".
-            Return an <OK: status> with <value>.
+        let response = try await RuntimeEnvironment.withProgramVariables(["ARO_830_EMPTY": ""]) {
+            try await run("""
+            (Application-Start: Config) {
+                Extract the <value> from the <env: ARO_830_EMPTY> default "8080".
+                Return an <OK: status> with <value>.
+            }
+            """)
         }
-        """)
         #expect(value(response) == "")
     }
 
