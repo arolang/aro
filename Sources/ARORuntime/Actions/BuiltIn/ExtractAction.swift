@@ -814,8 +814,11 @@ public struct RetrieveAction: ActionImplementation {
         #if !os(Windows)
         if repoName == "git" {
             let git = GitService.shared
-            let qualifier = object.specifiers.first
-            let repoURL = git.resolveRepoPath(qualifier)
+            // Same reading as every other Git verb: a literal path, or a
+            // variable holding one. `Retrieve` alone took the qualifier
+            // literally, so `<git: repo>` opened a directory named `repo`
+            // (GitLab #918).
+            let repoURL = git.resolveRepoPath(resolveGitQualifier(object, context: context))
 
             let subcommand = result.specifiers.first?.lowercased()
                 ?? result.base.lowercased()

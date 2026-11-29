@@ -83,9 +83,38 @@ So the directory travels per request. The server applies it for that cell and
 restores the previous default afterwards, which also means a front-end may run
 cells from notebooks in different folders against one session.
 
-Absent means the session's own default: the project directory for
-`aro repl <dir>`, otherwise the process's working directory. A client that does
-not know where its cell came from therefore behaves exactly as before.
+Absent means the session's own default: `ARO_BASE_DIR` from the kernel's
+environment when it is set, otherwise the process's working directory. A client
+that does not know where its cell came from therefore behaves exactly as before.
+
+**`ARO_BASE_DIR` — the session's default.** `baseDir` covers a cell while it
+runs, and is restored when the cell ends. Two things fall outside that window:
+output a handler produces *after* its cell finished — a `File Event Handler`
+writing `./processed/…` when a file lands, minutes later — and a kernel binary
+older than the field, which ignores it. A front-end that runs one kernel per
+notebook closes both by launching the kernel with the notebook's folder in its
+environment:
+
+```
+ARO_BASE_DIR=/repo/Learning  aro repl --json      # cwd stays the project root
+```
+
+Every relative path the session resolves when no `baseDir` is in force —
+files, templates, `<git: "..">` — is then taken against that folder. A relative
+value is itself taken against the working directory. Solaro sets it for each
+notebook's kernel and still sends `baseDir` per cell (GitLab #918).
+
+An environment variable rather than a flag, deliberately: an `aro` that predates
+it ignores an unknown variable, where it would refuse an unknown flag and leave
+the notebook with no kernel at all.
+
+Where the cell is resolving against is one question; whether anything is there
+is another. `Learning/22-git-and-devops.repl` reads the repository the course
+lives in, `..` — and a copy of the course installed outside any repository (the
+one Solaro's welcome screen puts in Documents) has none above it, wherever the
+path resolves. That notebook therefore names its repository through a variable,
+`Extract the <menu-repo> from the <env: MENU_REPO> default "..".`, so a reader
+can point it anywhere.
 
 Every request carries an `id`. Every request gets exactly one `result` message
 with the same `id` — `input_reply` excepted, because it is an answer rather than

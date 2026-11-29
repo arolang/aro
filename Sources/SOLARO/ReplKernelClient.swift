@@ -216,9 +216,40 @@ final class ReplKernelClient: ReplKernelDriving {
     @ObservationIgnored
     private nonisolated(unsafe) var terminationObserver: NSObjectProtocol?
 
+    /// The notebook's own folder, handed to the kernel process as
+    /// `ARO_BASE_DIR` (GitLab #918).
+    ///
+    /// Every cell already carries it as `baseDir` (GitLab #915), but that
+    /// covers a cell only while it executes. A notebook has a kernel of its
+    /// own, so the folder can be the session's default for its whole life:
+    /// a `File Event Handler` firing after its cell finished resolves its
+    /// relative paths there too, and an `aro` older than `baseDir` — which
+    /// ignores the field — still resolves `<git: "..">` against the
+    /// notebook instead of the project root. An environment variable rather
+    /// than a flag for that last reason: an older binary refuses an unknown
+    /// flag and ignores an unknown variable.
+    let baseDirectory: String?
+
+    /// The environment the kernel process is launched with.
+    nonisolated static func kernelEnvironment(
+        inheriting inherited: [String: String],
+        baseDirectory: String?
+    ) -> [String: String] {
+        var env = inherited
+        // Open the runtime's metrics push socket so the Metrics tab
+        // can stream kernel-side snapshots, same as `aro run` (the
+        // workspace attaches by pid — see `solaroReplKernelStarted`).
+        env["ARO_METRICS_SOCKET"] = "1"
+        if let baseDirectory, !baseDirectory.isEmpty {
+            env["ARO_BASE_DIR"] = baseDirectory
+        }
+        return env
+    }
+
     // MARK: - Lifecycle
 
-    init() {
+    init(baseDirectory: String? = nil) {
+        self.baseDirectory = baseDirectory
         // Belt-and-suspenders for ⌘Q (GitLab #529): a kernel mid-cell
         // doesn't read stdin, so pipe EOF never reaches it, and a
         // wedged one may not service SIGTERM either — it would
@@ -280,12 +311,9 @@ final class ReplKernelClient: ReplKernelDriving {
         }
         task.currentDirectoryURL = project.rootPath
 
-        // Open the runtime's metrics push socket so the Metrics tab
-        // can stream kernel-side snapshots, same as `aro run` (the
-        // workspace attaches by pid — see `solaroReplKernelStarted`).
-        var env = ProcessInfo.processInfo.environment
-        env["ARO_METRICS_SOCKET"] = "1"
-        task.environment = env
+        task.environment = Self.kernelEnvironment(
+            inheriting: ProcessInfo.processInfo.environment,
+            baseDirectory: baseDirectory)
 
         let stdin = Pipe()
         let stdout = Pipe()

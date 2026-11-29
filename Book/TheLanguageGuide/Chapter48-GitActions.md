@@ -25,6 +25,13 @@ To target a different repository, pass a path as a string qualifier. An explicit
 Retrieve the <status> from the <git: "/srv/projects/my-repo">.
 ```
 
+A relative path is taken against the program's base directory — the working directory under `aro run`, the notebook's own folder in a notebook cell. The qualifier can also name a variable holding the path, which lets the repository come from configuration:
+
+```aro
+Extract the <menu-repo> from the <env: MENU_REPO> default "..".
+Retrieve the <status> from the <git: menu-repo>.
+```
+
 The same syntax works for every Git action — the `<git>` object is the source for `Retrieve`, `Pull`, `Clone`, `Checkout`, and the sink for `Stage`, `Commit`, `Push`, `Tag`.
 
 ## Reading Repository State

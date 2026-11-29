@@ -29,7 +29,7 @@ public struct StageAction: ActionImplementation {
         context: ExecutionContext
     ) async throws -> any Sendable {
         let git = GitService.shared
-        let repoURL = git.resolveRepoPath(resolveQualifier(object, context: context))
+        let repoURL = git.resolveRepoPath(resolveGitQualifier(object, context: context))
 
         // Get files to stage from expression/with clause
         let files: [String]
@@ -134,7 +134,7 @@ public struct GitCommitAction: ActionImplementation {
         context: ExecutionContext
     ) async throws -> any Sendable {
         let git = GitService.shared
-        let repoURL = git.resolveRepoPath(resolveQualifier(object, context: context))
+        let repoURL = git.resolveRepoPath(resolveGitQualifier(object, context: context))
 
         // Get commit message and optional author
         let message: String
@@ -195,7 +195,7 @@ public struct PullAction: ActionImplementation {
         context: ExecutionContext
     ) async throws -> any Sendable {
         let git = GitService.shared
-        let repoURL = git.resolveRepoPath(resolveQualifier(object, context: context))
+        let repoURL = git.resolveRepoPath(resolveGitQualifier(object, context: context))
         let branch = try git.currentBranch(in: repoURL)
 
         // libgit2 pull is fetch+merge which is complex; shell out for now
@@ -245,7 +245,7 @@ public struct PushAction: ActionImplementation {
         context: ExecutionContext
     ) async throws -> any Sendable {
         let git = GitService.shared
-        let repoURL = git.resolveRepoPath(resolveQualifier(object, context: context))
+        let repoURL = git.resolveRepoPath(resolveGitQualifier(object, context: context))
 
         var remote = "origin"
         var branch: String? = nil
@@ -365,7 +365,7 @@ public struct GitCheckoutAction: ActionImplementation {
         context: ExecutionContext
     ) async throws -> any Sendable {
         let git = GitService.shared
-        let repoURL = git.resolveRepoPath(resolveQualifier(object, context: context))
+        let repoURL = git.resolveRepoPath(resolveGitQualifier(object, context: context))
 
         guard let expr = context.resolveAny("_expression_"),
               let ref = expr as? String else {
@@ -408,7 +408,7 @@ public struct TagAction: ActionImplementation {
         context: ExecutionContext
     ) async throws -> any Sendable {
         let git = GitService.shared
-        let repoURL = git.resolveRepoPath(resolveQualifier(object, context: context))
+        let repoURL = git.resolveRepoPath(resolveGitQualifier(object, context: context))
 
         let name: String
         var message: String? = nil
@@ -448,7 +448,12 @@ public struct TagAction: ActionImplementation {
 
 /// Resolve the qualifier of a `git` object to get the repo path.
 /// Returns nil (meaning cwd) when the object is bare `<git>`.
-private func resolveQualifier(_ object: ObjectDescriptor, context: ExecutionContext) -> String? {
+///
+/// A qualifier naming a bound variable is that variable's value, so the
+/// repository can come from data — `Extract the <repo> from the
+/// <env: MENU_REPO> default "..".` then `<git: repo>`. Every Git verb
+/// reads it this way, `Retrieve` included (GitLab #918).
+func resolveGitQualifier(_ object: ObjectDescriptor, context: ExecutionContext) -> String? {
     // If the object is "git" and has a qualifier (specifier), use it
     if object.base.lowercased() == "git" {
         if let first = object.specifiers.first, !first.isEmpty {

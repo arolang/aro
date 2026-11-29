@@ -117,7 +117,10 @@ final class ReplNotebookController {
          saveDebounce: Duration = .milliseconds(800)) {
         self.url = url
         self.project = project
-        self.kernel = kernel ?? ReplKernelClient()
+        // One kernel per notebook, so the notebook's folder can be the
+        // session's base directory for its whole life (GitLab #918).
+        self.kernel = kernel ?? ReplKernelClient(
+            baseDirectory: url.deletingLastPathComponent().path)
         self.saveDebounce = saveDebounce
         load()
     }

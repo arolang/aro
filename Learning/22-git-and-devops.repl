@@ -14,7 +14,7 @@
       "outputs" : [
 
       ],
-      "source" : "Retrieve the <status> from the <git: \"..\">.\nExtract the <working-branch> from the <status: branch>.\nExtract the <tree-clean> from the <status: clean>.\nLog \"Branch: ${working-branch}\" to the <console>.\nLog <tree-clean> to the <console>."
+      "source" : "Extract the <menu-repo> from the <env: MENU_REPO> default \"..\".\nRetrieve the <status> from the <git: menu-repo>.\nExtract the <working-branch> from the <status: branch>.\nExtract the <tree-clean> from the <status: clean>.\nLog \"Branch: ${working-branch}\" to the <console>.\nLog <tree-clean> to the <console>."
     },
     {
       "id" : "nb22-c03",
@@ -22,7 +22,7 @@
       "outputs" : [
 
       ],
-      "source" : "## What just happened\n\nA real read of a real repository — your output shows whatever branch\nthis checkout is on right now.\n\n- **`Retrieve … from the <git: \"..\">`** is a REQUEST action against\n  the `<git>` system object. Bare `<git>` means the *current working\n  directory* — but a notebook session runs in `Learning\/`, one level\n  below the repository root, so we point at it explicitly with a path\n  qualifier: `<git: \"..\">`. Any path works:\n  `<git: \"\/srv\/menu-repo\">`.\n- **The result name selects the read.** `<status>`, `<log>`, and\n  `<branch>` are the three recognized reads — ask for `<state>` and\n  the runtime tells you it cannot retrieve it. (Want a different\n  variable name? Qualifier-as-name works:\n  `Retrieve the <gate-check: status> from the <git: \"..\">.`)\n- The status record carries `branch` (a string), `clean` (boolean —\n  `true` when nothing is modified, staged, or untracked), and `files`\n  (a list of per-file entries, each with `path` and `status`)."
+      "source" : "## What just happened\n\nA real read of a real repository — your output shows whatever branch\nthis checkout is on right now.\n\n- **`Retrieve … from the <git: menu-repo>`** is a REQUEST action\n  against the `<git>` system object. Bare `<git>` finds the repository\n  enclosing the notebook's folder, the way the `git` CLI does; a\n  qualifier names one explicitly — a literal path such as `<git: \"..\">` or\n  `<git: \"\/srv\/menu-repo\">`, or a variable holding one. Here\n  `menu-repo` comes from the `MENU_REPO` environment variable and falls\n  back to `..`, the repository this course lives in. A copy of the\n  course that sits outside any repository — the one SOLARO's welcome\n  screen installs into Documents, say — has nothing at `..`: set\n  `MENU_REPO`, or edit the default, to point at any repository you have.\n- **The result name selects the read.** `<status>`, `<log>`, and\n  `<branch>` are the three recognized reads — ask for `<state>` and\n  the runtime tells you it cannot retrieve it. (Want a different\n  variable name? Qualifier-as-name works:\n  `Retrieve the <gate-check: status> from the <git: menu-repo>.`)\n- The status record carries `branch` (a string), `clean` (boolean —\n  `true` when nothing is modified, staged, or untracked), and `files`\n  (a list of per-file entries, each with `path` and `status`)."
     },
     {
       "id" : "nb22-c04",
@@ -38,7 +38,7 @@
       "outputs" : [
 
       ],
-      "source" : "Retrieve the <log> from the <git: \"..\">.\nCompute the <recent-count: length> from <log>.\nLog \"Recent commits: ${recent-count}\" to the <console>.\nExtract the <head-commit: first> from the <log>.\nExtract the <head-short> from the <head-commit: short>.\nExtract the <head-message> from the <head-commit: message>.\nLog \"HEAD: ${head-short} ${head-message}\" to the <console>."
+      "source" : "Retrieve the <log> from the <git: menu-repo>.\nCompute the <recent-count: length> from <log>.\nLog \"Recent commits: ${recent-count}\" to the <console>.\nExtract the <head-commit: first> from the <log>.\nExtract the <head-short> from the <head-commit: short>.\nExtract the <head-message> from the <head-commit: message>.\nLog \"HEAD: ${head-short} ${head-message}\" to the <console>."
     },
     {
       "id" : "nb22-c06",
@@ -46,7 +46,7 @@
       "outputs" : [
 
       ],
-      "source" : "Retrieve the <branch> from the <git: \"..\">.\nLog \"Current branch: ${branch}\" to the <console>.\nExtract the <pending-files> from the <status: files>.\nCompute the <pending-count: length> from <pending-files>.\nLog \"Working-tree changes: ${pending-count}\" to the <console>."
+      "source" : "Retrieve the <branch> from the <git: menu-repo>.\nLog \"Current branch: ${branch}\" to the <console>.\nExtract the <pending-files> from the <status: files>.\nCompute the <pending-count: length> from <pending-files>.\nLog \"Working-tree changes: ${pending-count}\" to the <console>."
     },
     {
       "id" : "nb22-c07",
@@ -110,7 +110,7 @@
       "outputs" : [
 
       ],
-      "source" : "Retrieve the <gate-check: status> from the <git: \"..\">.\nExtract the <gate-clean> from the <gate-check: clean>.\nLog \"Tree is clean - ready to tag ${release-tag}.\" to the <console> when <gate-clean> == true.\nLog \"Uncommitted changes - finish and commit before tagging.\" to the <console> when <gate-clean> == false."
+      "source" : "Retrieve the <gate-check: status> from the <git: menu-repo>.\nExtract the <gate-clean> from the <gate-check: clean>.\nLog \"Tree is clean - ready to tag ${release-tag}.\" to the <console> when <gate-clean> == true.\nLog \"Uncommitted changes - finish and commit before tagging.\" to the <console> when <gate-clean> == false."
     },
     {
       "id" : "nb22-c15",

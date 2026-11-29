@@ -101,6 +101,49 @@ struct ReplKernelClientTests {
         kernel.shutdown()
     }
 
+    // MARK: - The notebook's folder as the session default (GitLab #918)
+
+    @Test("The kernel is launched with ARO_BASE_DIR set to the notebook's folder")
+    func kernelEnvironmentCarriesTheBaseDirectory() {
+        let env = ReplKernelClient.kernelEnvironment(
+            inheriting: ["PATH": "/usr/bin"], baseDirectory: "/repo/Learning")
+        #expect(env["ARO_BASE_DIR"] == "/repo/Learning")
+        #expect(env["ARO_METRICS_SOCKET"] == "1")
+        #expect(env["PATH"] == "/usr/bin")
+
+        // No folder known: nothing is invented, and an inherited value —
+        // somebody launching SOLARO with one — is left as it was.
+        let bare = ReplKernelClient.kernelEnvironment(
+            inheriting: ["ARO_BASE_DIR": "/elsewhere"], baseDirectory: nil)
+        #expect(bare["ARO_BASE_DIR"] == "/elsewhere")
+    }
+
+    @Test("A cell sent without baseDir still resolves relative paths in the notebook's folder")
+    @MainActor
+    func sessionDefaultIsTheNotebooksFolder() async throws {
+        guard Self.builtAro != nil else { return }
+        let project = try makeScratchProject()
+        defer { try? FileManager.default.removeItem(at: project.rootPath) }
+        let folder = project.rootPath.appendingPathComponent("Learning")
+        try FileManager.default.createDirectory(
+            at: folder, withIntermediateDirectories: true)
+
+        // Output a handler writes after its cell finished has no `baseDir`
+        // in force; this is the same situation, reached directly.
+        let kernel = ReplKernelClient(baseDirectory: folder.path)
+        await kernel.ensureStarted(project: project)
+        let outcome = await kernel.execute(
+            code: #"Write "x" to the <file: "written.txt">."#
+        ) { _, _ in }
+        kernel.shutdown()
+
+        #expect(outcome.status == "ok", "\(outcome.errorValue ?? "")")
+        #expect(FileManager.default.fileExists(
+            atPath: folder.appendingPathComponent("written.txt").path))
+        #expect(!FileManager.default.fileExists(
+            atPath: project.rootPath.appendingPathComponent("written.txt").path))
+    }
+
     // MARK: - Lifecycle against a scripted fake kernel
     //
     // These tests need no built `aro`: they drive the client with a
