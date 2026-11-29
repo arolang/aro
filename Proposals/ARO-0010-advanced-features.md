@@ -37,26 +37,26 @@ The `<Execute>` action executes shell commands on the host system, returning str
 
 ```aro
 (* Preferred syntax: command in object specifier *)
-Execute the <result> for the <command: "uptime">.
+Execute the <uptime> for the <command: "uptime">.
 
 (* Command with arguments *)
-Execute the <result> for the <command: "ls"> with "-la".
+Execute the <listing> for the <command: "ls"> with "-la".
 
 (* Command with multiple arguments *)
-Execute the <result> for the <command: "ls"> with ["-l", "-a", "-h"].
+Execute the <long-listing> for the <command: "ls"> with ["-l", "-a", "-h"].
 
 (* Legacy syntax: full command in with clause *)
-Execute the <result> with "ls -la".
+Execute the <legacy-listing> with "ls -la".
 
 (* Execute with options *)
-Execute the <result> with {
+Execute the <install> with {
     command: "npm install",
     workingDirectory: "/app",
     timeout: 60000
 }.
 
 (* Argument vector with options: shell-free, no timeout *)
-Execute the <result> for the <command: "python3"> with {
+Execute the <training> for the <command: "python3"> with {
     args: ["train.py", "--name", "two words"],
     timeout: 0,
     workingDirectory: "./forge",
