@@ -1012,6 +1012,44 @@ consumes them. There is no observable difference at the language
 level — laziness is an implementation strategy, not a programming
 model the user has to think about.
 
+### 7.5 Circular Event Chains
+
+The checker builds a graph from each handled event to the events its handler
+publishes — with `Emit` *or* `Deliver`, since `Deliver` is the same delivery,
+awaited — and looks for cycles (GitLab #948):
+
+```
+  Round Handler ──Emit <Round> when <next> < 5──┐
+       ▲                                        │
+       └────────────────────────────────────────┘
+          guarded link: warning, the loop can end
+
+  Alpha Handler ──Emit <Beta>──▶ Beta Handler ──Deliver <Alpha>──┐
+       ▲                                                         │
+       └─────────────────────────────────────────────────────────┘
+          every link unconditional: error, the loop cannot end
+```
+
+| Cycle | Diagnostic |
+|-------|------------|
+| Every link published unconditionally | **error** — `Circular event chain detected` |
+| At least one link published only under a `when` condition | **warning** — the condition is all that ends it |
+| A handler in the cycle declares `Handler<dedupe:…>` (§3.6) | none — dedupe ends it |
+
+A link is *guarded* when a `when` decides whether the publishing statement
+runs: a guard on the statement itself (`Emit a <Round: event> with … when
+<next> < 5.`) or an enclosing `when { … }` block. If a handler publishes the
+same event twice, once guarded and once not, the link is unguarded. Loop
+bodies and match arms are not guards — a `for each` over a non-empty list
+publishes every time.
+
+Unguarded cycles are found first, over the unconditional links alone, so a
+bounded cycle sharing a handler with an unbounded one cannot hide it.
+
+The checker does not try to prove the condition becomes false; a round loop
+whose counter never moves is still only a warning. That is the reason it is a
+warning rather than silence.
+
 ---
 
 ## 8. Handler Guard vs State Observer

@@ -99,9 +99,9 @@ Be cautious of circular chains where A triggers B triggers A. This creates an in
 > ```
 > error: Circular event chain detected: Alpha -> Beta -> Alpha
 >   hint: Event handlers form an infinite loop that will exhaust resources
->   hint: Consider breaking the chain by using different event types or adding termination conditions
+>   hint: Break the chain with a different event type, guard the Emit/Deliver with a 'when' condition that ends it, or declare Handler<dedupe:field>
 > ```
-> This static analysis catches cycles before your code runs, preventing runtime infinite loops.
+> This static analysis catches cycles before your code runs, preventing runtime infinite loops. `Deliver` closes a cycle exactly as `Emit` does. A cycle with a link published only under a `when` condition — a round loop that stops after five rounds — can end, so it is reported as a warning rather than an error; the compiler cannot prove the condition ever becomes false, so make sure it does.
 ---
 
 ## 13.8 Error Handling in Events
