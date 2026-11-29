@@ -1976,7 +1976,7 @@ public final class Parser {
     /// - OpenAPI schema: User, Order, etc.
     private func parseQualifiedNoun() throws -> QualifiedNoun {
         let startToken = peek()
-        let base = try parseCompoundIdentifier()
+        let base = try parseCompoundIdentifier(inReference: true)
         var typeAnnotation: String? = nil
         var isLiteralQualifier = false
 
@@ -2225,7 +2225,20 @@ public final class Parser {
     }
 
     /// Parses: identifier { "-" identifier }
-    private func parseCompoundIdentifier() throws -> String {
+    ///
+    /// `inReference` is set only for the name directly inside `<…>`
+    /// (`parseQualifiedNoun`). There, and only there, a segment may be an
+    /// unsigned integer when the name goes on after it — `<step-2>`,
+    /// `<step-2: result>`, `<step-1-of-3>` — so a feature set named
+    /// `(step-2: Demo)` (GitLab #952) can also be *referred to* (GitLab #954).
+    /// The lexer hands that `2` over as an integer, because after a name a
+    /// `-` is the binary operator; that is what keeps `<a>-2` and `<a> - 2`
+    /// subtractions, and they are untouched here because their `-` follows
+    /// the closing `>`, outside the reference. Inside the brackets nothing
+    /// arithmetic can happen — the name is followed by `:` or `>` — so the
+    /// integer can only be the rest of the name. Bare names (object keys,
+    /// `where` fields, loop variables) keep the old rule.
+    private func parseCompoundIdentifier(inReference: Bool = false) throws -> String {
         // A reserved word is a word again inside a hyphenated name.
         //
         // The segments were each required to be a plain identifier, so any
@@ -2246,10 +2259,29 @@ public final class Parser {
         while check(.hyphen) {
             advance()
             result += "-"
+            if inReference, isNumericNameSegment() {
+                result += advance().lexeme
+                continue
+            }
             result += try parseNameSegment(isFirst: false, message: "identifier after '-'").lexeme
         }
 
         return result
+    }
+
+    /// Whether the current token is an unsigned integer that continues a
+    /// name inside `<…>`: followed by the `>` that closes the reference, the
+    /// `:` that opens its qualifier, or another `-` segment (GitLab #954).
+    private func isNumericNameSegment() -> Bool {
+        guard case .intLiteral = peek().kind,
+              peek().lexeme.first?.isNumber == true,
+              let next = peekAt(1)?.kind else { return false }
+        switch next {
+        case .rightAngle, .greaterThan, .colon, .hyphen:
+            return true
+        default:
+            return false
+        }
     }
 
     /// One segment of a possibly-hyphenated name.

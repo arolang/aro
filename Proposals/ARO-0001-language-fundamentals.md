@@ -335,6 +335,16 @@ number — after a word, `-` is the binary operator, which is what keeps
 `<a>-2` a subtraction in a statement — and the header joins it back, since
 nothing but the rest of the name can follow a hyphen there (GitLab #952).
 
+A name chosen in a header has to be nameable everywhere else, so the same rule
+holds for the name directly inside a reference's angle brackets: in `<step-2>`,
+`<step-2: result>` and `<step-1-of-3>`, an unsigned integer after a hyphen,
+followed by `>`, `:` or another hyphen, is part of the name. A test can
+therefore write `When the <x> from the <step-2>.` (GitLab #954). Nothing
+arithmetic can happen inside the brackets, so this takes nothing away:
+`<a>-2`, `<a> - 2` and `<step-2>-2` are subtractions, because their `-` comes
+after the closing `>`. Bare names outside brackets — object keys, `where`
+fields, loop variables — keep the stricter rule.
+
 This matters beyond convenience, because a header that fails to parse takes its
 whole feature set with it — an application whose entry point is spelled
 `(Application-Start: Env Require)` was reported as having no entry point at all
