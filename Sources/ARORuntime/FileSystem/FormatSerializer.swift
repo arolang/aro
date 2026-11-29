@@ -158,6 +158,12 @@ public struct FormatSerializer: Sendable {
 
     private enum NumberKind { case boolean, integer, floating }
 
+    /// Whether an `NSNumber` holds a floating-point value, by the same
+    /// `objCType` reading the JSON writer uses (GitLab #908).
+    static func isFloatingPoint(_ number: NSNumber) -> Bool {
+        numberKind(of: number) == .floating
+    }
+
     /// Which of the three JSON number-ish shapes an `NSNumber` holds.
     ///
     /// `objCType` is the portable answer: `CFBooleanGetTypeID` exists only

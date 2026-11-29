@@ -16,9 +16,10 @@
 
    The round loop is a cycle of events. `Start Round` is `dedupe:number`,
    so each round number starts once and the loop ends when no new number
-   is requested. (`aro check`'s cycle analysis reads only `Emit`; with
-   `Emit` it accepts this cycle because of the `dedupe:` and would refuse
-   one bounded only by the `when` guard in `Close Round`.)
+   is requested. (`aro check` analyses `Deliver` cycles as it does `Emit`
+   ones; it accepts this one because of the `dedupe:`, and one bounded
+   only by the `when` guard in `Close Round` would be a warning rather
+   than an error, GitLab #948.)
    ============================================================ *)
 
 (Start Round: RoundRequested Handler<dedupe:number>) {

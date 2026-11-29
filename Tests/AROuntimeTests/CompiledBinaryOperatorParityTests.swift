@@ -171,4 +171,76 @@ struct CompiledBinaryOperatorParityTests {
         #expect(evaluateBinaryOp(op: "is not", left: "a", right: "b") as? Bool == true)
         #expect(evaluateBinaryOp(op: "is not", left: "a", right: "a") as? Bool == false)
     }
+
+    // MARK: - String repetition (GitLab #911)
+
+    /// Evaluates `Compute the <r> from <source>.` through the interpreter.
+    private func interpreted(_ source: String) async throws -> any Sendable {
+        let program = try Parser.parse("""
+        (Test: Test) {
+            Compute the <r> from \(source).
+            Return an <OK: status> with <r>.
+        }
+        """)
+        let statement = try #require(program.featureSets[0].statements[0] as? AROStatement)
+        let expression = try #require(statement.valueSource.asExpression)
+        return try await ExpressionEvaluator().evaluate(
+            expression, context: RuntimeContext(featureSetName: "Test"))
+    }
+
+    @Test("String repetition with an Int count agrees in both modes")
+    func stringRepetitionWithIntCount() async throws {
+        let cases: [(String, any Sendable, any Sendable, String)] = [
+            (#""ab" * 3"#, "ab", 3, "ababab"),
+            (#"3 * "ab""#, 3, "ab", "ababab"),
+            // Numeric text is still text when the count is an Int.
+            (#""2.40" * 3"#, "2.40", 3, "2.402.402.40"),
+            (#""x" * 0"#, "x", 0, ""),
+            (#""x" * -2"#, "x", -2, ""),
+        ]
+        for (source, left, right, expected) in cases {
+            let run = try await interpreted(source)
+            let build = evaluateBinaryOp(op: "*", left: left, right: right)
+            #expect(run as? String == expected, "aro run: \(source) gave \(run)")
+            #expect(build as? String == expected, "aro build: \(source) gave \(build)")
+        }
+    }
+
+    /// The interpreter used to truncate a Double count and repeat
+    /// (`"2.40" * 3.0` → `"2.402.402.40"`); the compiled path multiplied it
+    /// (`7.2`). Both now report the statement. The compiled site cannot throw
+    /// — it exits with the message — so the shared verdict both sites read is
+    /// what is asserted for it; `evaluateBinaryOp` would end the test process.
+    @Test("String repetition with a non-Int count is a type mismatch in both modes")
+    func stringRepetitionWithNonIntCount() async throws {
+        let amount = try #require(AROCurrency(decimalString: "3.00"))
+        let badCounts: [(String, any Sendable, any Sendable)] = [
+            (#""2.40" * 3.0"#, "2.40", 3.0),
+            (#"3.0 * "x""#, 3.0, "x"),
+            (#""x" * true"#, "x", true),
+            ("", "x", amount),
+        ]
+        for (source, left, right) in badCounts {
+            guard case .mismatch(let message)? =
+                    ExpressionEvaluator.stringRepetition(left, right) else {
+                Issue.record("\(left) * \(right) is not reported as a mismatch")
+                continue
+            }
+            #expect(message.contains("whole-number count"))
+            guard !source.isEmpty else { continue }
+            await #expect(throws: ExpressionError.self, "aro run: \(source)") {
+                _ = try await interpreted(source)
+            }
+        }
+    }
+
+    @Test("Two numeric strings are not repetition; they multiply in both modes")
+    func twoStringsStayArithmetic() async throws {
+        #expect(ExpressionEvaluator.stringRepetition("2", "3") == nil)
+        #expect(ExpressionEvaluator.stringRepetition(2, 3) == nil)
+        let run = try await interpreted(#""2" * "3""#)
+        let build = evaluateBinaryOp(op: "*", left: "2", right: "3")
+        #expect(run as? Double == 6.0)
+        #expect(build as? Double == 6.0)
+    }
 }

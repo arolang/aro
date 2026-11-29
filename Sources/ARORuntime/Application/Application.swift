@@ -873,9 +873,10 @@ public final class Application: @unchecked Sendable {
 
         let bodyData: Data?
         // try? is acceptable: a failure here means the handler produced a
-        // value JSONSerialization refuses — a non-finite Double, in practice.
-        // The status-only body below is the pre-existing answer to that, kept
-        // so a single bad field cannot take down the route.
+        // value JSONSerialization refuses. (A non-finite Double used to be
+        // that value; it is spelled `null` now, GitLab #908.) The status-only
+        // body below is the pre-existing answer, kept so a single bad field
+        // cannot take down the route.
         //
         // `jsonBody` also picks the writer: a payload carrying an exact
         // `Currency` amount is written by ARO's own (GitLab #906). That

@@ -39,12 +39,28 @@ public struct EventAnalyzer {
         let cycles = analyzer.detectCycles(in: featureSets)
 
         for cycle in cycles {
+            // A cycle with a `when`-guarded link can end (GitLab #948): a
+            // round loop that stops after N rounds is a deliberate design,
+            // and rejecting it left `Handler<dedupe:…>` as the only way out.
+            // It is still worth a look, because the guard is the only thing
+            // between it and an endless chain.
+            if cycle.isGuarded {
+                diagnostics.warning(
+                    "Circular event chain, bounded only by a 'when' condition: \(cycle.description)",
+                    at: cycle.location,
+                    hints: [
+                        "The chain repeats until the guarded Emit/Deliver stops firing",
+                        "Make sure the condition becomes false, or declare Handler<dedupe:field>"
+                    ]
+                )
+                continue
+            }
             diagnostics.error(
                 "Circular event chain detected: \(cycle.description)",
                 at: cycle.location,
                 hints: [
                     "Event handlers form an infinite loop that will exhaust resources",
-                    "Consider breaking the chain by using different event types or adding termination conditions"
+                    "Break the chain with a different event type, guard the Emit/Deliver with a 'when' condition that ends it, or declare Handler<dedupe:field>"
                 ]
             )
         }

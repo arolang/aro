@@ -301,9 +301,9 @@ The ARO compiler performs static analysis on your event handlers to detect poten
 ```
 error: Circular event chain detected: Alpha -> Beta -> Alpha
   hint: Event handlers form an infinite loop that will exhaust resources
-  hint: Consider breaking the chain by using different event types or adding termination conditions
+  hint: Break the chain with a different event type, guard the Emit/Deliver with a 'when' condition that ends it, or declare Handler<dedupe:field>
 ```
-This check examines all Emit statements, including those inside Match statements and ForEach loops, treating any potential emission path as part of the event flow graph.
+This check examines every Emit and Deliver statement, including those inside Match statements and ForEach loops, treating any potential emission path as part of the event flow graph. A cycle in which some link is published only under a `when` condition — on the statement or around it in a `when` block — can terminate, and is reported as a warning instead of an error.
 **Breaking Cycles**: If you need handlers to communicate back and forth, consider these approaches:
 - Use a termination condition based on data in the event payload
 - Design a linear workflow where each step moves forward, not backward

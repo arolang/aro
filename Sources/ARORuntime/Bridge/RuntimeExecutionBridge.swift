@@ -1265,7 +1265,7 @@ func evaluateBinaryOp(
     // and `*` keeps string repetition ahead of it exactly as the interpreter
     // does.
     if ExpressionEvaluator.wantsExact(mode.interpreterMode, left, right),
-       !(op == "*" && (left is String || right is String)),
+       !(op == "*" && ExpressionEvaluator.stringRepetition(left, right) != nil),
        ["+", "-", "*", "/", "%"].contains(op) {
         return exactBinaryOp(op: op, left: left, right: right)
     }
@@ -1299,12 +1299,13 @@ func evaluateBinaryOp(
         return 0
 
     case "*":
-        // String repetition: "x" * n or n * "x"
-        if let str = left as? String, let count = right as? Int {
-            return String(repeating: str, count: max(0, count))
-        }
-        if let str = right as? String, let count = left as? Int {
-            return String(repeating: str, count: max(0, count))
+        // String repetition: "x" * n or n * "x". The same rule the
+        // interpreter reads, so a non-Int count is reported here too rather
+        // than falling through to the numeric product (GitLab #911).
+        switch ExpressionEvaluator.stringRepetition(left, right) {
+        case .repeated(let text): return text
+        case .mismatch(let message): aroCompiledFailure("Type mismatch: \(message)")
+        case nil: break
         }
         if keepsInt, let li = left as? Int, let ri = right as? Int {
             return checkedInt(li.multipliedReportingOverflow(by: ri), li, "*", ri)

@@ -18,10 +18,20 @@ public struct EventCycle: Sendable, Equatable {
     /// Location of the first handler in the cycle (for error reporting)
     public let location: SourceLocation?
 
-    public init(events: [String], featureSets: [String], location: SourceLocation?) {
+    /// Whether some link of the cycle is emitted only under a `when`
+    /// condition (GitLab #948). Such a cycle can stop — a round loop that
+    /// ends after N rounds is the usual shape — so it is a warning rather
+    /// than an error. An unguarded cycle cannot stop and stays an error.
+    public let isGuarded: Bool
+
+    public init(
+        events: [String], featureSets: [String], location: SourceLocation?,
+        isGuarded: Bool = false
+    ) {
         self.events = events
         self.featureSets = featureSets
         self.location = location
+        self.isGuarded = isGuarded
     }
 
     /// Returns a human-readable description of the cycle
@@ -37,6 +47,9 @@ struct HandlerInfo {
     let featureSetName: String
     let handledEventType: String
     let emittedEventTypes: Set<String>
+    /// The subset of `emittedEventTypes` whose every emission is guarded by
+    /// a `when` condition (GitLab #948).
+    let guardedEventTypes: Set<String>
     let location: SourceLocation
 }
 
@@ -58,9 +71,33 @@ public final class EventChainAnalyzer: Sendable {
     /// Resolved event-flow graph plus the side-maps cycle
     /// detection (and other analyses) need.
     public struct EventGraph: Sendable {
+        /// Every edge: handled event → event its handler emits or delivers.
         public let graph: [String: Set<String>]
+        /// The edges every one of whose emissions sits under a `when`
+        /// condition, so the handler may not take them (GitLab #948). A
+        /// subset of `graph`.
+        public let guardedEdges: [String: Set<String>]
         public let handlerLocations: [String: SourceLocation]
         public let eventToHandler: [String: String]
+
+        public init(
+            graph: [String: Set<String>],
+            guardedEdges: [String: Set<String>] = [:],
+            handlerLocations: [String: SourceLocation],
+            eventToHandler: [String: String]
+        ) {
+            self.graph = graph
+            self.guardedEdges = guardedEdges
+            self.handlerLocations = handlerLocations
+            self.eventToHandler = eventToHandler
+        }
+
+        /// The edges taken whatever the conditions say.
+        var unguardedGraph: [String: Set<String>] {
+            graph.reduce(into: [:]) { result, entry in
+                result[entry.key] = entry.value.subtracting(guardedEdges[entry.key] ?? [])
+            }
+        }
     }
 
     /// Build the event-flow graph from a set of analyzed feature
@@ -74,6 +111,10 @@ public final class EventChainAnalyzer: Sendable {
         let handlers = extractHandlers(from: featureSets)
 
         var graph: [String: Set<String>] = [:]
+        // Edges seen at least once without a guard. Several handlers may
+        // handle one event; an edge is guarded only if no handler takes it
+        // unconditionally.
+        var unguarded: [String: Set<String>] = [:]
         var handlerLocations: [String: SourceLocation] = [:]
         var eventToHandler: [String: String] = [:]
 
@@ -84,11 +125,21 @@ public final class EventChainAnalyzer: Sendable {
 
             for emitted in handler.emittedEventTypes {
                 graph[handled, default: []].insert(emitted)
+                if !handler.guardedEventTypes.contains(emitted) {
+                    unguarded[handled, default: []].insert(emitted)
+                }
             }
+        }
+
+        var guardedEdges: [String: Set<String>] = [:]
+        for (from, targets) in graph {
+            let guarded = targets.subtracting(unguarded[from] ?? [])
+            if !guarded.isEmpty { guardedEdges[from] = guarded }
         }
 
         return EventGraph(
             graph: graph,
+            guardedEdges: guardedEdges,
             handlerLocations: handlerLocations,
             eventToHandler: eventToHandler
         )
@@ -103,12 +154,41 @@ public final class EventChainAnalyzer: Sendable {
     /// Detects circular event chains using a previously-built
     /// graph. Use when running multiple analyses over the same
     /// feature-set input.
+    ///
+    /// Two passes (GitLab #948). The first runs over the edges taken
+    /// unconditionally, and every cycle it finds is unguarded — an error. The
+    /// second runs over every edge and keeps only the cycles that use at
+    /// least one guarded edge, reported as guarded. One pass would let a
+    /// guarded cycle hide an unguarded one: the DFS reports one cycle per
+    /// back edge, and the one it happens to find first through a shared
+    /// node could be the bounded one.
     public func detectCycles(in graph: EventGraph) -> [EventCycle] {
-        detectCyclesInGraph(
+        let unguarded = detectCyclesInGraph(
+            graph.unguardedGraph,
+            handlerLocations: graph.handlerLocations,
+            eventToHandler: graph.eventToHandler,
+            isGuarded: false
+        )
+        guard !graph.guardedEdges.isEmpty else { return unguarded }
+
+        let reported = Set(unguarded.map { Self.canonical($0.events) })
+        let guarded = detectCyclesInGraph(
             graph.graph,
             handlerLocations: graph.handlerLocations,
-            eventToHandler: graph.eventToHandler
-        )
+            eventToHandler: graph.eventToHandler,
+            isGuarded: true
+        ).filter { cycle in
+            !reported.contains(Self.canonical(cycle.events))
+                && zip(cycle.events, cycle.events.dropFirst()).contains { from, to in
+                    graph.guardedEdges[from]?.contains(to) == true
+                }
+        }
+        return unguarded + guarded
+    }
+
+    /// One spelling per cycle, whichever node the DFS entered it from.
+    private static func canonical(_ events: [String]) -> String {
+        events.dropLast().sorted().joined(separator: ",")
     }
 
     // MARK: - Handler Extraction
@@ -125,13 +205,14 @@ public final class EventChainAnalyzer: Sendable {
                 continue
             }
 
-            // Find all emit statements in this handler
-            let emittedEvents = findEmittedEvents(in: featureSet.statements)
+            // Find all Emit / Deliver statements in this handler
+            let emissions = findEmittedEvents(in: featureSet.statements)
 
             handlers.append(HandlerInfo(
                 featureSetName: featureSet.name,
                 handledEventType: eventType,
-                emittedEventTypes: emittedEvents,
+                emittedEventTypes: emissions.all,
+                guardedEventTypes: emissions.guardedOnly,
                 location: featureSet.span.start
             ))
         }
@@ -180,18 +261,49 @@ public final class EventChainAnalyzer: Sendable {
     /// the cycle it closed was not reported, and the handler it fed looked
     /// unreachable.
     ///
+    /// GitLab #948: `Deliver` publishes the same event as `Emit` and only
+    /// waits for the handlers, so it closes a cycle exactly as `Emit` does.
+    /// It used to be invisible here, so a cycle the checker rejected with
+    /// `Emit` was accepted when written with `Deliver`.
+    ///
+    /// An emission is *guarded* when a `when` condition decides whether it
+    /// runs: a guard on the statement itself, or an enclosing `when { … }`
+    /// block. Loop bodies, match arms and pipelines are not counted — a
+    /// `for each` over a non-empty list emits unconditionally.
+    ///
     /// - Parameter statements: The statements to search
-    /// - Returns: Set of event type names that are emitted
-    private func findEmittedEvents(in statements: [Statement]) -> Set<String> {
-        var events: Set<String> = []
+    /// - Returns: Every event type emitted or delivered, and the subset whose
+    ///   every emission is guarded
+    private func findEmittedEvents(
+        in statements: [Statement]
+    ) -> (all: Set<String>, guardedOnly: Set<String>) {
+        // Statements inside a `when { … }` block, by source offset. The walk
+        // is the shared one; this only records which of its statements a
+        // block encloses.
+        var insideWhenBlock: Set<Int> = []
+        for case let block as WhenStatement in AROStatementWalk.flattenAll(statements) {
+            for inner in AROStatementWalk.flatten(block.body) {
+                insideWhenBlock.insert(inner.span.start.offset)
+            }
+        }
+
+        var all: Set<String> = []
+        var unguarded: Set<String> = []
         for statement in AROStatementWalk.flatten(statements)
-        where statement.action.verb.lowercased() == "emit" {
+        where Self.publishingVerbs.contains(statement.action.verb.lowercased()) {
             // The event type is in the result's base
             // (e.g., "UserCreated" from <UserCreated: event>).
-            events.insert(statement.result.base)
+            let event = statement.result.base
+            all.insert(event)
+            let guarded = statement.statementGuard.isPresent
+                || insideWhenBlock.contains(statement.span.start.offset)
+            if !guarded { unguarded.insert(event) }
         }
-        return events
+        return (all, all.subtracting(unguarded))
     }
+
+    /// The verbs that hand a domain event to its handlers.
+    static let publishingVerbs: Set<String> = ["emit", "deliver"]
 
     // MARK: - Cycle Detection
 
@@ -206,7 +318,8 @@ public final class EventChainAnalyzer: Sendable {
     private func detectCyclesInGraph(
         _ graph: [String: Set<String>],
         handlerLocations: [String: SourceLocation],
-        eventToHandler: [String: String]
+        eventToHandler: [String: String],
+        isGuarded: Bool
     ) -> [EventCycle] {
         var colors: [String: Color] = [:]
         var path: [String] = []
@@ -224,7 +337,7 @@ public final class EventChainAnalyzer: Sendable {
                         let cycleEvents = Array(path[startIndex...]) + [neighbor]
 
                         // Create a canonical representation to detect duplicates
-                        let canonical = cycleEvents.dropLast().sorted().joined(separator: ",")
+                        let canonical = Self.canonical(cycleEvents)
                         if !foundCycles.contains(canonical) {
                             foundCycles.insert(canonical)
 
@@ -237,7 +350,8 @@ public final class EventChainAnalyzer: Sendable {
                             cycles.append(EventCycle(
                                 events: cycleEvents,
                                 featureSets: featureSetNames,
-                                location: location
+                                location: location,
+                                isGuarded: isGuarded
                             ))
                         }
                     }

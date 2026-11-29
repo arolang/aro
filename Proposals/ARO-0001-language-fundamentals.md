@@ -335,6 +335,16 @@ number — after a word, `-` is the binary operator, which is what keeps
 `<a>-2` a subtraction in a statement — and the header joins it back, since
 nothing but the rest of the name can follow a hyphen there (GitLab #952).
 
+A name chosen in a header has to be nameable everywhere else, so the same rule
+holds for the name directly inside a reference's angle brackets: in `<step-2>`,
+`<step-2: result>` and `<step-1-of-3>`, an unsigned integer after a hyphen,
+followed by `>`, `:` or another hyphen, is part of the name. A test can
+therefore write `When the <x> from the <step-2>.` (GitLab #954). Nothing
+arithmetic can happen inside the brackets, so this takes nothing away:
+`<a>-2`, `<a> - 2` and `<step-2>-2` are subtractions, because their `-` comes
+after the closing `>`. Bare names outside brackets — object keys, `where`
+fields, loop variables — keep the stricter rule.
+
 This matters beyond convenience, because a header that fails to parse takes its
 whole feature set with it — an application whose entry point is spelled
 `(Application-Start: Env Require)` was reported as having no entry point at all
@@ -585,9 +595,22 @@ arithmetic_op = "+" | "-" | "*" | "/" | "%" ;
 |----------|-------------|
 | `+` | Addition |
 | `-` | Subtraction |
-| `*` | Multiplication |
+| `*` | Multiplication; repetition when one operand is a String |
 | `/` | Division |
 | `%` | Modulo |
+
+`+` is arithmetic only; text is joined with `++`.
+
+**String repetition.** `*` with exactly one String operand repeats it:
+`"●" * 7` and `7 * "●"` are both `"●●●●●●●"`, and a count of zero or less is
+the empty string. The count must be an **Integer**. Any other count — a Float,
+an exact amount, a Boolean — is a type mismatch, reported for the statement in
+both `aro run` and `aro build`; it is never truncated to a count and never
+multiplied as a number (GitLab #911). A String and a Float are an odd pair to
+write on purpose: they usually arrive by accident, as a count read out of JSON,
+and either guess would be wrong silently. Convert the count first
+(`Transform the <times: int> from the <count>.`). Two String operands are not
+repetition; numeric text multiplies as a number, as it does for `-` and `/`.
 
 ### Comparison Operators
 

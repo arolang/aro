@@ -333,10 +333,9 @@ struct CurrencyNumberFormatTests {
     /// read as a number everywhere except `*`.
     ///
     /// `*` with a String operand is repetition, and that precedence sits
-    /// *around* the arithmetic rather than in it. The two modes already
-    /// disagree about it for a non-Int count (the interpreter truncates the
-    /// count and repeats; the compiled path multiplies), which predates this
-    /// change and is left alone. `Examples/CurrencyAmounts` is what holds the
+    /// *around* the arithmetic rather than in it; a non-Int count is a type
+    /// mismatch in both modes (GitLab #911, covered by
+    /// `CompiledBinaryOperatorParityTests`). `Examples/CurrencyAmounts` is what holds the
     /// two modes to the same output for whole statements, under the dual-mode
     /// integration runner.
     @Test("`aro run` and `aro build` agree on every exact operator")
