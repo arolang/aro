@@ -60,6 +60,22 @@ struct ReplCellOutput: Codable, Equatable, Sendable {
     var errorValue: String?
     var traceback: [String]?
 
+    /// Where a stream came from when it was not the cell's own output.
+    ///
+    /// `"background"` marks what a handler printed while no cell was
+    /// executing — a `File Event Handler` woken by a file dropped into a
+    /// watched folder (GitLab #917). The kernel sends that output with no
+    /// cell id (ARO-0091 §Output with no cell); the notebook shows it under
+    /// the active cell, and this field is how it stays distinguishable from
+    /// what that cell printed itself. Absent for everything else, so older
+    /// files decode unchanged and an older SOLARO renders it as plain
+    /// stdout.
+    var origin: String?
+
+    static let backgroundOrigin = "background"
+
+    var isBackground: Bool { origin == Self.backgroundOrigin }
+
     /// Stream name of the notice that closes a capped cell (GitLab #531).
     ///
     /// A reserved name rather than a new `Kind`: `kind` is a raw-value enum
@@ -78,8 +94,10 @@ struct ReplCellOutput: Codable, Equatable, Sendable {
         kind == .stream && streamName == Self.truncationStreamName
     }
 
-    static func stream(name: String, text: String) -> ReplCellOutput {
-        ReplCellOutput(kind: .stream, streamName: name, text: text)
+    static func stream(name: String, text: String,
+                       origin: String? = nil) -> ReplCellOutput {
+        ReplCellOutput(kind: .stream, streamName: name, text: text,
+                       origin: origin)
     }
 
     static func truncationNotice(_ text: String) -> ReplCellOutput {

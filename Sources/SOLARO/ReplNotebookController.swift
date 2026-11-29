@@ -81,8 +81,30 @@ final class ReplNotebookController {
 
     /// Cell currently executing on the kernel.
     private(set) var runningCellID: String?
+    /// The cell this session ran most recently — the active cell once
+    /// nothing is running, and where background output lands (GitLab #917).
+    private(set) var lastRunCellID: String?
     /// Cells waiting behind it, in run order.
     private(set) var queuedCellIDs: [String] = []
+
+    /// Queued cells the user ran by themselves, which may therefore ask a
+    /// question (GitLab #912). Run All, Run All Above and Run Cell and
+    /// Below never add here: nobody is watching one particular cell, and
+    /// Jupyter's "Run All" sends `allow_stdin: false` for the same reason.
+    private(set) var interactiveCellIDs: Set<String> = []
+
+    /// A question the running cell is waiting on — `Prompt`, `Select`,
+    /// `Ask` (GitLab #912). The cell shows a field for it.
+    struct PendingInput: Equatable {
+        var cellID: String
+        var prompt: String
+        var password: Bool
+        /// Distinct per question, so the view builds a fresh field — text
+        /// typed for one prompt never carries into the next.
+        var serial: Int
+    }
+    private(set) var pendingInput: PendingInput?
+    private var inputSerial = 0
 
     /// Kernel-info popover payload; refreshed after each run.
     private(set) var kernelInfo: ReplKernelClient.KernelInfo?
@@ -117,9 +139,15 @@ final class ReplNotebookController {
          saveDebounce: Duration = .milliseconds(800)) {
         self.url = url
         self.project = project
-        self.kernel = kernel ?? ReplKernelClient()
+        // One kernel per notebook, so the notebook's folder can be the
+        // session's base directory for its whole life (GitLab #918).
+        self.kernel = kernel ?? ReplKernelClient(
+            baseDirectory: url.deletingLastPathComponent().path)
         self.saveDebounce = saveDebounce
         load()
+        self.kernel.onBackgroundStream = { [weak self] name, text in
+            self?.appendBackgroundStream(name: name, text: text)
+        }
     }
 
     // MARK: - Document
@@ -342,6 +370,7 @@ final class ReplNotebookController {
         // that came back does not silently re-enter the queue.
         let live = Set(cells.map(\.id))
         queuedCellIDs.removeAll { !live.contains($0) }
+        interactiveCellIDs.formIntersection(queuedCellIDs)
         scheduleSave()
     }
 
@@ -383,6 +412,7 @@ final class ReplNotebookController {
         guard let idx = cellIndex(of: id) else { return }
         structural("Delete Cell") {
             queuedCellIDs.removeAll { $0 == id }
+            interactiveCellIDs.remove(id)
             cells.remove(at: idx)
             editingMarkdownIDs.remove(id)
             if cells.isEmpty {
@@ -510,7 +540,7 @@ final class ReplNotebookController {
             editingMarkdownIDs.remove(id)
             return
         }
-        enqueue([id])
+        enqueue([id], interactive: true)
     }
 
     /// ⇧⏎ — run, then select (creating if needed) the next cell.
@@ -553,9 +583,10 @@ final class ReplNotebookController {
         editingMarkdownIDs.removeAll()
     }
 
-    private func enqueue(_ ids: [String]) {
+    private func enqueue(_ ids: [String], interactive: Bool = false) {
         for id in ids where !queuedCellIDs.contains(id) && runningCellID != id {
             queuedCellIDs.append(id)
+            if interactive { interactiveCellIDs.insert(id) }
         }
         pumpQueue()
     }
@@ -574,21 +605,30 @@ final class ReplNotebookController {
             let id = queuedCellIDs.removeFirst()
             guard let idx = cellIndex(of: id) else { continue }
             runningCellID = id
+            lastRunCellID = id
             cells[idx].outputs = []
             cells[idx].durationMs = nil
             streamBudgets[id] = NotebookStreamBudget()
 
             let source = cells[idx].source
+            let interactive = interactiveCellIDs.remove(id) != nil
             let outcome = await kernel.execute(
                 code: source,
                 cellID: id,
                 // The notebook's own folder, not the project root the kernel
                 // was launched in — a cell's relative paths mean what they
                 // mean to someone reading the file (GitLab #915).
-                baseDir: url.deletingLastPathComponent().path
+                baseDir: url.deletingLastPathComponent().path,
+                allowStdin: interactive,
+                onInput: { [weak self] request in
+                    self?.showInput(request, for: id)
+                }
             ) { [weak self] name, text in
                 self?.appendStream(name: name, text: text, to: id)
             }
+            // Whatever was asked is over: answered, refused, timed out, or
+            // the kernel died with the question open.
+            if pendingInput?.cellID == id { pendingInput = nil }
             applyOutcome(outcome, to: id)
             runningCellID = nil
 
@@ -596,6 +636,7 @@ final class ReplNotebookController {
                 // The rest of the queue can't produce anything
                 // meaningful against a dead session — drop it.
                 queuedCellIDs.removeAll()
+                interactiveCellIDs.removeAll()
                 break
             }
         }
@@ -616,7 +657,79 @@ final class ReplNotebookController {
     /// a cell that was truncated once starts the next run with a full budget.
     private var streamBudgets: [String: NotebookStreamBudget] = [:]
 
-    private func appendStream(name: String, text: String, to id: String) {
+    // MARK: - Interactive input (GitLab #912)
+
+    private func showInput(_ request: ReplKernelClient.InputRequest,
+                           for id: String) {
+        inputSerial += 1
+        pendingInput = PendingInput(cellID: id, prompt: request.prompt,
+                                    password: request.password,
+                                    serial: inputSerial)
+        // The field takes the keyboard: command mode's single-key
+        // shortcuts would otherwise eat what the user types.
+        commandMode = false
+        scrollTarget = id
+    }
+
+    /// Send the answer, and record the exchange in the cell's output the
+    /// way a terminal would show it — the prompt, then what was typed. A
+    /// masked answer is not echoed.
+    func submitInput(_ value: String) {
+        guard let pending = pendingInput else { return }
+        pendingInput = nil
+        let echoed = pending.password ? "" : value
+        appendStream(name: "stdout", text: pending.prompt + echoed + "\n",
+                     to: pending.cellID)
+        kernel.answerInput(value)
+    }
+
+    /// Refuse the question. The statement fails at once with the reason,
+    /// instead of waiting out `ARO_INPUT_TIMEOUT_SECONDS`.
+    func cancelInput() {
+        guard pendingInput != nil else { return }
+        pendingInput = nil
+        kernel.declineInput()
+    }
+
+    // MARK: - Background output (GitLab #917)
+
+    /// The cell background output is shown under: the one executing, else
+    /// the one this session ran last, else the selected code cell.
+    ///
+    /// The kernel sends a handler's output with no cell id when nothing is
+    /// executing, because no cell produced it (ARO-0091 §Output with no
+    /// cell). It still has to appear somewhere the reader is looking, and
+    /// the notebook's active cell is that place — the convention Jupyter
+    /// follows for output from threads a cell started. In the common case
+    /// the last cell run is the one that started the watcher, or the one
+    /// whose write woke it. The output is marked as background, so it is
+    /// never mistaken for what that cell printed itself.
+    var backgroundTargetCellID: String? {
+        if let runningCellID, cellIndex(of: runningCellID) != nil {
+            return runningCellID
+        }
+        if let lastRunCellID, cellIndex(of: lastRunCellID) != nil {
+            return lastRunCellID
+        }
+        if let selectedCellID, let idx = cellIndex(of: selectedCellID),
+           cells[idx].kind == .code {
+            return selectedCellID
+        }
+        return nil
+    }
+
+    func appendBackgroundStream(name: String, text: String) {
+        guard let target = backgroundTargetCellID else { return }
+        appendStream(name: name, text: text, to: target,
+                     origin: ReplCellOutput.backgroundOrigin)
+        // A finished cell is not saved again by the run loop, so the
+        // output would exist only on screen. Mid-run, the loop's own save
+        // at the end covers it.
+        if runningCellID == nil { scheduleSave() }
+    }
+
+    private func appendStream(name: String, text: String, to id: String,
+                              origin: String? = nil) {
         guard let idx = cellIndex(of: id) else { return }
 
         // Bound what one run may accumulate. Without this, a loop that logs
@@ -635,11 +748,13 @@ final class ReplNotebookController {
             if let last = cells[idx].outputs.indices.last,
                cells[idx].outputs[last].kind == .stream,
                !cells[idx].outputs[last].isTruncationNotice,
-               cells[idx].outputs[last].streamName == name {
+               cells[idx].outputs[last].streamName == name,
+               cells[idx].outputs[last].origin == origin {
                 cells[idx].outputs[last].text =
                     (cells[idx].outputs[last].text ?? "") + admitted
             } else {
-                cells[idx].outputs.append(.stream(name: name, text: admitted))
+                cells[idx].outputs.append(
+                    .stream(name: name, text: admitted, origin: origin))
             }
         }
 
@@ -677,13 +792,26 @@ final class ReplNotebookController {
 
     /// Stop the running cell by killing the session — the honest
     /// interrupt (ARO-0091 §Interrupt). Queued cells are dropped.
+    ///
+    /// A cell waiting on a question is the exception: it is parked on the
+    /// answer rather than wedged in the runtime, so refusing the question
+    /// ends it — the statement fails with the reason, and the session and
+    /// its variables survive (GitLab #912).
     func interrupt() {
         queuedCellIDs.removeAll()
+        interactiveCellIDs.removeAll()
+        if pendingInput != nil {
+            cancelInput()
+            return
+        }
         kernel.interrupt(reason: ReplKernelClient.interruptReason)
     }
 
     func restartKernel() {
         queuedCellIDs.removeAll()
+        interactiveCellIDs.removeAll()
+        pendingInput = nil
+        lastRunCellID = nil
         Task { [weak self] in
             guard let self else { return }
             await self.kernel.restart(project: self.project)
@@ -693,6 +821,8 @@ final class ReplNotebookController {
 
     func restartAndRunAll() {
         queuedCellIDs.removeAll()
+        interactiveCellIDs.removeAll()
+        pendingInput = nil
         Task { [weak self] in
             guard let self else { return }
             await self.kernel.restart(project: self.project)

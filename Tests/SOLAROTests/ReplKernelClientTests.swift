@@ -101,6 +101,250 @@ struct ReplKernelClientTests {
         kernel.shutdown()
     }
 
+    // MARK: - The notebook's folder as the session default (GitLab #918)
+
+    @Test("The kernel is launched with ARO_BASE_DIR set to the notebook's folder")
+    func kernelEnvironmentCarriesTheBaseDirectory() {
+        let env = ReplKernelClient.kernelEnvironment(
+            inheriting: ["PATH": "/usr/bin"], baseDirectory: "/repo/Learning")
+        #expect(env["ARO_BASE_DIR"] == "/repo/Learning")
+        #expect(env["ARO_METRICS_SOCKET"] == "1")
+        #expect(env["PATH"] == "/usr/bin")
+
+        // No folder known: nothing is invented, and an inherited value —
+        // somebody launching SOLARO with one — is left as it was.
+        let bare = ReplKernelClient.kernelEnvironment(
+            inheriting: ["ARO_BASE_DIR": "/elsewhere"], baseDirectory: nil)
+        #expect(bare["ARO_BASE_DIR"] == "/elsewhere")
+    }
+
+    @Test("A cell sent without baseDir still resolves relative paths in the notebook's folder")
+    @MainActor
+    func sessionDefaultIsTheNotebooksFolder() async throws {
+        guard Self.builtAro != nil else { return }
+        let project = try makeScratchProject()
+        defer { try? FileManager.default.removeItem(at: project.rootPath) }
+        let folder = project.rootPath.appendingPathComponent("Learning")
+        try FileManager.default.createDirectory(
+            at: folder, withIntermediateDirectories: true)
+
+        // Output a handler writes after its cell finished has no `baseDir`
+        // in force; this is the same situation, reached directly.
+        let kernel = ReplKernelClient(baseDirectory: folder.path)
+        await kernel.ensureStarted(project: project)
+        let outcome = await kernel.execute(
+            code: #"Write "x" to the <file: "written.txt">."#
+        ) { _, _ in }
+        kernel.shutdown()
+
+        #expect(outcome.status == "ok", "\(outcome.errorValue ?? "")")
+        #expect(FileManager.default.fileExists(
+            atPath: folder.appendingPathComponent("written.txt").path))
+        #expect(!FileManager.default.fileExists(
+            atPath: project.rootPath.appendingPathComponent("written.txt").path))
+    }
+
+    // MARK: - Interactive input (GitLab #912)
+
+    /// A kernel that, for every `execute`, asks one question — whether or
+    /// not the request opted in, so the client's refusal path is exercised
+    /// too — and reports what came back: `allowStdin=<flag> reply=<value or
+    /// status>`.
+    private func makeAskingFakeKernel(in project: Project) throws -> String {
+        let path = project.rootPath.appendingPathComponent("asking-kernel.py")
+        try """
+        #!/usr/bin/env python3
+        import json, sys
+        print(json.dumps({"type": "ready", "version": "fake"}), flush=True)
+        for line in sys.stdin:
+            req = json.loads(line)
+            if req.get("type") != "execute":
+                continue
+            rid = req["id"]
+            print(json.dumps({"type": "input_request", "id": rid,
+                              "prompt": "Name: ", "password": True}), flush=True)
+            reply = json.loads(sys.stdin.readline())
+            answer = reply.get("value", "status=" + str(reply.get("status")))
+            text = "allowStdin=%s reply=%s\\n" % (req.get("allowStdin", False), answer)
+            print(json.dumps({"type": "stream", "id": rid, "name": "stdout",
+                              "text": text}), flush=True)
+            print(json.dumps({"type": "result", "id": rid, "status": "ok"}), flush=True)
+        """.write(to: path, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: path.path)
+        return path.path
+    }
+
+    @Test("allowStdin is sent with a sink; the question arrives and the answer goes back")
+    @MainActor
+    func inputRequestRoundTrip() async throws {
+        let project = try makeScratchProject()
+        defer { try? FileManager.default.removeItem(at: project.rootPath) }
+        let kernel = ReplKernelClient()
+        kernel.aroBinaryOverride = try makeAskingFakeKernel(in: project)
+        await kernel.ensureStarted(project: project)
+        defer { kernel.shutdown() }
+
+        var asked: [ReplKernelClient.InputRequest] = []
+        var streamed = ""
+        let outcome = await kernel.execute(
+            code: "Prompt the <name>.", allowStdin: true,
+            onInput: { request in
+                asked.append(request)
+                #expect(kernel.openInputRequestID == request.requestID)
+                kernel.answerInput("Ada")
+            }
+        ) { _, text in streamed += text }
+
+        #expect(outcome.status == "ok")
+        #expect(asked.count == 1)
+        #expect(asked.first?.prompt == "Name: ")
+        #expect(asked.first?.password == true)
+        #expect(streamed == "allowStdin=True reply=Ada\n")
+        #expect(kernel.openInputRequestID == nil)
+    }
+
+    @Test("Without the opt-in, a question is refused at once — no hang")
+    @MainActor
+    func inputRequestWithoutOptInIsRefused() async throws {
+        let project = try makeScratchProject()
+        defer { try? FileManager.default.removeItem(at: project.rootPath) }
+        let kernel = ReplKernelClient()
+        kernel.aroBinaryOverride = try makeAskingFakeKernel(in: project)
+        await kernel.ensureStarted(project: project)
+        defer { kernel.shutdown() }
+
+        var streamed = ""
+        _ = await kernel.execute(code: "Prompt the <name>.") { _, text in
+            streamed += text
+        }
+        #expect(streamed == "allowStdin=False reply=status=error\n")
+    }
+
+    @Test("declineInput answers status error")
+    @MainActor
+    func declineSendsError() async throws {
+        let project = try makeScratchProject()
+        defer { try? FileManager.default.removeItem(at: project.rootPath) }
+        let kernel = ReplKernelClient()
+        kernel.aroBinaryOverride = try makeAskingFakeKernel(in: project)
+        await kernel.ensureStarted(project: project)
+        defer { kernel.shutdown() }
+
+        var streamed = ""
+        _ = await kernel.execute(
+            code: "Prompt the <name>.", allowStdin: true,
+            onInput: { _ in #expect(kernel.declineInput()) }
+        ) { _, text in streamed += text }
+        #expect(streamed == "allowStdin=True reply=status=error\n")
+        #expect(kernel.declineInput() == false, "nothing is open any more")
+    }
+
+    @Test("A real Prompt in a notebook cell is answered through the protocol")
+    @MainActor
+    func realPromptIsAnswered() async throws {
+        guard Self.builtAro != nil else { return }
+        let project = try makeScratchProject()
+        defer { try? FileManager.default.removeItem(at: project.rootPath) }
+        let kernel = ReplKernelClient()
+        await kernel.ensureStarted(project: project)
+        defer { kernel.shutdown() }
+
+        var prompts: [String] = []
+        var streamed = ""
+        let outcome = await kernel.execute(
+            code: """
+            Prompt the <name> with "Your name: ".
+            Log "Hello, ${name}" to the <console>.
+            """,
+            allowStdin: true,
+            onInput: { request in
+                prompts.append(request.prompt)
+                kernel.answerInput("Ada")
+            }
+        ) { _, text in streamed += text }
+
+        #expect(outcome.status == "ok", "\(outcome.errorValue ?? "")")
+        #expect(prompts.count == 1, "\(prompts)")
+        #expect(streamed.contains("Hello, Ada"), "\(streamed)")
+    }
+
+    // MARK: - Background output (GitLab #917)
+
+    @Test("A stream with no id and origin background reaches onBackgroundStream")
+    @MainActor
+    func backgroundStreamIsDelivered() async throws {
+        let project = try makeScratchProject()
+        defer { try? FileManager.default.removeItem(at: project.rootPath) }
+        let path = project.rootPath.appendingPathComponent("bg-kernel.sh")
+        try """
+        #!/bin/sh
+        printf '{"type":"ready","version":"fake"}\\n'
+        sleep 0.2
+        printf '{"type":"stream","origin":"background","name":"stdout","text":"HANDLER saw a.txt\\\\n"}\\n'
+        while :; do sleep 1; done
+        """.write(to: path, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: path.path)
+
+        let kernel = ReplKernelClient()
+        kernel.aroBinaryOverride = path.path
+        var received: [(String, String)] = []
+        kernel.onBackgroundStream = { name, text in received.append((name, text)) }
+        await kernel.ensureStarted(project: project)
+        let pid = kernel.pid
+        defer { reap(pid) }
+
+        let deadline = ContinuousClock.now + .seconds(3)
+        while received.isEmpty, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(received.count == 1)
+        #expect(received.first?.0 == "stdout")
+        #expect(received.first?.1 == "HANDLER saw a.txt\n")
+        kernel.interrupt(reason: "test over")
+    }
+
+    @Test("A File Event Handler's Log, fired between cells, reaches the notebook")
+    @MainActor
+    func fileHandlerLogArrivesInTheBackground() async throws {
+        guard Self.builtAro != nil else { return }
+        let project = try makeScratchProject()
+        defer { try? FileManager.default.removeItem(at: project.rootPath) }
+        let watched = project.rootPath.appendingPathComponent("inbox")
+        try FileManager.default.createDirectory(
+            at: watched, withIntermediateDirectories: true)
+
+        let kernel = ReplKernelClient(baseDirectory: project.rootPath.path)
+        var background = ""
+        kernel.onBackgroundStream = { _, text in background += text }
+        await kernel.ensureStarted(project: project)
+        defer { kernel.shutdown() }
+
+        let defined = await kernel.execute(code: """
+            (Report Drop: File Event Handler) {
+                Extract the <path> from the <event: path>.
+                Log "HANDLER saw ${path}" to the <console>.
+                Return an <OK: status> for the <event>.
+            }
+            """, cellID: "c1") { _, _ in }
+        #expect(defined.status == "ok")
+        let started = await kernel.execute(
+            code: #"Start the <file-monitor> with "\#(watched.path)"."#,
+            cellID: "c2") { _, _ in }
+        #expect(started.status == "ok", "\(started.errorValue ?? "")")
+
+        // Nothing is executing now: the drop is the outside world's.
+        try await Task.sleep(for: .milliseconds(500))
+        try "x".write(to: watched.appendingPathComponent("drop.txt"),
+                      atomically: true, encoding: .utf8)
+        let deadline = ContinuousClock.now + .seconds(8)
+        while !background.contains("drop.txt"), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(background.contains("HANDLER saw"), "background: \(background)")
+    }
+
     // MARK: - Lifecycle against a scripted fake kernel
     //
     // These tests need no built `aro`: they drive the client with a

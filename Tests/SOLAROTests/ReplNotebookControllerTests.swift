@@ -25,6 +25,13 @@ final class FakeKernel: ReplKernelDriving {
 
     var state: ReplKernelClient.State = .ready
     var serverVersion: String? = "0.0.0-test"
+    var onBackgroundStream: (@MainActor (String, String) -> Void)?
+
+    /// Deliver a background stream the way the client does when the
+    /// kernel sends one with no id (GitLab #917).
+    func emitBackground(_ name: String, _ text: String) {
+        onBackgroundStream?(name, text)
+    }
 
     /// Cell sources handed to `execute`, in order.
     private(set) var executed: [String] = []
@@ -67,14 +74,63 @@ final class FakeKernel: ReplKernelDriving {
     /// cell's relative paths mean what they mean on disk (GitLab #915).
     var executedBaseDirs: [String?] = []
 
+    /// `allowStdin` the notebook sent with each execution (GitLab #912).
+    var executedAllowStdin: [Bool] = []
+    /// When set, an execution whose source matches asks this question
+    /// (if it was allowed to) and waits for the answer.
+    var questionFor: (String) -> ReplKernelClient.InputRequest? = { _ in nil }
+    /// Answers received — the value, or nil for a refusal.
+    private(set) var answers: [String?] = []
+    private var answerGate: CheckedContinuation<String?, Never>?
+
+    func answerInput(_ value: String) {
+        answers.append(value)
+        answerGate?.resume(returning: value)
+        answerGate = nil
+    }
+
+    @discardableResult
+    func declineInput() -> Bool {
+        guard let gate = answerGate else { return false }
+        answers.append(nil)
+        gate.resume(returning: nil)
+        answerGate = nil
+        return true
+    }
+
     func execute(code: String,
                  cellID: String?,
                  baseDir: String?,
+                 allowStdin: Bool,
+                 onInput: (@MainActor (ReplKernelClient.InputRequest) -> Void)?,
                  onStream: @escaping @MainActor (String, String) -> Void)
         async -> ReplKernelClient.ExecOutcome {
         executed.append(code)
         executedBaseDirs.append(baseDir)
         executedCellIDs.append(cellID)
+        executedAllowStdin.append(allowStdin)
+        if let question = questionFor(code) {
+            guard allowStdin, let onInput else {
+                // What the server does without the opt-in.
+                return ReplKernelClient.ExecOutcome(
+                    status: "error", errorName: "AROError",
+                    errorValue: "Interactive input is not available in this cell",
+                    executionCount: 1)
+            }
+            let answer = await withCheckedContinuation {
+                (c: CheckedContinuation<String?, Never>) in
+                answerGate = c
+                onInput(question)
+            }
+            guard let answer else {
+                return ReplKernelClient.ExecOutcome(
+                    status: "error", errorName: "AROError",
+                    errorValue: "the client answered the input_request with an error",
+                    executionCount: 1)
+            }
+            onStream("stdout", "Hello, \(answer)\n")
+            return ReplKernelClient.ExecOutcome(status: "ok", executionCount: 1)
+        }
         if holdFirstExecution {
             holdFirstExecution = false
             await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
@@ -197,6 +253,201 @@ struct ReplNotebookControllerTests {
 
         #expect(kernel.executedBaseDirs == [folder.path],
                 "sent \(kernel.executedBaseDirs), project root is \(root.path)")
+    }
+
+    // MARK: - Interactive input (GitLab #912)
+
+    @Test("A cell run by itself may ask; Run All, Run All Above and Run Cell and Below may not")
+    func onlyAnInteractiveRunAllowsStdin() async throws {
+        let (nb, kernel, _) = try makeNotebook(["one", "two"])
+        nb.runCell(nb.cells[0].id)
+        await drain(nb)
+        nb.runAll()
+        await drain(nb)
+        nb.runAllAbove(nb.cells[1].id)
+        await drain(nb)
+        nb.runCellAndBelow(nb.cells[0].id)
+        await drain(nb)
+        nb.runCellAndAdvance(nb.cells[0].id)
+        await drain(nb)
+        #expect(kernel.executedAllowStdin == [true, false, false, false, false, false, true])
+    }
+
+    @Test("A question opens a field on the running cell; Return sends it and echoes the prompt")
+    func answeringAQuestion() async throws {
+        let kernel = FakeKernel()
+        kernel.questionFor = { _ in ReplKernelClient.InputRequest(
+            requestID: 1, prompt: "Your name: ", password: false) }
+        let (nb, _, _) = try makeNotebook(["Prompt the <name>."], kernel: kernel)
+        let id = nb.cells[0].id
+        nb.commandMode = true
+        nb.runCell(id)
+        await spin()
+
+        #expect(nb.pendingInput?.cellID == id)
+        #expect(nb.pendingInput?.prompt == "Your name: ")
+        #expect(nb.pendingInput?.password == false)
+        #expect(nb.commandMode == false, "the field must get the keyboard")
+
+        nb.submitInput("Ada")
+        await drain(nb)
+        #expect(kernel.answers == ["Ada"])
+        #expect(nb.pendingInput == nil)
+        let text = nb.cells[0].outputs.compactMap(\.text).joined()
+        #expect(text.contains("Your name: Ada"))
+        #expect(text.contains("Hello, Ada"))
+    }
+
+    @Test("A masked answer is sent but not echoed")
+    func passwordIsNotEchoed() async throws {
+        let kernel = FakeKernel()
+        kernel.questionFor = { _ in ReplKernelClient.InputRequest(
+            requestID: 1, prompt: "Token: ", password: true) }
+        let (nb, _, _) = try makeNotebook(["Prompt the <token>."], kernel: kernel)
+        nb.runCell(nb.cells[0].id)
+        await spin()
+        #expect(nb.pendingInput?.password == true)
+
+        nb.submitInput("s3cret")
+        await drain(nb)
+        #expect(kernel.answers == ["s3cret"])
+        // The first line is the echo; what follows is the (fake) program's
+        // own output, which is its business.
+        let echoed = nb.cells[0].outputs.first?.text ?? ""
+        #expect(echoed.hasPrefix("Token: \n"), "\(echoed)")
+    }
+
+    @Test("Cancel refuses the question and the cell fails at once")
+    func cancelRefuses() async throws {
+        let kernel = FakeKernel()
+        kernel.questionFor = { _ in ReplKernelClient.InputRequest(
+            requestID: 1, prompt: "? ", password: false) }
+        let (nb, _, _) = try makeNotebook(["Prompt the <x>."], kernel: kernel)
+        nb.runCell(nb.cells[0].id)
+        await spin()
+        nb.cancelInput()
+        await drain(nb)
+        #expect(kernel.answers == [nil])
+        #expect(nb.pendingInput == nil)
+        #expect(nb.cells[0].outputs.last?.kind == .error)
+        #expect(kernel.interruptCount == 0)
+    }
+
+    @Test("Interrupting a cell that waits on a question refuses it instead of killing the session")
+    func interruptWhileAsking() async throws {
+        let kernel = FakeKernel()
+        kernel.questionFor = { src in src == "ask" ? ReplKernelClient.InputRequest(
+            requestID: 1, prompt: "? ", password: false) : nil }
+        let (nb, _, _) = try makeNotebook(["ask", "after"], kernel: kernel)
+        nb.runCell(nb.cells[0].id)
+        nb.runCell(nb.cells[1].id)
+        await spin()
+        #expect(nb.pendingInput != nil)
+
+        nb.interrupt()
+        await drain(nb)
+        #expect(kernel.answers == [nil])
+        #expect(kernel.interruptCount == 0, "the session survives")
+        #expect(kernel.executed == ["ask"], "the queue behind it is dropped")
+    }
+
+    @Test("Interrupting with no question open still kills the kernel")
+    func interruptWithoutQuestionKills() async throws {
+        let kernel = FakeKernel()
+        kernel.holdFirstExecution = true
+        let (nb, _, _) = try makeNotebook(["busy"], kernel: kernel)
+        nb.runCell(nb.cells[0].id)
+        await spin()
+        nb.interrupt()
+        #expect(kernel.interruptCount == 1)
+        kernel.release()
+        await drain(nb)
+    }
+
+    @Test("Run All never shows a field — the question is refused by the server")
+    func runAllGetsTheRefusal() async throws {
+        let kernel = FakeKernel()
+        kernel.questionFor = { _ in ReplKernelClient.InputRequest(
+            requestID: 1, prompt: "? ", password: false) }
+        let (nb, _, _) = try makeNotebook(["Prompt the <x>."], kernel: kernel)
+        nb.runAll()
+        await drain(nb)
+        #expect(nb.pendingInput == nil)
+        #expect(kernel.answers.isEmpty)
+        #expect(nb.cells[0].outputs.last?.kind == .error)
+    }
+
+    // MARK: - Background output (GitLab #917)
+
+    @Test("Background output lands under the cell that ran last, marked as background")
+    func backgroundOutputGoesToTheLastRunCell() async throws {
+        let (nb, kernel, url) = try makeNotebook(["start watcher", "other"])
+        let first = nb.cells[0].id
+        let second = nb.cells[1].id
+        nb.runCell(first)
+        await drain(nb)
+        nb.selectedCellID = second   // selection alone is not "running"
+
+        kernel.emitBackground("stdout", "HANDLER saw a.txt\n")
+        kernel.emitBackground("stdout", "HANDLER saw b.txt\n")
+
+        let outputs = nb.cells[0].outputs
+        #expect(outputs.count == 1, "\(outputs)")
+        #expect(outputs.first?.isBackground == true)
+        #expect(outputs.first?.text == "HANDLER saw a.txt\nHANDLER saw b.txt\n")
+        #expect(nb.cells[1].outputs.isEmpty)
+        #expect(nb.lastRunCellID == first)
+
+        // And it reaches the file — a finished cell is not saved again by
+        // the run loop.
+        try await Task.sleep(for: .milliseconds(150))
+        let saved = try ReplNotebookDocument.load(from: url)
+        #expect(saved.cells[0].outputs.first?.origin == "background")
+    }
+
+    @Test("While a cell runs, background output goes to the running cell")
+    func backgroundOutputGoesToTheRunningCell() async throws {
+        let kernel = FakeKernel()
+        kernel.holdFirstExecution = true
+        let (nb, _, _) = try makeNotebook(["running"], kernel: kernel)
+        let id = nb.cells[0].id
+        nb.runCell(id)
+        await spin()
+        #expect(nb.runningCellID == id)
+
+        kernel.emitBackground("stderr", "late warning\n")
+        #expect(nb.cells[0].outputs.last?.isBackground == true)
+        #expect(nb.cells[0].outputs.last?.streamName == "stderr")
+
+        kernel.release()
+        await drain(nb)
+    }
+
+    @Test("A cell's own output and background output do not coalesce")
+    func backgroundDoesNotMergeWithTheCellsOwnStream() async throws {
+        let kernel = FakeKernel()
+        kernel.streams = [("stdout", "own line\n")]
+        let (nb, _, _) = try makeNotebook(["cell"], kernel: kernel)
+        nb.runCell(nb.cells[0].id)
+        await drain(nb)
+        kernel.emitBackground("stdout", "handler line\n")
+
+        let streams = nb.cells[0].outputs.filter { $0.kind == .stream }
+        #expect(streams.count == 2)
+        #expect(streams[0].isBackground == false)
+        #expect(streams[1].isBackground == true)
+    }
+
+    @Test("Before any cell ran, background output goes to the selected code cell")
+    func backgroundFallsBackToTheSelection() throws {
+        let (nb, kernel, _) = try makeNotebook(["prose", "code"], markdownAt: [0])
+        nb.selectedCellID = nb.cells[0].id
+        kernel.emitBackground("stdout", "dropped\n")   // markdown: nowhere to go
+        #expect(nb.cells.allSatisfy { $0.outputs.isEmpty })
+
+        nb.selectedCellID = nb.cells[1].id
+        kernel.emitBackground("stdout", "shown\n")
+        #expect(nb.cells[1].outputs.first?.text == "shown\n")
     }
 
     @Test("Enqueuing the same cell twice runs it once")

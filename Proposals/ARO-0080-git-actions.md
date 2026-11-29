@@ -22,6 +22,22 @@ The `<git>` system object represents a Git repository.
   `Not a Git repository: <cwd>`.
 * **String qualifier** — explicit path: `<git: "/path/to/repo">`. An explicit
   path (including `<git: ".">`) is opened as given — no upward discovery.
+* **Variable qualifier** — a qualifier that names a bound variable is that
+  variable's value, so the repository can come from data:
+
+  ```aro
+  Extract the <menu-repo> from the <env: MENU_REPO> default "..".
+  Retrieve the <status> from the <git: menu-repo>.
+  ```
+
+  Every Git verb reads the qualifier this way, `Retrieve` included.
+
+"The current working directory" above is the program's base directory
+(`AROWorkingDirectory`): a relative path — `".."`, `"sub/repo"` — and the start
+of discovery are both taken against it. Under `aro run` that is the process's
+working directory; a notebook cell uses the notebook's own folder (ARO-0091
+§`baseDir` and §`ARO_BASE_DIR`), so `<git: "..">` in `Learning/` is the
+repository above it, not whatever sits above the project root.
 
 ```
 +-------------------+

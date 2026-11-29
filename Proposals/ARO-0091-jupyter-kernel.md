@@ -83,9 +83,38 @@ So the directory travels per request. The server applies it for that cell and
 restores the previous default afterwards, which also means a front-end may run
 cells from notebooks in different folders against one session.
 
-Absent means the session's own default: the project directory for
-`aro repl <dir>`, otherwise the process's working directory. A client that does
-not know where its cell came from therefore behaves exactly as before.
+Absent means the session's own default: `ARO_BASE_DIR` from the kernel's
+environment when it is set, otherwise the process's working directory. A client
+that does not know where its cell came from therefore behaves exactly as before.
+
+**`ARO_BASE_DIR` — the session's default.** `baseDir` covers a cell while it
+runs, and is restored when the cell ends. Two things fall outside that window:
+output a handler produces *after* its cell finished — a `File Event Handler`
+writing `./processed/…` when a file lands, minutes later — and a kernel binary
+older than the field, which ignores it. A front-end that runs one kernel per
+notebook closes both by launching the kernel with the notebook's folder in its
+environment:
+
+```
+ARO_BASE_DIR=/repo/Learning  aro repl --json      # cwd stays the project root
+```
+
+Every relative path the session resolves when no `baseDir` is in force —
+files, templates, `<git: "..">` — is then taken against that folder. A relative
+value is itself taken against the working directory. Solaro sets it for each
+notebook's kernel and still sends `baseDir` per cell (GitLab #918).
+
+An environment variable rather than a flag, deliberately: an `aro` that predates
+it ignores an unknown variable, where it would refuse an unknown flag and leave
+the notebook with no kernel at all.
+
+Where the cell is resolving against is one question; whether anything is there
+is another. `Learning/22-git-and-devops.repl` reads the repository the course
+lives in, `..` — and a copy of the course installed outside any repository (the
+one Solaro's welcome screen puts in Documents) has none above it, wherever the
+path resolves. That notebook therefore names its repository through a variable,
+`Extract the <menu-repo> from the <env: MENU_REPO> default "..".`, so a reader
+can point it anywhere.
 
 Every request carries an `id`. Every request gets exactly one `result` message
 with the same `id` — `input_reply` excepted, because it is an answer rather than
@@ -360,7 +389,31 @@ unchanged.
 | `aro run`, `aro repl` on a TTY | the terminal, unchanged |
 | `aro kernel` (native) | `input_request` on the stdin channel |
 | `Editor/jupyter-aro` (Python shim) | relayed onto ipykernel's `raw_input` / `getpass` |
-| SOLARO notebooks | not yet — it does not opt in, so a cell gets the explanation (GitLab #912) |
+| SOLARO notebooks | an inline field on the running cell (below) |
+
+**SOLARO** (GitLab #912) sends `"allowStdin": true` only for a cell the user ran
+by itself — the run button, ⇧⏎, ⌥⏎, ⌘⏎. Run All, Run All Above and Run Cell and
+Below send nothing, for the reason Jupyter's "Run All" does: nobody is watching
+one particular cell, so those runs get the explanation rather than a question
+waiting somewhere off screen.
+
+When the cell asks, a field opens under its output — under, because what the
+question is about (a `Select` menu, the `Log` lines before it) is the output:
+
+```
+[3]  Prompt the <name> with "Your name: ".
+     ------------------------------------------------------------
+     ⌨ Your name: [ Ada                         ]  [Send] [Cancel]
+```
+
+- **Return** (or Send) answers it with `input_reply` / `value`. The exchange is
+  recorded in the cell's output as a terminal would show it — the prompt, then
+  the answer.
+- **`password: true`** masks the field, and the answer is not echoed.
+- **Cancel**, Esc in the field, or the cell's **Stop** answer
+  `{"type":"input_reply","status":"error"}`: the statement fails at once with
+  the reason instead of waiting out `ARO_INPUT_TIMEOUT_SECONDS`.
+- `Select` gets the same field, and the answer is the number.
 
 A `KeyPress Handler` stays **undelivered** in a session (see *Handler
 families*), and this is where the line falls: this channel answers a question
@@ -418,9 +471,39 @@ that cell either renders the line under a finished cell or drops it. Neither is
 visible to the user as a mistake, which is what makes it worth a distinct
 message rather than a best guess (GitLab #913).
 
-A front-end should render background output somewhere of its own: a log pane, a
-status area, or appended to the notebook with its origin shown. What it must
-not do is attribute it to a cell.
+The protocol stamps no cell on it; where it is *shown* is the front-end's call,
+and it must be shown somewhere — a watcher whose `Log` appears nowhere reads as a
+watcher that never fired. What a front-end must not do is pass it off as a cell's
+own output: wherever it lands, its origin stays visible.
+
+**Solaro shows it in the notebook's active cell** (GitLab #917):
+
+```
+   background stream arrives
+            |
+            v
+   a cell is executing? ---yes---> that cell
+            | no
+            v
+   a cell ran this session? ---yes---> the cell that ran last
+            | no
+            v
+   the selected cell, if it is a code cell (otherwise nowhere)
+```
+
+The cell that ran last is, in the common case, the one that started the watcher
+or the one whose write woke the handler — and it is where Jupyter puts output
+from threads a cell started, so a reader coming from there finds it where they
+expect. Each such line is stored with `"origin": "background"` in the `.repl`
+output and drawn with a marker, so a saved notebook still says the cell did not
+print it; re-running the cell clears it with the rest of the cell's output. A
+restart forgets the last cell along with the session, which also ended the
+watcher.
+
+```
+[2]  Start the <file-monitor> with "./inbox".
+     ⦿ HANDLER saw ./inbox/harbor.csv          <- background, marked
+```
 
 Output produced *while* a cell is executing still carries that cell's `id`,
 including a handler the cell itself woke — the cell is running, so it is the
@@ -492,6 +575,12 @@ in-process. Both kernels declare signal interrupt: the process is killed
 and replaced, and says so — the session's variables and definitions are
 gone. An honest restart beats a hang or a silent amnesia.
 
+A cell waiting on an `input_request` is not blocked inside the runtime; it is
+parked on the answer. Solaro's Stop therefore refuses the question (`input_reply`
+with `status: "error"`) rather than killing the kernel: the statement fails with
+the reason, the queue behind it is dropped, and the session keeps its variables
+(GitLab #912).
+
 ### Widgets (comms)
 
 The native kernel implements Jupyter's comm protocol — `comm_open` /
@@ -550,9 +639,9 @@ front-end.
   the protocol is request/response; concurrent requests are not supported. An
   open `input_request` is part of its cell's request, so a second request sent
   before the answer is refused rather than queued (see *Interactive input*).
-- **No input widget.** `Select` renders a numbered menu and reads a number;
-  neither front-end offers a real picker, and SOLARO does not opt into input at
-  all yet.
+- **No picker.** `Select` renders a numbered menu and reads a number; no
+  front-end offers a real menu widget — SOLARO's field and Jupyter's input box
+  take the number like any other answer.
 
 ## Completion & inspection
 

@@ -95,3 +95,36 @@ struct WorkingDirectoryTests {
         AROWorkingDirectory.setProcessDefault(nil)
     }
 }
+
+// MARK: - ARO_BASE_DIR (GitLab #918)
+
+/// The environment step of the resolution order. Tested through the pure
+/// half: mutating the process environment here would move the base for
+/// every other suite resolving paths at the same moment.
+@Suite("Working directory from ARO_BASE_DIR")
+struct WorkingDirectoryEnvironmentTests {
+
+    @Test func unsetOrEmptyMeansNoAnswer() {
+        #expect(AROWorkingDirectory.environmentBase(nil, relativeTo: "/cwd") == nil)
+        #expect(AROWorkingDirectory.environmentBase("", relativeTo: "/cwd") == nil)
+    }
+
+    @Test func anAbsoluteValueIsTheBase() {
+        #expect(AROWorkingDirectory.environmentBase(
+            "/repo/Learning", relativeTo: "/repo") == "/repo/Learning")
+    }
+
+    @Test func aRelativeValueIsTakenAgainstTheWorkingDirectory() {
+        // SOLARO launches the kernel in the project root; a relative
+        // `Learning` therefore means the project's Learning folder.
+        #expect(AROWorkingDirectory.environmentBase(
+            "Learning", relativeTo: "/repo") == "/repo/Learning")
+    }
+
+    @Test func aTildeValueExpands() {
+        let resolved = AROWorkingDirectory.environmentBase(
+            "~/notes", relativeTo: "/repo")
+        #expect(resolved?.hasPrefix("~") == false)
+        #expect(resolved?.hasSuffix("/notes") == true)
+    }
+}
