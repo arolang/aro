@@ -233,7 +233,7 @@ public actor AskSession {
         await selected.setContextWindow(contextLength)
         try await selected.start()
         // The seed rides on every request from here on (GitLab #953).
-        self.backend = config.seed.map { SeededBackend(base: selected, seed: $0) as any LMBackend } ?? selected
+        self.backend = SamplingSeed.backend(selected, seededWith: config.seed)
         await budget.setWindow(contextLength)
     }
 
@@ -397,6 +397,7 @@ public actor AskSession {
         let backendName = backend?.name ?? "none"
         return AskRunRecord(
             prompt: prompt, model: config.model, backend: backendName,
+            seed: config.seed,
             systemPrompt: AskPromptIdentity(source: systemPromptSource, sha256: digest,
                                             hash: String(digest.prefix(16))),
             reply: reply, firstAnswer: firstAnswer,
@@ -699,7 +700,7 @@ public actor AskSession {
         var context = try contextStore.load() ?? AskContext(model: config.model)
         context.messages.append(AskMessage(role: "user", content: prompt))
         let tools = await toolScope(for: prompt).attached.map(\.toolDefinition)
-        return LMChatRequest(
+        let request = LMChatRequest(
             model: config.model,
             messages: await requestMessages(from: context.messages),
             tools: tools.isEmpty ? nil : tools,
@@ -708,6 +709,9 @@ public actor AskSession {
             topP: config.topP,
             topK: config.topK
         )
+        // The seed `SeededBackend` would stamp on it (GitLab #953), so the
+        // dump is the request a seeded run actually sends.
+        return SamplingSeed.apply(config.seed, to: request)
     }
 
     // MARK: - Chat loop (post-inference tool-calling middleware)

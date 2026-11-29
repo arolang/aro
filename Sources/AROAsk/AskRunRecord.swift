@@ -117,6 +117,10 @@ public struct AskRunRecord: Codable, Sendable {
     public var prompt: String
     public var model: String
     public var backend: String
+    /// The seed every request of the turn was sampled from (GitLab #953);
+    /// absent when the turn was sampled from the clock. With `prompt`,
+    /// `model`, `backend` and `system_prompt` it is what replays the turn.
+    public var seed: UInt64?
     public var systemPrompt: AskPromptIdentity
     /// The final answer, as `aro ask` would print it.
     public var reply: String?
@@ -147,7 +151,7 @@ public struct AskRunRecord: Codable, Sendable {
     public var error: String?
 
     enum CodingKeys: String, CodingKey {
-        case schema, id, prompt, model, backend, reply, messages, events, telemetry, tally, error
+        case schema, id, prompt, model, backend, seed, reply, messages, events, telemetry, tally, error
         case trajectory, repairs
         case systemPrompt = "system_prompt"
         case firstAnswer = "first_answer"

@@ -140,6 +140,102 @@ struct SamplingSeedTests {
         #expect(backend.modelIdentifier == recorder.modelIdentifier)
     }
 
+    // MARK: - Every path a request travels
+
+    /// A one-shot that generates on the resident server (`--serve`) sends its
+    /// request over a socket; a seed dropped there would sample the server's
+    /// clock while the client believed the run seeded.
+    @Test("The resident wire carries the seed both ways")
+    func residentWireCarriesSeed() throws {
+        var request = LMChatRequest(model: "m", messages: [.init(role: "user", content: "hi")],
+                                    temperature: 0.6)
+        request.seed = 42
+        let line = try JSONEncoder().encode(
+            ResidentWire.Request(chat: request, window: 4096, stream: true))
+        let decoded = try JSONDecoder().decode(ResidentWire.Request.self, from: line)
+        #expect(decoded.seed == 42)
+        #expect(decoded.chatRequest.seed == 42)
+
+        let unseeded = try JSONDecoder().decode(ResidentWire.Request.self, from: JSONEncoder().encode(
+            ResidentWire.Request(chat: LMChatRequest(model: "m", messages: []), window: nil, stream: false)))
+        #expect(unseeded.chatRequest.seed == nil)
+    }
+
+    /// `--dump-request` is how the served request is compared with the trained
+    /// one; it should be the request a seeded run sends, seed included.
+    @Test("The first request carries the session's seed")
+    func firstRequestCarriesSeed() async throws {
+        let dir = try makeScratchDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func first(seed: UInt64?) async throws -> LMChatRequest {
+            let session = AskSession(config: AskSessionConfig(
+                workingDirectory: dir, model: "test/no-such-model", autoApproveAll: true,
+                skipMCP: true, quiet: true, seed: seed))
+            try await session.prepareRegistryOnly()
+            return try await session.firstRequest(for: "write a greeter")
+        }
+        #expect(try await first(seed: 5).seed == 5)
+        #expect(try await first(seed: nil).seed == nil)
+    }
+
+    @Test("A batch line's seed: absent, a seed, or refused")
+    func batchLineSeed() throws {
+        typealias Value = AROAsk.JSONValue
+        #expect(try SamplingSeed.resolve(line: nil) == nil)
+        #expect(try SamplingSeed.resolve(line: Value.null) == nil)
+        #expect(try SamplingSeed.resolve(line: Value.number(0)) == 0)
+        #expect(try SamplingSeed.resolve(line: Value.number(4_294_967_294)) == 4_294_967_294)
+        for bad: Value in [.number(4_294_967_295), .number(-1), .number(1.5), .string("7"), .bool(true)] {
+            #expect(throws: SamplingSeed.InvalidSeed.self) { try SamplingSeed.resolve(line: bad) }
+        }
+    }
+
+    /// A batch hands one loaded backend to every line. A line's own seed must
+    /// replace the batch's, never stack on it or leak into the next line.
+    @Test("Reseeding a backend replaces its seed rather than wrapping it")
+    func reseedingReplaces() async throws {
+        let recorder = RecordingBackend()
+        let batchWide = SamplingSeed.backend(recorder, seededWith: 3)
+        let line = SamplingSeed.backend(batchWide, seededWith: 9)
+        let unseeded = SamplingSeed.backend(batchWide, seededWith: nil)
+        #expect((line as? SeededBackend)?.seed == 9)
+        #expect((line as? SeededBackend)?.base is RecordingBackend)
+        #expect(!(unseeded is SeededBackend))
+
+        _ = try await line.chat(request: LMChatRequest(model: "m", messages: []))
+        _ = try await batchWide.chat(request: LMChatRequest(model: "m", messages: []))
+        _ = try await unseeded.chat(request: LMChatRequest(model: "m", messages: []))
+        #expect(await recorder.requests.map(\.seed) == [9, 3, nil])
+    }
+
+    /// The record is what the forge stores; without the seed it cannot say how
+    /// to replay the turn it holds.
+    @Test("The --json record names the seed it was sampled from, and omits it when unseeded")
+    func recordCarriesSeed() async throws {
+        let dir = try makeScratchDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func record(seed: UInt64?) async throws -> [String: Any] {
+            let session = AskSession(config: AskSessionConfig(
+                workingDirectory: dir, autoApproveAll: true, skipMCP: true, quiet: true, seed: seed))
+            await session.installBackend(ScriptedBackend(["ARO is a DSL."]))
+            let record = await session.askRecorded("what is ARO?")
+            #expect(record.seed == seed)
+            return try #require(try JSONSerialization.jsonObject(
+                with: JSONEncoder().encode(record)) as? [String: Any])
+        }
+        #expect(try await record(seed: 17)["seed"] as? Int == 17)
+        #expect(try await record(seed: nil)["seed"] == nil)
+    }
+
+    @Test("A refused batch line is an error record that echoes its id")
+    func batchLineErrorEchoesID() throws {
+        let data = try JSONEncoder().encode(BatchLineError(error: "seed must be …", id: AROAsk.JSONValue.number(4)))
+        let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(object["error"] as? String == "seed must be …")
+        #expect(object["id"] as? String == "4")
+        #expect(object["schema"] as? Int == 1)
+    }
+
     // MARK: - MLX sampler
 
     #if canImport(MLXLMCommon)
