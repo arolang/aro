@@ -1149,10 +1149,10 @@ Sources/
 │       └── RuntimeExecutionBridge.swift # Expression evaluation for built code
 └── AROCLI/             # CLI (run, compile, check, build commands)
 
-Examples/               # 122 examples organized by category (run `ls Examples/` for full list)
+Examples/               # 123 examples organized by category (run `ls Examples/` for full list)
 │                       #
 │                       # plan.md is the canonical description of an example:
-│                       # 113 of the 122 have one, and it is the prompt the
+│                       # 114 of the 123 have one, and it is the prompt the
 │                       # example was written from. expected.txt is its
 │                       # executable contract, and test.hint tells the
 │                       # integration harness how (or whether) to run it.
@@ -1196,6 +1196,7 @@ Examples/               # 122 examples organized by category (run `ls Examples/`
 │
 │   # File System
 ├── FileWatcher/        # File system monitoring
+├── FileDropOnce/       # One Write, one File Event Handler run, real path (GitLab #914)
 ├── FileOperations/     # File I/O (read, write, copy, move)
 ├── FileMetadata/       # File stats and attributes
 ├── PathOperations/     # basename/dirname/extension/stem/absolute/path-join, chmod, touch (ARO-0036 §9-10)

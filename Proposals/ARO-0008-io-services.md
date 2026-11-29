@@ -1056,7 +1056,83 @@ preposition.
 | `FileDeletedEvent` | File removed | `path` - file path |
 
 Every file event's payload also carries `kind` — `"created"`, `"modified"` or
-`"deleted"` — so one handler can serve all three.
+`"deleted"` — so one handler can serve all three. The payload is the same in
+both execution modes: `{ path, kind }`.
+
+### 5.2a How Many Events a Change Produces
+
+**One `Write` produces exactly one file event, naming the file that was
+written.** Its kind is `created` when the file did not exist before and
+`modified` when it did. A handler subscribed to that kind runs once.
+
+```
+Write the <rows> to the <file: "./drop/harbor.csv">.   (* new file *)
+  -> one event: kind "created",  path ".../drop/harbor.csv"
+
+Write the <rows> to the <file: "./drop/harbor.csv">.   (* again *)
+  -> one event: kind "modified", path ".../drop/harbor.csv"
+```
+
+This is a contract, not an accident of one platform, and it is what makes the
+interpreter and a compiled binary agree (GitLab #914). Underneath, a write is
+several operations: ARO's `Write` is atomic — it writes a temporary sibling
+(`harbor.csv.sb-…` on macOS) and renames it over the destination — and every
+platform reports that differently:
+
+```
+FSEvents:  harbor.csv.sb-1a2b3c4d-XyZ123   created
+           harbor.csv                      renamed
+inotify:   .dat.nosync1.U9dW1o             CREATE, MODIFY, MOVED_FROM
+           harbor.csv                      MOVED_TO
+```
+
+Before GitLab #914 each raw event became a handler run, so one `Write` ran a
+handler twice, and the first run was handed the temporary path — already
+renamed away by the time the handler could read it.
+
+The runtime now **coalesces**. Raw events only nominate paths. Once the
+watched directory has been quiet for 300 ms (at most 2 s under constant
+churn), each nominated path is classified from the file system's state, never
+from the platform's flags:
+
+```
++--------------------------+-----------------+-------------------------+
+| Known to the watcher     | Exists now      | Reported as             |
++--------------------------+-----------------+-------------------------+
+| yes                      | yes             | modified                |
+| no                       | yes             | created                 |
+| yes                      | no              | deleted                 |
+| no                       | no              | see below               |
++--------------------------+-----------------+-------------------------+
+```
+
+"Known" means the file existed when the watch started (the watcher lists the
+directory first; the contents of hidden directories such as `.git` and
+`.build` are skipped) or has been reported since.
+
+A path that appeared and vanished inside one window — the last row — is an
+atomic write's temporary when its name says so, or when a sibling in the same
+directory changed in the same window, which is what a rename into place looks
+like. It is dropped: the sibling's event is the one that names the real file.
+Any other short-lived file is reported as `created` then `deleted`, so it is
+not lost.
+
+Consequences a program can rely on:
+
+- **The path in the event exists** when the handler starts, for `created` and
+  `modified` — barring another process deleting it in the meantime.
+- **A burst is one event.** A file appended to several times within the window
+  is one `modified`.
+- **Events arrive up to ~300 ms after the change** (plus the platform's own
+  latency, about 0.5 s for FSEvents in a compiled binary). A program that
+  writes a file and immediately checks whether its handler ran must wait.
+- **A write by another process is not atomic.** A large file copied in by a
+  tool that creates it and then grows it may still be growing when the
+  quiet window ends; under continuous growth the event fires within 2 s
+  regardless. If the producer can write to a temporary name and rename it
+  into place — as ARO's own `Write` does — a `created` handler always sees the
+  whole file.
+- **The watched directory itself is not reported**, only what is inside it.
 
 ### 5.3 Event Handlers
 
@@ -1119,6 +1195,11 @@ could not have told the three apart even if it had fired.
 | macOS | FSEvents | Kernel-level, ~0.5s latency, recursive |
 | Linux | inotify | Kernel-based, per-directory watches |
 | Other | Polling | 1-second interval, higher CPU usage |
+
+Every backend — the interpreter's FileMonitor and a compiled binary's FSEvents,
+inotify and polling watchers — reports through the same coalescer (5.2a), so
+the number of events and their kinds do not depend on the platform or the
+execution mode.
 
 ### 5.5 Complete File Watcher Example
 

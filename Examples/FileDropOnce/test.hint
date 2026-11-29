@@ -1,0 +1,10 @@
+# Test hints for FileDropOnce (GitLab #914)
+# One Write into a watched directory runs a File Event Handler once, naming
+# the real file — in both modes, which is the point of running both.
+mode: both
+# The compiled watcher also prints "[FileMonitor] Watching/Created/Modified"
+# lines; the handler's own lines are what is asserted.
+occurrence-check: true
+pre-script: rm -rf drop-once
+skip-on-windows: File watcher tests not supported on Windows CI
+type: console

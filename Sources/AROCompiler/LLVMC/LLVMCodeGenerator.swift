@@ -2382,25 +2382,26 @@ public final class LLVMCodeGenerator {
 
                     // File Event Handlers: which event, from the feature set name.
                     if kind == .fileEvent {
+                        // Same rule as the interpreter's
+                        // registerFileEventHandlers: each kind the name asks
+                        // for, and all three when it asks for none. This used
+                        // to take the first match only and skip a name with
+                        // none — so `(File Changed: File Event Handler)`
+                        // never ran in a binary while it ran in `aro run`
+                        // (GitLab #570, #914).
                         let featureName = analyzed.featureSet.name.lowercased()
-                        let fileEventType: String
-                        if featureName.contains("created") {
-                            fileEventType = "file.created"
-                        } else if featureName.contains("modified") {
-                            fileEventType = "file.modified"
-                        } else if featureName.contains("deleted") {
-                            fileEventType = "file.deleted"
-                        } else {
-                            continue
-                        }
+                        let allKinds = ["created", "modified", "deleted"]
+                        let named = allKinds.filter { featureName.contains($0) }
                         let funcName = featureSetFunctionName(analyzed.featureSet.name)
                         if let handlerFunc = ctx.module.function(named: funcName) {
-                            let eventTypeStr = ctx.stringConstant(fileEventType)
-                            _ = ctx.module.insertCall(
-                                externals.runtimeRegisterHandler,
-                                on: [runtime, eventTypeStr, handlerFunc],
-                                at: ip
-                            )
+                            for fileKind in named.isEmpty ? allKinds : named {
+                                let eventTypeStr = ctx.stringConstant("file.\(fileKind)")
+                                _ = ctx.module.insertCall(
+                                    externals.runtimeRegisterHandler,
+                                    on: [runtime, eventTypeStr, handlerFunc],
+                                    at: ip
+                                )
+                            }
                         }
                         continue
                     }

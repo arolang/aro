@@ -219,7 +219,18 @@ File handlers are the one place in ARO where the **feature name** carries routin
 (Handle File Deleted: File Event Handler)  { ... }   (* FileDeleted  *)
 ```
 
-A `File Event Handler` whose name contains none of the three words subscribes to nothing. It compiles, `aro check` reports no problem, and it never runs — so if a file handler seems inert, read its name before you read its body.
+A `File Event Handler` whose name contains none of the three words receives all three, and `<event: kind>` says which one arrived:
+
+```aro
+(Record Drop: File Event Handler) {
+    Extract the <path> from the <event: path>.
+    Extract the <kind> from the <event: kind>.
+    Log <kind> ++ " " ++ <path> to the <console>.
+    Return an <OK: status> for the <drop>.
+}
+```
+
+One `Write` into a watched directory runs a handler **once**, and the path it receives is the file that was written. ARO's `Write` is atomic — it writes a temporary file and renames it into place — and the platform reports several events for that, but the runtime waits for the directory to settle (about 300 ms) and reports what actually changed: `created` for a new file, `modified` for one that was already there. `Examples/FileDropOnce` counts the runs to show it.
 
 ### Cross-Platform Behavior
 

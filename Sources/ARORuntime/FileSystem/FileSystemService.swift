@@ -870,13 +870,23 @@ public final class AROFileSystemService: FileSystemService, FileMonitorService, 
         let monitor = try FileMonitor(directory: url)
         setMonitor(path, monitor: monitor)
 
+        // FileMonitor's events only nominate paths; the coalescer reports
+        // each changed path once, from the file system's state, so one Write
+        // is one event naming the real file — the same rule the compiled
+        // binary's watchers follow (GitLab #914). Seeded before the monitor
+        // starts, so a pre-existing file's first edit is a modification.
+        let coalescer = FileEventCoalescer { [eventBus] change, changedPath in
+            Self.publish(change, at: changedPath, on: eventBus)
+        }
+        coalescer.seed(directory: url.path)
+
         // Start watching and process events in a task
         try monitor.start()
 
         // Start async task to handle file events
-        Task { [weak self, eventBus] in
+        Task {
             for await event in monitor.stream {
-                self?.handleFileEvent(event, eventBus: eventBus)
+                Self.nominate(event, into: coalescer)
             }
         }
 
@@ -903,23 +913,27 @@ public final class AROFileSystemService: FileSystemService, FileMonitorService, 
 
     // MARK: - Private
 
-    private func handleFileEvent(_ event: FileChangeEvent, eventBus: EventBus) {
+    /// A raw FileMonitor event names a path; which of the three it was is
+    /// decided by the coalescer, not by the library's guess (GitLab #914).
+    private static func nominate(_ event: FileChangeEvent, into coalescer: FileEventCoalescer) {
         switch event {
-        case .added(let url):
-            eventBus.publish(FileCreatedEvent(path: url.path))
-            // DomainEvent eventType: "file.created"  payload: { "path": String }
-            eventBus.publish(DomainEvent(eventType: "file.created", payload: ["path": url.path]))
-
-        case .changed(let url):
-            eventBus.publish(FileModifiedEvent(path: url.path))
-            // DomainEvent eventType: "file.modified"  payload: { "path": String }
-            eventBus.publish(DomainEvent(eventType: "file.modified", payload: ["path": url.path]))
-
-        case .deleted(let url):
-            eventBus.publish(FileDeletedEvent(path: url.path))
-            // DomainEvent eventType: "file.deleted"  payload: { "path": String }
-            eventBus.publish(DomainEvent(eventType: "file.deleted", payload: ["path": url.path]))
+        case .added(let url), .changed(let url), .deleted(let url):
+            coalescer.note(url.path)
         }
+    }
+
+    /// Publish one settled change: the typed event the interpreter's handlers
+    /// subscribe to, then the domain event `{ path, kind }`.
+    private static func publish(_ change: FileWatchChange, at path: String, on eventBus: EventBus) {
+        switch change {
+        case .created:  eventBus.publish(FileCreatedEvent(path: path))
+        case .modified: eventBus.publish(FileModifiedEvent(path: path))
+        case .deleted:  eventBus.publish(FileDeletedEvent(path: path))
+        }
+        eventBus.publish(DomainEvent(
+            eventType: change.domainEventType,
+            payload: ["path": path, "kind": change.kind]
+        ))
     }
 }
 

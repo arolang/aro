@@ -940,6 +940,13 @@ The EventBus is the central hub for event routing in ARO applications. This sect
 | State Transition | `{field} StateObserver` | `(Log: status StateObserver)` |
 | Specific Transition | `{field} StateObserver<from_to_target>` | `(Log: status StateObserver<draft_to_placed>)` |
 | Notification Sent | `NotificationSent Handler` | `(Log Alert: NotificationSent Handler)` |
+| File Change | `File Event Handler` (kind from the name) | `(Handle Drop Created: File Event Handler)` |
+
+A file change is delivered **once per change**: one `Write` into a watched
+directory runs a matching `File Event Handler` exactly once, with
+`<event: path>` naming the written file and `<event: kind>` saying `created`,
+`modified` or `deleted`. The watcher coalesces the platform's raw events
+before publishing (ARO-0008 §5.2a, GitLab #914).
 
 ### 7.3 Execution Semantics
 

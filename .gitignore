@@ -74,6 +74,9 @@
 /Examples/SystemMonitor/SystemMonitor
 /Examples/RepositoryObserver/RepositoryObserver
 /demo-output
+/drop-once
+/Examples/FileDropOnce/drop-once
+/Examples/FileDropOnce/FileDropOnce
 /Examples/Split/.build
 /Examples/Split/Split
 /Examples/DateTimeDemo/DateTimeDemo

@@ -41,6 +41,16 @@ public enum RuntimeDefaults {
         return eventHandlerTimeout
     }()
 
+    /// How long a watched directory must be quiet before the raw watcher
+    /// events collected for it are classified and reported (GitLab #914).
+    /// Long enough to outlast an atomic write's create-then-rename, short
+    /// enough that a handler still reacts promptly. See FileEventCoalescer.
+    public static let fileEventQuietWindow: TimeInterval = 0.3
+
+    /// The longest a burst of file events is held back under constant churn:
+    /// a directory that is never quiet still reports this often.
+    public static let fileEventMaxDelay: TimeInterval = 2.0
+
     /// Default deadline for invoking a Python plugin's subprocess
     /// action. Long-running plugins should declare a higher value
     /// in their `plugin.yaml` (follow-up).
