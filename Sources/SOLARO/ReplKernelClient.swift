@@ -49,6 +49,10 @@ protocol ReplKernelDriving: AnyObject {
                  baseDir: String?,
                  onStream: @escaping @MainActor (String, String) -> Void)
         async -> ReplKernelClient.ExecOutcome
+    /// Output that arrived while no request was executing (name, text) —
+    /// the kernel's `origin: "background"` streams (ARO-0091 §Output with
+    /// no cell). The notebook decides where it is shown (GitLab #917).
+    var onBackgroundStream: (@MainActor (String, String) -> Void)? { get set }
     func info() async -> ReplKernelClient.KernelInfo?
     func interrupt(reason: String)
     func restart(project: Project) async
@@ -189,6 +193,9 @@ final class ReplKernelClient: ReplKernelDriving {
     private var pending: [Int: CheckedContinuation<Reply, Never>] = [:]
     /// Stream sink per in-flight request id.
     private var streamSinks: [Int: @MainActor (String, String) -> Void] = [:]
+    /// Sink for streams that carry no request id (GitLab #917).
+    @ObservationIgnored
+    var onBackgroundStream: (@MainActor (String, String) -> Void)?
     /// Callers awaiting the `ready` handshake.
     private var readyWaiters: [CheckedContinuation<Bool, Never>] = []
     /// Stderr tail kept for the failure message when the process
@@ -656,9 +663,18 @@ final class ReplKernelClient: ReplKernelDriving {
             state = .ready
             resumeReadyWaiters(ready: true)
         case "stream":
-            guard let id = message["id"] as? Int,
-                  let name = message["name"] as? String,
+            guard let name = message["name"] as? String,
                   let text = message["text"] as? String else { return }
+            guard let id = message["id"] as? Int else {
+                // No id: output produced while nothing was executing — a
+                // `File Event Handler` woken between cells. It used to fall
+                // through this guard and vanish, so a watcher's `Log` never
+                // appeared anywhere in the notebook (GitLab #917).
+                if message["origin"] as? String == "background" {
+                    onBackgroundStream?(name, text)
+                }
+                return
+            }
             streamSinks[id]?(name, text)
         case "result":
             guard let id = message["id"] as? Int,

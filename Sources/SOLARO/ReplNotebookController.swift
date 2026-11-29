@@ -81,6 +81,9 @@ final class ReplNotebookController {
 
     /// Cell currently executing on the kernel.
     private(set) var runningCellID: String?
+    /// The cell this session ran most recently — the active cell once
+    /// nothing is running, and where background output lands (GitLab #917).
+    private(set) var lastRunCellID: String?
     /// Cells waiting behind it, in run order.
     private(set) var queuedCellIDs: [String] = []
 
@@ -123,6 +126,9 @@ final class ReplNotebookController {
             baseDirectory: url.deletingLastPathComponent().path)
         self.saveDebounce = saveDebounce
         load()
+        self.kernel.onBackgroundStream = { [weak self] name, text in
+            self?.appendBackgroundStream(name: name, text: text)
+        }
     }
 
     // MARK: - Document
@@ -577,6 +583,7 @@ final class ReplNotebookController {
             let id = queuedCellIDs.removeFirst()
             guard let idx = cellIndex(of: id) else { continue }
             runningCellID = id
+            lastRunCellID = id
             cells[idx].outputs = []
             cells[idx].durationMs = nil
             streamBudgets[id] = NotebookStreamBudget()
@@ -619,7 +626,45 @@ final class ReplNotebookController {
     /// a cell that was truncated once starts the next run with a full budget.
     private var streamBudgets: [String: NotebookStreamBudget] = [:]
 
-    private func appendStream(name: String, text: String, to id: String) {
+    // MARK: - Background output (GitLab #917)
+
+    /// The cell background output is shown under: the one executing, else
+    /// the one this session ran last, else the selected code cell.
+    ///
+    /// The kernel sends a handler's output with no cell id when nothing is
+    /// executing, because no cell produced it (ARO-0091 §Output with no
+    /// cell). It still has to appear somewhere the reader is looking, and
+    /// the notebook's active cell is that place — the convention Jupyter
+    /// follows for output from threads a cell started. In the common case
+    /// the last cell run is the one that started the watcher, or the one
+    /// whose write woke it. The output is marked as background, so it is
+    /// never mistaken for what that cell printed itself.
+    var backgroundTargetCellID: String? {
+        if let runningCellID, cellIndex(of: runningCellID) != nil {
+            return runningCellID
+        }
+        if let lastRunCellID, cellIndex(of: lastRunCellID) != nil {
+            return lastRunCellID
+        }
+        if let selectedCellID, let idx = cellIndex(of: selectedCellID),
+           cells[idx].kind == .code {
+            return selectedCellID
+        }
+        return nil
+    }
+
+    func appendBackgroundStream(name: String, text: String) {
+        guard let target = backgroundTargetCellID else { return }
+        appendStream(name: name, text: text, to: target,
+                     origin: ReplCellOutput.backgroundOrigin)
+        // A finished cell is not saved again by the run loop, so the
+        // output would exist only on screen. Mid-run, the loop's own save
+        // at the end covers it.
+        if runningCellID == nil { scheduleSave() }
+    }
+
+    private func appendStream(name: String, text: String, to id: String,
+                              origin: String? = nil) {
         guard let idx = cellIndex(of: id) else { return }
 
         // Bound what one run may accumulate. Without this, a loop that logs
@@ -638,11 +683,13 @@ final class ReplNotebookController {
             if let last = cells[idx].outputs.indices.last,
                cells[idx].outputs[last].kind == .stream,
                !cells[idx].outputs[last].isTruncationNotice,
-               cells[idx].outputs[last].streamName == name {
+               cells[idx].outputs[last].streamName == name,
+               cells[idx].outputs[last].origin == origin {
                 cells[idx].outputs[last].text =
                     (cells[idx].outputs[last].text ?? "") + admitted
             } else {
-                cells[idx].outputs.append(.stream(name: name, text: admitted))
+                cells[idx].outputs.append(
+                    .stream(name: name, text: admitted, origin: origin))
             }
         }
 
@@ -687,6 +734,7 @@ final class ReplNotebookController {
 
     func restartKernel() {
         queuedCellIDs.removeAll()
+        lastRunCellID = nil
         Task { [weak self] in
             guard let self else { return }
             await self.kernel.restart(project: self.project)

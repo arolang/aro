@@ -25,6 +25,13 @@ final class FakeKernel: ReplKernelDriving {
 
     var state: ReplKernelClient.State = .ready
     var serverVersion: String? = "0.0.0-test"
+    var onBackgroundStream: (@MainActor (String, String) -> Void)?
+
+    /// Deliver a background stream the way the client does when the
+    /// kernel sends one with no id (GitLab #917).
+    func emitBackground(_ name: String, _ text: String) {
+        onBackgroundStream?(name, text)
+    }
 
     /// Cell sources handed to `execute`, in order.
     private(set) var executed: [String] = []
@@ -197,6 +204,79 @@ struct ReplNotebookControllerTests {
 
         #expect(kernel.executedBaseDirs == [folder.path],
                 "sent \(kernel.executedBaseDirs), project root is \(root.path)")
+    }
+
+    // MARK: - Background output (GitLab #917)
+
+    @Test("Background output lands under the cell that ran last, marked as background")
+    func backgroundOutputGoesToTheLastRunCell() async throws {
+        let (nb, kernel, url) = try makeNotebook(["start watcher", "other"])
+        let first = nb.cells[0].id
+        let second = nb.cells[1].id
+        nb.runCell(first)
+        await drain(nb)
+        nb.selectedCellID = second   // selection alone is not "running"
+
+        kernel.emitBackground("stdout", "HANDLER saw a.txt\n")
+        kernel.emitBackground("stdout", "HANDLER saw b.txt\n")
+
+        let outputs = nb.cells[0].outputs
+        #expect(outputs.count == 1, "\(outputs)")
+        #expect(outputs.first?.isBackground == true)
+        #expect(outputs.first?.text == "HANDLER saw a.txt\nHANDLER saw b.txt\n")
+        #expect(nb.cells[1].outputs.isEmpty)
+        #expect(nb.lastRunCellID == first)
+
+        // And it reaches the file — a finished cell is not saved again by
+        // the run loop.
+        try await Task.sleep(for: .milliseconds(150))
+        let saved = try ReplNotebookDocument.load(from: url)
+        #expect(saved.cells[0].outputs.first?.origin == "background")
+    }
+
+    @Test("While a cell runs, background output goes to the running cell")
+    func backgroundOutputGoesToTheRunningCell() async throws {
+        let kernel = FakeKernel()
+        kernel.holdFirstExecution = true
+        let (nb, _, _) = try makeNotebook(["running"], kernel: kernel)
+        let id = nb.cells[0].id
+        nb.runCell(id)
+        await spin()
+        #expect(nb.runningCellID == id)
+
+        kernel.emitBackground("stderr", "late warning\n")
+        #expect(nb.cells[0].outputs.last?.isBackground == true)
+        #expect(nb.cells[0].outputs.last?.streamName == "stderr")
+
+        kernel.release()
+        await drain(nb)
+    }
+
+    @Test("A cell's own output and background output do not coalesce")
+    func backgroundDoesNotMergeWithTheCellsOwnStream() async throws {
+        let kernel = FakeKernel()
+        kernel.streams = [("stdout", "own line\n")]
+        let (nb, _, _) = try makeNotebook(["cell"], kernel: kernel)
+        nb.runCell(nb.cells[0].id)
+        await drain(nb)
+        kernel.emitBackground("stdout", "handler line\n")
+
+        let streams = nb.cells[0].outputs.filter { $0.kind == .stream }
+        #expect(streams.count == 2)
+        #expect(streams[0].isBackground == false)
+        #expect(streams[1].isBackground == true)
+    }
+
+    @Test("Before any cell ran, background output goes to the selected code cell")
+    func backgroundFallsBackToTheSelection() throws {
+        let (nb, kernel, _) = try makeNotebook(["prose", "code"], markdownAt: [0])
+        nb.selectedCellID = nb.cells[0].id
+        kernel.emitBackground("stdout", "dropped\n")   // markdown: nowhere to go
+        #expect(nb.cells.allSatisfy { $0.outputs.isEmpty })
+
+        nb.selectedCellID = nb.cells[1].id
+        kernel.emitBackground("stdout", "shown\n")
+        #expect(nb.cells[1].outputs.first?.text == "shown\n")
     }
 
     @Test("Enqueuing the same cell twice runs it once")

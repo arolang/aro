@@ -144,6 +144,82 @@ struct ReplKernelClientTests {
             atPath: project.rootPath.appendingPathComponent("written.txt").path))
     }
 
+    // MARK: - Background output (GitLab #917)
+
+    @Test("A stream with no id and origin background reaches onBackgroundStream")
+    @MainActor
+    func backgroundStreamIsDelivered() async throws {
+        let project = try makeScratchProject()
+        defer { try? FileManager.default.removeItem(at: project.rootPath) }
+        let path = project.rootPath.appendingPathComponent("bg-kernel.sh")
+        try """
+        #!/bin/sh
+        printf '{"type":"ready","version":"fake"}\\n'
+        sleep 0.2
+        printf '{"type":"stream","origin":"background","name":"stdout","text":"HANDLER saw a.txt\\\\n"}\\n'
+        while :; do sleep 1; done
+        """.write(to: path, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: path.path)
+
+        let kernel = ReplKernelClient()
+        kernel.aroBinaryOverride = path.path
+        var received: [(String, String)] = []
+        kernel.onBackgroundStream = { name, text in received.append((name, text)) }
+        await kernel.ensureStarted(project: project)
+        let pid = kernel.pid
+        defer { reap(pid) }
+
+        let deadline = ContinuousClock.now + .seconds(3)
+        while received.isEmpty, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(received.count == 1)
+        #expect(received.first?.0 == "stdout")
+        #expect(received.first?.1 == "HANDLER saw a.txt\n")
+        kernel.interrupt(reason: "test over")
+    }
+
+    @Test("A File Event Handler's Log, fired between cells, reaches the notebook")
+    @MainActor
+    func fileHandlerLogArrivesInTheBackground() async throws {
+        guard Self.builtAro != nil else { return }
+        let project = try makeScratchProject()
+        defer { try? FileManager.default.removeItem(at: project.rootPath) }
+        let watched = project.rootPath.appendingPathComponent("inbox")
+        try FileManager.default.createDirectory(
+            at: watched, withIntermediateDirectories: true)
+
+        let kernel = ReplKernelClient(baseDirectory: project.rootPath.path)
+        var background = ""
+        kernel.onBackgroundStream = { _, text in background += text }
+        await kernel.ensureStarted(project: project)
+        defer { kernel.shutdown() }
+
+        let defined = await kernel.execute(code: """
+            (Report Drop: File Event Handler) {
+                Extract the <path> from the <event: path>.
+                Log "HANDLER saw ${path}" to the <console>.
+                Return an <OK: status> for the <event>.
+            }
+            """, cellID: "c1") { _, _ in }
+        #expect(defined.status == "ok")
+        let started = await kernel.execute(
+            code: #"Start the <file-monitor> with "\#(watched.path)"."#,
+            cellID: "c2") { _, _ in }
+        #expect(started.status == "ok", "\(started.errorValue ?? "")")
+
+        // Nothing is executing now: the drop is the outside world's.
+        try await Task.sleep(for: .milliseconds(500))
+        try "x".write(to: watched.appendingPathComponent("drop.txt"),
+                      atomically: true, encoding: .utf8)
+        let deadline = ContinuousClock.now + .seconds(8)
+        while !background.contains("drop.txt"), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(background.contains("HANDLER saw"), "background: \(background)")
+    }
+
     // MARK: - Lifecycle against a scripted fake kernel
     //
     // These tests need no built `aro`: they drive the client with a

@@ -1029,6 +1029,26 @@ private struct ReplCellOutputView: View, Equatable {
 
     var body: some View {
         switch output.kind {
+        case .stream where output.isBackground:
+            // A handler's output that arrived after the cell finished
+            // (GitLab #917): shown here because this is the active cell,
+            // labelled because this cell did not print it.
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 9))
+                    .foregroundStyle(SolaroColor.textTertiary)
+                    .help("Background output — printed by an event handler while no cell was running")
+                Text((output.text ?? "").trimmingTrailingNewline)
+                    .font(SolaroFont.monoCaption)
+                    .foregroundStyle(output.streamName == "stderr"
+                                     ? SolaroColor.stateWarn
+                                     : SolaroColor.textSecondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Background output: \(output.text ?? "")")
         case .stream:
             Text((output.text ?? "").trimmingTrailingNewline)
                 .font(SolaroFont.monoCaption)

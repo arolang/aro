@@ -447,9 +447,39 @@ that cell either renders the line under a finished cell or drops it. Neither is
 visible to the user as a mistake, which is what makes it worth a distinct
 message rather than a best guess (GitLab #913).
 
-A front-end should render background output somewhere of its own: a log pane, a
-status area, or appended to the notebook with its origin shown. What it must
-not do is attribute it to a cell.
+The protocol stamps no cell on it; where it is *shown* is the front-end's call,
+and it must be shown somewhere — a watcher whose `Log` appears nowhere reads as a
+watcher that never fired. What a front-end must not do is pass it off as a cell's
+own output: wherever it lands, its origin stays visible.
+
+**Solaro shows it in the notebook's active cell** (GitLab #917):
+
+```
+   background stream arrives
+            |
+            v
+   a cell is executing? ---yes---> that cell
+            | no
+            v
+   a cell ran this session? ---yes---> the cell that ran last
+            | no
+            v
+   the selected cell, if it is a code cell (otherwise nowhere)
+```
+
+The cell that ran last is, in the common case, the one that started the watcher
+or the one whose write woke the handler — and it is where Jupyter puts output
+from threads a cell started, so a reader coming from there finds it where they
+expect. Each such line is stored with `"origin": "background"` in the `.repl`
+output and drawn with a marker, so a saved notebook still says the cell did not
+print it; re-running the cell clears it with the rest of the cell's output. A
+restart forgets the last cell along with the session, which also ended the
+watcher.
+
+```
+[2]  Start the <file-monitor> with "./inbox".
+     ⦿ HANDLER saw ./inbox/harbor.csv          <- background, marked
+```
 
 Output produced *while* a cell is executing still carries that cell's `id`,
 including a handler the cell itself woke — the cell is running, so it is the
