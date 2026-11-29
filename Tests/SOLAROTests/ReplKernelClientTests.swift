@@ -144,6 +144,131 @@ struct ReplKernelClientTests {
             atPath: project.rootPath.appendingPathComponent("written.txt").path))
     }
 
+    // MARK: - Interactive input (GitLab #912)
+
+    /// A kernel that, for every `execute`, asks one question — whether or
+    /// not the request opted in, so the client's refusal path is exercised
+    /// too — and reports what came back: `allowStdin=<flag> reply=<value or
+    /// status>`.
+    private func makeAskingFakeKernel(in project: Project) throws -> String {
+        let path = project.rootPath.appendingPathComponent("asking-kernel.py")
+        try """
+        #!/usr/bin/env python3
+        import json, sys
+        print(json.dumps({"type": "ready", "version": "fake"}), flush=True)
+        for line in sys.stdin:
+            req = json.loads(line)
+            if req.get("type") != "execute":
+                continue
+            rid = req["id"]
+            print(json.dumps({"type": "input_request", "id": rid,
+                              "prompt": "Name: ", "password": True}), flush=True)
+            reply = json.loads(sys.stdin.readline())
+            answer = reply.get("value", "status=" + str(reply.get("status")))
+            text = "allowStdin=%s reply=%s\\n" % (req.get("allowStdin", False), answer)
+            print(json.dumps({"type": "stream", "id": rid, "name": "stdout",
+                              "text": text}), flush=True)
+            print(json.dumps({"type": "result", "id": rid, "status": "ok"}), flush=True)
+        """.write(to: path, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: path.path)
+        return path.path
+    }
+
+    @Test("allowStdin is sent with a sink; the question arrives and the answer goes back")
+    @MainActor
+    func inputRequestRoundTrip() async throws {
+        let project = try makeScratchProject()
+        defer { try? FileManager.default.removeItem(at: project.rootPath) }
+        let kernel = ReplKernelClient()
+        kernel.aroBinaryOverride = try makeAskingFakeKernel(in: project)
+        await kernel.ensureStarted(project: project)
+        defer { kernel.shutdown() }
+
+        var asked: [ReplKernelClient.InputRequest] = []
+        var streamed = ""
+        let outcome = await kernel.execute(
+            code: "Prompt the <name>.", allowStdin: true,
+            onInput: { request in
+                asked.append(request)
+                #expect(kernel.openInputRequestID == request.requestID)
+                kernel.answerInput("Ada")
+            }
+        ) { _, text in streamed += text }
+
+        #expect(outcome.status == "ok")
+        #expect(asked.count == 1)
+        #expect(asked.first?.prompt == "Name: ")
+        #expect(asked.first?.password == true)
+        #expect(streamed == "allowStdin=True reply=Ada\n")
+        #expect(kernel.openInputRequestID == nil)
+    }
+
+    @Test("Without the opt-in, a question is refused at once — no hang")
+    @MainActor
+    func inputRequestWithoutOptInIsRefused() async throws {
+        let project = try makeScratchProject()
+        defer { try? FileManager.default.removeItem(at: project.rootPath) }
+        let kernel = ReplKernelClient()
+        kernel.aroBinaryOverride = try makeAskingFakeKernel(in: project)
+        await kernel.ensureStarted(project: project)
+        defer { kernel.shutdown() }
+
+        var streamed = ""
+        _ = await kernel.execute(code: "Prompt the <name>.") { _, text in
+            streamed += text
+        }
+        #expect(streamed == "allowStdin=False reply=status=error\n")
+    }
+
+    @Test("declineInput answers status error")
+    @MainActor
+    func declineSendsError() async throws {
+        let project = try makeScratchProject()
+        defer { try? FileManager.default.removeItem(at: project.rootPath) }
+        let kernel = ReplKernelClient()
+        kernel.aroBinaryOverride = try makeAskingFakeKernel(in: project)
+        await kernel.ensureStarted(project: project)
+        defer { kernel.shutdown() }
+
+        var streamed = ""
+        _ = await kernel.execute(
+            code: "Prompt the <name>.", allowStdin: true,
+            onInput: { _ in #expect(kernel.declineInput()) }
+        ) { _, text in streamed += text }
+        #expect(streamed == "allowStdin=True reply=status=error\n")
+        #expect(kernel.declineInput() == false, "nothing is open any more")
+    }
+
+    @Test("A real Prompt in a notebook cell is answered through the protocol")
+    @MainActor
+    func realPromptIsAnswered() async throws {
+        guard Self.builtAro != nil else { return }
+        let project = try makeScratchProject()
+        defer { try? FileManager.default.removeItem(at: project.rootPath) }
+        let kernel = ReplKernelClient()
+        await kernel.ensureStarted(project: project)
+        defer { kernel.shutdown() }
+
+        var prompts: [String] = []
+        var streamed = ""
+        let outcome = await kernel.execute(
+            code: """
+            Prompt the <name> with "Your name: ".
+            Log "Hello, ${name}" to the <console>.
+            """,
+            allowStdin: true,
+            onInput: { request in
+                prompts.append(request.prompt)
+                kernel.answerInput("Ada")
+            }
+        ) { _, text in streamed += text }
+
+        #expect(outcome.status == "ok", "\(outcome.errorValue ?? "")")
+        #expect(prompts.count == 1, "\(prompts)")
+        #expect(streamed.contains("Hello, Ada"), "\(streamed)")
+    }
+
     // MARK: - Background output (GitLab #917)
 
     @Test("A stream with no id and origin background reaches onBackgroundStream")

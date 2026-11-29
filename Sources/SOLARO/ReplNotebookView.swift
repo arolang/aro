@@ -682,6 +682,19 @@ private struct ReplCellRow: View {
                 if !cell.outputs.isEmpty || cell.durationMs != nil {
                     ReplCellOutputsView(cell: cell)
                 }
+                // Below the outputs, because what the question is about —
+                // a `Select` menu, the `Log` lines before it — is there.
+                if let pending = notebook.pendingInput,
+                   pending.cellID == cell.id {
+                    ReplCellInputField(
+                        prompt: pending.prompt,
+                        password: pending.password,
+                        onSubmit: { notebook.submitInput($0) },
+                        onCancel: { notebook.cancelInput() })
+                    // A new question is a new field: never carry text
+                    // typed for one prompt into the next.
+                    .id(pending.serial)
+                }
             case .markdown:
                 if notebook.editingMarkdownIDs.contains(cell.id) {
                     markdownEditor(for: cell)
@@ -752,7 +765,8 @@ private struct ReplCellRow: View {
             fontSize: fontSize,
             // Command mode owns the keyboard while it's on, so the
             // editor must not grab focus back from under it.
-            wantsFocus: isSelected && !notebook.commandMode,
+            wantsFocus: isSelected && !notebook.commandMode
+                && notebook.pendingInput == nil,
             onFocus: {
                 notebook.selectedCellID = cellID
                 notebook.commandMode = false
@@ -783,7 +797,8 @@ private struct ReplCellRow: View {
             text: sourceBinding(for: cell.id),
             language: .markdown,
             fontSize: fontSize,
-            wantsFocus: isSelected && !notebook.commandMode,
+            wantsFocus: isSelected && !notebook.commandMode
+                && notebook.pendingInput == nil,
             onFocus: {
                 notebook.selectedCellID = cellID
                 notebook.commandMode = false
@@ -927,6 +942,63 @@ private struct ReplCellRow: View {
         }
         Button("Delete Cell", role: .destructive) {
             notebook.deleteCell(cellID)
+        }
+    }
+}
+
+// MARK: - Interactive input (GitLab #912)
+
+/// The field a running cell shows while `Prompt`, `Select` or `Ask` waits
+/// for an answer: the prompt, the field, Return to send, Cancel (or Esc)
+/// to refuse. `password` masks it.
+private struct ReplCellInputField: View {
+    let prompt: String
+    let password: Bool
+    let onSubmit: (String) -> Void
+    let onCancel: () -> Void
+
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Rectangle()
+                .fill(SolaroColor.divider)
+                .frame(height: 1)
+            HStack(alignment: .firstTextBaseline, spacing: SolaroSpace.s) {
+                Image(systemName: password ? "lock.fill" : "keyboard")
+                    .font(.system(size: 10))
+                    .foregroundStyle(SolaroColor.accent)
+                if !prompt.isEmpty {
+                    Text(prompt.trimmingCharacters(in: .newlines))
+                        .font(SolaroFont.monoCaption)
+                        .foregroundStyle(SolaroColor.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                field
+                    .textFieldStyle(.roundedBorder)
+                    .font(SolaroFont.monoCaption)
+                    .focused($focused)
+                    .onSubmit { onSubmit(text) }
+                    .onExitCommand { onCancel() }
+                    .accessibilityLabel(prompt.isEmpty ? "Input" : prompt)
+                Button("Send") { onSubmit(text) }
+                    .controlSize(.small)
+                Button("Cancel", role: .cancel) { onCancel() }
+                    .controlSize(.small)
+                    .help("Refuse the question — the statement fails and the session keeps running")
+            }
+            .padding(SolaroSpace.m)
+        }
+        .onAppear { focused = true }
+    }
+
+    @ViewBuilder
+    private var field: some View {
+        if password {
+            SecureField("", text: $text)
+        } else {
+            TextField("", text: $text)
         }
     }
 }

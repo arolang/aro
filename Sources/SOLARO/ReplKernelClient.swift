@@ -44,11 +44,25 @@ protocol ReplKernelDriving: AnyObject {
     var serverVersion: String? { get }
 
     func ensureStarted(project: Project) async
+    /// `allowStdin` is the request's promise that somebody is watching
+    /// this cell (ARO-0091 §Interactive input): true only for a cell the
+    /// user ran by itself, never for Run All. `onInput` is called when the
+    /// cell asks a question; answer it with `answerInput` or
+    /// `declineInput` (GitLab #912).
     func execute(code: String,
                  cellID: String?,
                  baseDir: String?,
+                 allowStdin: Bool,
+                 onInput: (@MainActor (ReplKernelClient.InputRequest) -> Void)?,
                  onStream: @escaping @MainActor (String, String) -> Void)
         async -> ReplKernelClient.ExecOutcome
+    /// Answer the open `input_request`. No-op when none is open.
+    func answerInput(_ value: String)
+    /// Refuse the open `input_request` — `status: "error"`, so the
+    /// statement fails now instead of waiting out the server's timeout.
+    /// Returns whether a question was open.
+    @discardableResult
+    func declineInput() -> Bool
     /// Output that arrived while no request was executing (name, text) —
     /// the kernel's `origin: "background"` streams (ARO-0091 §Output with
     /// no cell). The notebook decides where it is shown (GitLab #917).
@@ -104,6 +118,15 @@ final class ReplKernelClient: ReplKernelDriving {
         /// The kernel died mid-cell (killed, crashed). Distinct from
         /// an ARO error — the session is gone.
         var kernelDied: Bool = false
+    }
+
+    /// A question a cell asked — `Prompt`, `Select`, `Ask` (GitLab #912).
+    struct InputRequest: Equatable, Sendable {
+        /// The id of the `execute` that asked.
+        var requestID: Int
+        var prompt: String
+        /// Mask the answer (`Prompt … with { hidden: true }`).
+        var password: Bool
     }
 
     struct KernelInfo: Sendable {
@@ -193,6 +216,11 @@ final class ReplKernelClient: ReplKernelDriving {
     private var pending: [Int: CheckedContinuation<Reply, Never>] = [:]
     /// Stream sink per in-flight request id.
     private var streamSinks: [Int: @MainActor (String, String) -> Void] = [:]
+    /// Question sink per in-flight request id — present only for an
+    /// `execute` sent with `allowStdin: true` (GitLab #912).
+    private var inputSinks: [Int: @MainActor (InputRequest) -> Void] = [:]
+    /// The request whose `input_request` is waiting for an answer.
+    private(set) var openInputRequestID: Int?
     /// Sink for streams that carry no request id (GitLab #917).
     @ObservationIgnored
     var onBackgroundStream: (@MainActor (String, String) -> Void)?
@@ -483,6 +511,8 @@ final class ReplKernelClient: ReplKernelDriving {
         let waiting = pending
         pending.removeAll()
         streamSinks.removeAll()
+        inputSinks.removeAll()
+        openInputRequestID = nil
         for (_, continuation) in waiting {
             continuation.resume(returning: .died(reason))
         }
@@ -500,9 +530,16 @@ final class ReplKernelClient: ReplKernelDriving {
     /// so without it `Retrieve the <status> from the <git: "..">.` in
     /// `Learning/22-git-and-devops.repl` discovered whatever sits above the
     /// repository instead of the repository (GitLab #915).
+    ///
+    /// `allowStdin` opts this request into questions (GitLab #912). Without
+    /// it the server refuses `Prompt`/`Select`/`Ask` with a sentence saying
+    /// why, which is the right answer for Run All: nobody is watching one
+    /// particular cell.
     func execute(code: String,
                  cellID: String? = nil,
                  baseDir: String? = nil,
+                 allowStdin: Bool = false,
+                 onInput: (@MainActor (InputRequest) -> Void)? = nil,
                  onStream: @escaping @MainActor (String, String) -> Void) async -> ExecOutcome {
         guard await waitUntilReady() else {
             let reason = deadReason ?? "Kernel is not running."
@@ -520,7 +557,12 @@ final class ReplKernelClient: ReplKernelDriving {
         // statement binding the same name (GitLab #544).
         if let cellID { payload["cellId"] = cellID }
         if let baseDir, !baseDir.isEmpty { payload["baseDir"] = baseDir }
-        let reply = await request(payload, onStream: onStream)
+        // Only with somebody to ask: a request that opts in without a sink
+        // would be sent a question it can only refuse.
+        let asks = allowStdin && onInput != nil
+        if asks { payload["allowStdin"] = true }
+        let reply = await request(payload, onInput: asks ? onInput : nil,
+                                  onStream: onStream)
         if state == .busy { state = .ready }
 
         return ExecOutcome(
@@ -561,6 +603,7 @@ final class ReplKernelClient: ReplKernelDriving {
     }
 
     private func request(_ body: [String: Any],
+                         onInput: (@MainActor (InputRequest) -> Void)? = nil,
                          onStream: @escaping @MainActor (String, String) -> Void) async -> Reply {
         let id = takeRequestID()
         var message = body
@@ -568,7 +611,9 @@ final class ReplKernelClient: ReplKernelDriving {
         return await withCheckedContinuation { continuation in
             pending[id] = continuation
             streamSinks[id] = onStream
+            if let onInput { inputSinks[id] = onInput }
             if !sendLine(message) {
+                inputSinks.removeValue(forKey: id)
                 // The line never reached the kernel, so no `result`
                 // will ever come back for this id. Fail the request
                 // NOW — leaving the continuation in `pending` parked
@@ -582,6 +627,22 @@ final class ReplKernelClient: ReplKernelDriving {
                 continuation.resume(returning: .died(reason))
             }
         }
+    }
+
+    // MARK: - Interactive input (GitLab #912)
+
+    func answerInput(_ value: String) {
+        guard let id = openInputRequestID else { return }
+        openInputRequestID = nil
+        sendLine(["id": id, "type": "input_reply", "value": value])
+    }
+
+    @discardableResult
+    func declineInput() -> Bool {
+        guard let id = openInputRequestID else { return false }
+        openInputRequestID = nil
+        sendLine(["id": id, "type": "input_reply", "status": "error"])
+        return true
     }
 
     private func takeRequestID() -> Int {
@@ -680,19 +741,25 @@ final class ReplKernelClient: ReplKernelDriving {
             guard let id = message["id"] as? Int,
                   let continuation = pending.removeValue(forKey: id) else { return }
             streamSinks.removeValue(forKey: id)
+            inputSinks.removeValue(forKey: id)
+            if openInputRequestID == id { openInputRequestID = nil }
             continuation.resume(returning: Reply(message: message))
         case "input_request":
-            // Interactive input (GitLab #690). SOLARO does not send
-            // `"allowStdin": true`, so the server never asks — a notebook
-            // cell running `Prompt`, `Select` or `Ask` fails with the
-            // reason instead of opening an input box. Answering `error`
-            // here is the no-hang guarantee made structural rather than
-            // inferred from "we never opt in": if some later path does
-            // opt in before the cell UI exists (GitLab #912), the cell
-            // fails at once instead of sitting on a question nobody can
-            // see.
+            // Interactive input (GitLab #690, #912). Asked only of a request
+            // that sent `allowStdin: true`, which this client does only with
+            // a sink to show the question. Anything else — a server that
+            // asks anyway, a request whose sink is gone — is refused at
+            // once: a cell must never sit on a question nobody can see.
             guard let id = message["id"] as? Int else { return }
-            sendLine(["id": id, "type": "input_reply", "status": "error"])
+            guard let sink = inputSinks[id] else {
+                sendLine(["id": id, "type": "input_reply", "status": "error"])
+                return
+            }
+            openInputRequestID = id
+            sink(InputRequest(
+                requestID: id,
+                prompt: message["prompt"] as? String ?? "",
+                password: message["password"] as? Bool ?? false))
         default:
             break
         }

@@ -389,7 +389,31 @@ unchanged.
 | `aro run`, `aro repl` on a TTY | the terminal, unchanged |
 | `aro kernel` (native) | `input_request` on the stdin channel |
 | `Editor/jupyter-aro` (Python shim) | relayed onto ipykernel's `raw_input` / `getpass` |
-| SOLARO notebooks | not yet — it does not opt in, so a cell gets the explanation (GitLab #912) |
+| SOLARO notebooks | an inline field on the running cell (below) |
+
+**SOLARO** (GitLab #912) sends `"allowStdin": true` only for a cell the user ran
+by itself — the run button, ⇧⏎, ⌥⏎, ⌘⏎. Run All, Run All Above and Run Cell and
+Below send nothing, for the reason Jupyter's "Run All" does: nobody is watching
+one particular cell, so those runs get the explanation rather than a question
+waiting somewhere off screen.
+
+When the cell asks, a field opens under its output — under, because what the
+question is about (a `Select` menu, the `Log` lines before it) is the output:
+
+```
+[3]  Prompt the <name> with "Your name: ".
+     ------------------------------------------------------------
+     ⌨ Your name: [ Ada                         ]  [Send] [Cancel]
+```
+
+- **Return** (or Send) answers it with `input_reply` / `value`. The exchange is
+  recorded in the cell's output as a terminal would show it — the prompt, then
+  the answer.
+- **`password: true`** masks the field, and the answer is not echoed.
+- **Cancel**, Esc in the field, or the cell's **Stop** answer
+  `{"type":"input_reply","status":"error"}`: the statement fails at once with
+  the reason instead of waiting out `ARO_INPUT_TIMEOUT_SECONDS`.
+- `Select` gets the same field, and the answer is the number.
 
 A `KeyPress Handler` stays **undelivered** in a session (see *Handler
 families*), and this is where the line falls: this channel answers a question
@@ -551,6 +575,12 @@ in-process. Both kernels declare signal interrupt: the process is killed
 and replaced, and says so — the session's variables and definitions are
 gone. An honest restart beats a hang or a silent amnesia.
 
+A cell waiting on an `input_request` is not blocked inside the runtime; it is
+parked on the answer. Solaro's Stop therefore refuses the question (`input_reply`
+with `status: "error"`) rather than killing the kernel: the statement fails with
+the reason, the queue behind it is dropped, and the session keeps its variables
+(GitLab #912).
+
 ### Widgets (comms)
 
 The native kernel implements Jupyter's comm protocol — `comm_open` /
@@ -609,9 +639,9 @@ front-end.
   the protocol is request/response; concurrent requests are not supported. An
   open `input_request` is part of its cell's request, so a second request sent
   before the answer is refused rather than queued (see *Interactive input*).
-- **No input widget.** `Select` renders a numbered menu and reads a number;
-  neither front-end offers a real picker, and SOLARO does not opt into input at
-  all yet.
+- **No picker.** `Select` renders a numbered menu and reads a number; no
+  front-end offers a real menu widget — SOLARO's field and Jupyter's input box
+  take the number like any other answer.
 
 ## Completion & inspection
 
