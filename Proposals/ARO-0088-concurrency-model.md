@@ -244,7 +244,29 @@ Repository observers use `publishAndTrack` by default, so `Store` does not retur
 
 ### Quiescence and shutdown
 
-The runtime tracks in-flight handlers and pending publishes. `awaitPendingEvents` waits for the whole cascade to drain — including events emitted *by* handlers — with a default timeout of 10 seconds, after which it warns and continues. This is what makes `Keepalive` shutdown orderly: on SIGINT/SIGTERM the runtime stops accepting new work, drains, then runs `Application-End`.
+The runtime tracks in-flight handlers and pending publishes. When `Application-Start` returns, the runtime drains: it waits for the whole cascade to finish — including events emitted *by* handlers — before it runs `Application-End` and exits. This is also what makes `Keepalive` shutdown orderly: on SIGINT/SIGTERM the runtime stops accepting new work, drains, then runs `Application-End`.
+
+**The drain waits for as long as the cascade makes progress.** Progress is measured on the work, not on the handler count:
+
+```
+progress =  any action finished, anywhere in the process
+         or a statement is busy with work that ends on its own:
+            a child process `Execute` is waiting on (bounded by its own
+            `timeout`, or told to have none), or a `Sleep`
+         or the number of in-flight handlers changed
+```
+
+A handler running one long step — a training command through `Execute` with `timeout: 0`, five slow requests in a row — is therefore still running, not stalled, however long it takes. The drain gives up only after `ARO_EVENT_HANDLER_TIMEOUT` seconds (default 10) in which *none* of that happened: a handler blocked on something with no deadline of its own, such as a server that accepted a request and never answers. `ARO_EVENT_HANDLER_TIMEOUT=0` never gives up while any handler is in flight.
+
+**Giving up fails the run.** The drain prints
+
+```
+[WARNING] 1 event handler still running after 10s without progress — abandoned at shutdown. …
+```
+
+to stderr, `Application-End` still runs, and the process exits **1** — under `aro run` and in a compiled binary alike, since both call the same drain. Work that was cut off is not success. (A `--keep-alive` run that later sees the same handlers finish clears the failure, since nothing was abandoned after all.) Before GitLab #947 the drain gave up after two 10-second windows with an unchanged handler count and exited 0, so one long `Execute` in a handler was abandoned mid-command and the run reported success.
+
+`Deliver` (above) remains the way to make an emitter wait for its handlers; the drain is the backstop for the `Emit`s nobody waited on.
 
 ## 8. Shared State
 
@@ -280,6 +302,7 @@ Compiled binaries reach the same model through the C ABI: a deferred action retu
 | `ARO_OBSERVER_WORKERS` | `max(4, cores × 2)` | Worker count for the pooled path. |
 | `ARO_OBSERVER_QUEUE_CAPACITY` | 4096 | Queued work ceiling; producers suspend when full. |
 | `ARO_FORCE_WARN_SECONDS` | 5 | Warn when a read blocks this long on a pending value. `0` disables. |
+| `ARO_EVENT_HANDLER_TIMEOUT` | 10 | Seconds the exit-time drain waits *without progress* before it abandons in-flight handlers and exits 1 (§7). `0` waits indefinitely while any handler is in flight. |
 | `ARO_CONCURRENCY` | 0 (none) | Application-wide concurrency ceiling (§10a). |
 | `ARO_HTTP_CONCURRENCY` | 8 | Concurrent outbound HTTP requests. |
 | `ARO_HTTP_RATE` | none | Outbound HTTP rate, e.g. `10/s` (§10a). |

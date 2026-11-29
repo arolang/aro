@@ -37,24 +37,43 @@ The `<Execute>` action executes shell commands on the host system, returning str
 
 ```aro
 (* Preferred syntax: command in object specifier *)
-Execute the <result> for the <command: "uptime">.
+Execute the <uptime> for the <command: "uptime">.
 
 (* Command with arguments *)
-Execute the <result> for the <command: "ls"> with "-la".
+Execute the <listing> for the <command: "ls"> with "-la".
 
 (* Command with multiple arguments *)
-Execute the <result> for the <command: "ls"> with ["-l", "-a", "-h"].
+Execute the <long-listing> for the <command: "ls"> with ["-l", "-a", "-h"].
 
 (* Legacy syntax: full command in with clause *)
-Execute the <result> with "ls -la".
+Execute the <legacy-listing> with "ls -la".
 
 (* Execute with options *)
-Execute the <result> with {
+Execute the <install> with {
     command: "npm install",
     workingDirectory: "/app",
     timeout: 60000
 }.
+
+(* Argument vector with options: shell-free, no timeout *)
+Execute the <training> for the <command: "python3"> with {
+    args: ["train.py", "--name", "two words"],
+    timeout: 0,
+    workingDirectory: "./forge",
+    environment: { PYTHONUNBUFFERED: "1" },
+    stdout: "terminal",
+    stderr: "terminal"
+}.
 ```
+
+**Shell or argument vector.** With `args` — or the array/string `with` clause
+after `<command: "x">` — the command is run directly, without a shell: the
+qualifier (or `command`) is tokenised on whitespace as the executable and its
+leading arguments, and each `args` element is passed as exactly one argument,
+so `"two words"` needs no quoting and metacharacters in it are inert. Without
+`args` the command is a shell command line (`sh -c`), so pipes and redirection
+work and quoting is the author's job. The options object is read by one reader
+for both spellings, so the argv form takes every option the object form does.
 
 ### 1.2 Action Specification
 
@@ -78,6 +97,8 @@ Every `<Execute>` action returns a structured result object:
 | output           | Command stdout (or stderr if error),   |
 |                  | including whatever a timed-out command |
 |                  | printed before it was stopped          |
+| stdout           | stdout only, never mixed with stderr   |
+| stderr           | stderr only                            |
 | exitCode         | Process exit code (0 = success,        |
 |                  | -1 = timed out)                        |
 | command          | The executed command (for debugging)   |
@@ -90,16 +111,31 @@ Every `<Execute>` action returns a structured result object:
 +------------------+----------------------------------------+
 | Option           | Description                            |
 +------------------+----------------------------------------+
-| command          | Required: the shell command to execute |
+| command          | The command (object form only; in the  |
+|                  | argv form the qualifier is the command)|
+| args             | Optional: argument list; makes the run |
+|                  | shell-free (one element = one argument)|
 | workingDirectory | Optional: working directory (default:  |
 |                  | current)                               |
-| environment      | Optional: additional environment vars  |
+| environment      | Optional: additional environment vars; |
+|                  | numbers and booleans become their text |
 | timeout          | Optional: timeout in ms (default:      |
 |                  | 30000; 0 disables it) — see 1.5        |
 | shell            | Optional: shell to use (default:       |
-|                  | /bin/sh)                               |
+|                  | /bin/sh; ignored with args)            |
+| captureStderr    | Optional: fold stderr into output      |
+|                  | (default: true)                        |
+| stdout           | Optional: "capture" (default) or       |
+|                  | "terminal" — see 1.5a                  |
+| stderr           | Optional: "capture" (default) or       |
+|                  | "terminal" — see 1.5a                  |
 +------------------+----------------------------------------+
 ```
+
+The option set is closed: an unknown key is an error naming the known ones,
+and the usual other spellings get a pointer (`cwd` → `workingDirectory`,
+`env` → `environment`). A silently ignored `timout` would leave the 30-second
+default in force — the failure 1.5 exists to prevent.
 
 ### 1.5 Timeouts
 
@@ -145,6 +181,39 @@ an unkillable grandchild cannot hang the feature set.
 **Ordering.** `Execute` is not in the deferrable set (ARO-0088 §2): it runs at
 its own statement, so a timeout is reported where the command is written rather
 than at some later read of its result.
+
+**Shutdown.** A handler waiting on a child is still running, not stalled: the
+exit-time drain (ARO-0088 §7) waits for it, and the child's own `timeout` is
+what bounds it.
+
+### 1.5a Output Streams
+
+`stdout` and `stderr` are captured separately and both returned, so a command
+that prints JSON on stdout and progress on stderr can be parsed:
+
+```aro
+Execute the <probe> for the <command: "tool"> with { args: ["--json"] }.
+Parse the <report: json> from the <probe: stdout>.
+```
+
+`output` is composed as it always has been — stdout, then stderr after a
+newline; stderr alone when the command failed and wrote some; stdout alone
+with `captureStderr: false` — so programs that read it see the same value.
+New code that needs the streams apart reads `stdout` and `stderr`.
+
+Each stream can also be shown **live**, as well as captured:
+
+```
+stdout: "terminal"   each line goes to the console as the child prints it
+                     (the same console `Log` writes to)
+stderr: "terminal"   each chunk is passed through to the runtime's stderr
+                     as it arrives
+```
+
+Both still land in the result, so a long step can show its progress and the
+program can still inspect what it printed. Without `"terminal"` nothing is
+shown until the command exits, which is the default because most commands are
+run for their result, not their output.
 
 ### 1.6 Examples
 

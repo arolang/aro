@@ -17,8 +17,16 @@ public struct ExecResult: Sendable, Codable, CustomStringConvertible {
     /// Human-readable status message
     public let message: String
 
-    /// Command output (stdout, or stderr if error)
+    /// Command output (stdout, or stderr if error). Kept exactly as it has
+    /// always been composed so existing programs read the same value; a
+    /// program that needs the streams apart reads `stdout` / `stderr`.
     public let output: String
+
+    /// The child's standard output, never mixed with stderr (GitLab #949).
+    public let stdout: String
+
+    /// The child's standard error, never mixed with stdout (GitLab #949).
+    public let stderr: String
 
     /// Process exit code (0 = success, -1 = timeout)
     public let exitCode: Int
@@ -30,12 +38,16 @@ public struct ExecResult: Sendable, Codable, CustomStringConvertible {
         error: Bool,
         message: String,
         output: String,
+        stdout: String = "",
+        stderr: String = "",
         exitCode: Int,
         command: String
     ) {
         self.error = error
         self.message = message
         self.output = output
+        self.stdout = stdout
+        self.stderr = stderr
         self.exitCode = exitCode
         self.command = command
     }
@@ -65,6 +77,8 @@ public struct ExecResult: Sendable, Codable, CustomStringConvertible {
             "error": error,
             "message": message,
             "output": output,
+            "stdout": stdout,
+            "stderr": stderr,
             "exitCode": exitCode,
             "command": command
         ]
@@ -112,6 +126,18 @@ public struct ExecConfig: Sendable {
     /// Whether to capture stderr in output (default: true)
     public let captureStderr: Bool
 
+    /// Where the child's stdout goes besides the result: `.terminal` also
+    /// echoes each line to the console as it is printed (GitLab #949).
+    public let stdoutMode: ExecStreamMode
+
+    /// Where the child's stderr goes besides the result: `.terminal` also
+    /// passes it through to the runtime's stderr as it arrives (GitLab #949).
+    public let stderrMode: ExecStreamMode
+
+    /// Receives live stdout lines in `.terminal` mode when an embedded host
+    /// (SOLARO) has installed a console sink; nil writes to standard output.
+    public let consoleSink: (@Sendable (String) -> Void)?
+
     /// The host's command interpreter, and the flag that makes it read a
     /// command from its argument.
     ///
@@ -148,7 +174,10 @@ public struct ExecConfig: Sendable {
         environment: [String: String]? = nil,
         timeout: Int = 30000,
         shell: String? = nil,
-        captureStderr: Bool = true
+        captureStderr: Bool = true,
+        stdoutMode: ExecStreamMode = .capture,
+        stderrMode: ExecStreamMode = .capture,
+        consoleSink: (@Sendable (String) -> Void)? = nil
     ) {
         self.command = command
         self.argv = argv
@@ -157,6 +186,9 @@ public struct ExecConfig: Sendable {
         self.timeout = timeout
         self.shell = shell ?? ExecConfig.defaultShell
         self.captureStderr = captureStderr
+        self.stdoutMode = stdoutMode
+        self.stderrMode = stderrMode
+        self.consoleSink = consoleSink
     }
 
     /// Builds a shell-free config from an argument vector.
@@ -167,7 +199,10 @@ public struct ExecConfig: Sendable {
         workingDirectory: String? = nil,
         environment: [String: String]? = nil,
         timeout: Int = 30000,
-        captureStderr: Bool = true
+        captureStderr: Bool = true,
+        stdoutMode: ExecStreamMode = .capture,
+        stderrMode: ExecStreamMode = .capture,
+        consoleSink: (@Sendable (String) -> Void)? = nil
     ) -> ExecConfig {
         ExecConfig(
             command: displayString(for: argv),
@@ -175,7 +210,10 @@ public struct ExecConfig: Sendable {
             workingDirectory: workingDirectory,
             environment: environment,
             timeout: timeout,
-            captureStderr: captureStderr
+            captureStderr: captureStderr,
+            stdoutMode: stdoutMode,
+            stderrMode: stderrMode,
+            consoleSink: consoleSink
         )
     }
 
@@ -191,6 +229,15 @@ public struct ExecConfig: Sendable {
             return "'" + element.replacingOccurrences(of: "'", with: #"'\''"#) + "'"
         }.joined(separator: " ")
     }
+}
+
+/// What happens to one of the child's output streams besides capture.
+public enum ExecStreamMode: String, Sendable {
+    /// Captured into the result only (the default).
+    case capture
+    /// Captured into the result *and* shown live: stdout line by line on the
+    /// console, stderr passed through to the runtime's stderr.
+    case terminal
 }
 
 // MARK: - Execute Action
@@ -253,12 +300,25 @@ public struct ExecConfig: Sendable {
 /// }.
 /// ```
 ///
+/// (* Argv form with options: shell-free, no timeout, own directory *)
+/// <Execute> the <r> for the <command: "python3"> with {
+///     args: ["train.py", "--name", "two words"],
+///     timeout: 0,
+///     workingDirectory: "./forge",
+///     environment: { PYTHONUNBUFFERED: "1" },
+///     stdout: "terminal",     (* echo each line live, still captured *)
+///     stderr: "terminal"      (* pass through to stderr, still captured *)
+/// }.
+/// ```
+///
 /// ## Result Object
 /// ```typescript
 /// {
 ///     error: Boolean,     // true if command failed
 ///     message: String,    // Human-readable status
-///     output: String,     // Command stdout/stderr
+///     output: String,     // stdout (+ stderr, or stderr alone on failure)
+///     stdout: String,     // stdout only, never mixed with stderr
+///     stderr: String,     // stderr only
 ///     exitCode: Int,      // Process exit code (-1 = timed out)
 ///     command: String     // Executed command
 /// }
@@ -349,13 +409,17 @@ public struct ExecuteAction: ActionImplementation, SynchronousAction {
                     arguments.append(contentsOf: arrayArgs)
                 } else if let arrayAnySendable = expr as? [any Sendable] {
                     hasWithClause = true
-                    for arg in arrayAnySendable {
-                        if let str = arg as? String {
-                            arguments.append(str)
-                        } else {
-                            arguments.append(String(describing: arg))
-                        }
-                    }
+                    arguments.append(contentsOf: Self.stringList(arrayAnySendable))
+                } else if let options = expr as? [String: any Sendable] {
+                    // An options object (GitLab #949): the argv form with the
+                    // settings the object form always had. `args` makes it
+                    // shell-free exactly like the array form; without `args`
+                    // the qualifier stays a shell command line, as it is with
+                    // no `with` clause at all.
+                    return try Self.config(
+                        executable: commandName, options: options,
+                        allowsCommandKey: false
+                    )
                 }
             }
 
@@ -393,13 +457,9 @@ public struct ExecuteAction: ActionImplementation, SynchronousAction {
             // If it's a dictionary with configuration
             if let exprConfig = expr as? [String: any Sendable],
                let command = exprConfig["command"] as? String {
-                return ExecConfig(
-                    command: command,
-                    workingDirectory: exprConfig["workingDirectory"] as? String,
-                    environment: exprConfig["environment"] as? [String: String],
-                    timeout: Self.timeoutMilliseconds(exprConfig["timeout"]),
-                    shell: exprConfig["shell"] as? String,
-                    captureStderr: (exprConfig["captureStderr"] as? Bool) ?? true
+                return try Self.config(
+                    executable: command, options: exprConfig,
+                    allowsCommandKey: true
                 )
             }
         }
@@ -453,6 +513,139 @@ public struct ExecuteAction: ActionImplementation, SynchronousAction {
         return fallback
     }
 
+    /// The keys an options object may carry. Closed, so a misspelled
+    /// `timout` is an error rather than a silently ignored setting that leaves
+    /// the 30 s default in force — the bug class GitLab #586 was about.
+    static let optionKeys: Set<String> = [
+        "command", "args", "workingDirectory", "environment", "timeout",
+        "shell", "captureStderr", "stdout", "stderr",
+    ]
+
+    /// Spellings people reach for, mapped to the key this action reads.
+    private static let optionAliases: [String: String] = [
+        "cwd": "workingDirectory", "dir": "workingDirectory",
+        "directory": "workingDirectory", "workdir": "workingDirectory",
+        "env": "environment", "arguments": "args", "argv": "args",
+    ]
+
+    /// Builds a config from an options object (GitLab #949).
+    ///
+    /// One reader for both spellings, so the argv form and the object form
+    /// cannot drift apart again:
+    ///
+    /// - `Execute the <r> for the <command: "make"> with { args: [...], … }` —
+    ///   `executable` is the qualifier, and `command` is not a key here
+    ///   (`allowsCommandKey: false`), since the qualifier already said it.
+    /// - `Execute the <r> with { command: "make", … }` — `executable` is the
+    ///   `command` value.
+    ///
+    /// In either, `args` makes the run shell-free: `executable` is tokenised
+    /// as the head of the argv and each `args` element is one literal
+    /// argument. Without `args`, `executable` is a shell command line.
+    static func config(
+        executable: String,
+        options: [String: any Sendable],
+        allowsCommandKey: Bool
+    ) throws -> ExecConfig {
+        for key in options.keys.sorted()
+        where !optionKeys.contains(key) || (key == "command" && !allowsCommandKey) {
+            var message = "Execute has no option '\(key)'"
+            if let alias = optionAliases[key] {
+                message += " — use '\(alias)'"
+            } else if key == "command" {
+                message += " here — the command is the qualifier of <command: \"…\">"
+            }
+            let known = optionKeys.subtracting(allowsCommandKey ? [] : ["command"]).sorted()
+            message += ". Options: \(known.joined(separator: ", "))"
+            throw ActionError.runtimeError(message)
+        }
+
+        let stdoutMode = try streamMode(options["stdout"], option: "stdout")
+        let stderrMode = try streamMode(options["stderr"], option: "stderr")
+        // Captured here, on the action's task: the reader thread that echoes
+        // lines does not inherit the TaskLocal.
+        let sink = stdoutMode == .terminal ? ConsoleObject.sink : nil
+        let workingDirectory = options["workingDirectory"].map { stringValue($0) }
+        let environment = stringMap(options["environment"])
+        let timeout = timeoutMilliseconds(options["timeout"])
+        let captureStderr = (options["captureStderr"] as? Bool) ?? true
+
+        if let rawArgs = options["args"] {
+            let args: [String]
+            if let list = rawArgs as? [String] {
+                args = list
+            } else if let list = rawArgs as? [any Sendable] {
+                args = stringList(list)
+            } else {
+                // A lone value is one argument, never re-tokenised.
+                args = [stringValue(rawArgs)]
+            }
+            let argv = tokenize(executable) + args
+            guard !argv.isEmpty else {
+                throw ActionError.missingRequiredField(
+                    "command - the executable name is empty"
+                )
+            }
+            return ExecConfig.direct(
+                argv: argv,
+                workingDirectory: workingDirectory,
+                environment: environment,
+                timeout: timeout,
+                captureStderr: captureStderr,
+                stdoutMode: stdoutMode,
+                stderrMode: stderrMode,
+                consoleSink: sink
+            )
+        }
+
+        return ExecConfig(
+            command: executable,
+            workingDirectory: workingDirectory,
+            environment: environment,
+            timeout: timeout,
+            shell: options["shell"] as? String,
+            captureStderr: captureStderr,
+            stdoutMode: stdoutMode,
+            stderrMode: stderrMode,
+            consoleSink: sink
+        )
+    }
+
+    private static func streamMode(_ raw: (any Sendable)?, option: String) throws -> ExecStreamMode {
+        guard let raw else { return .capture }
+        let text = stringValue(raw).lowercased()
+        guard let mode = ExecStreamMode(rawValue: text) else {
+            throw ActionError.runtimeError(
+                "Execute option '\(option)' is \"capture\" or \"terminal\", not \"\(text)\""
+            )
+        }
+        return mode
+    }
+
+    /// Argument list elements as the child will see them.
+    static func stringList(_ values: [any Sendable]) -> [String] {
+        values.map { stringValue($0) }
+    }
+
+    private static func stringValue(_ value: any Sendable) -> String {
+        if let str = value as? String { return str }
+        if let int = value as? Int { return String(int) }
+        if let double = value as? Double {
+            return double == double.rounded() && abs(double) < 1e15 ? String(Int(double)) : String(double)
+        }
+        return String(describing: value)
+    }
+
+    /// An `environment` object as name/value strings. The object form used to
+    /// cast to `[String: String]`, which drops the *whole* environment as soon
+    /// as one value is not a string (`{ JOBS: 4 }`); numbers and booleans now
+    /// become their text, as a shell would see them.
+    static func stringMap(_ raw: (any Sendable)?) -> [String: String]? {
+        if let map = raw as? [String: String] { return map }
+        guard let map = raw as? [String: any Sendable] else { return nil }
+        return map.mapValues { stringValue($0) }
+    }
+
     /// Splits a string into argv tokens on whitespace.
     ///
     /// Deliberately does *not* honour quotes: tokens are handed to the process
@@ -462,7 +655,15 @@ public struct ExecuteAction: ActionImplementation, SynchronousAction {
         input.split(whereSeparator: { $0.isWhitespace }).map(String.init)
     }
 
+    /// Runs the child counted as busy work for the shutdown drain: a handler
+    /// waiting on a live child is still running, and the child is bounded by
+    /// its own `timeout` (or was told to have none), so the drain defers to it
+    /// rather than abandoning the handler mid-command (GitLab #947).
     private static func runCommandSync(_ config: ExecConfig) -> ExecResult {
+        RuntimeProgress.whileBusy { runChildProcess(config) }
+    }
+
+    private static func runChildProcess(_ config: ExecConfig) -> ExecResult {
         let process = Process()
 
         if let argv = config.argv, let executable = argv.first {
@@ -542,14 +743,32 @@ public struct ExecuteAction: ActionImplementation, SynchronousAction {
         let stderrBox = DataBox()
         let readGroup = DispatchGroup()
 
+        // `terminal` mode shows a stream live as well as capturing it
+        // (GitLab #949): stdout line by line on the console, so a long step
+        // shows its progress; stderr passed through as it arrives.
+        let stdoutEcho: (@Sendable (Data) -> Void)?
+        if config.stdoutMode == .terminal {
+            let lines = LineEcho(sink: config.consoleSink)
+            stdoutEcho = { chunk in lines.feed(chunk) }
+        } else {
+            stdoutEcho = nil
+        }
+        let stderrEcho: (@Sendable (Data) -> Void)?
+        if config.stderrMode == .terminal {
+            stderrEcho = { @Sendable chunk in FileHandle.standardError.write(chunk) }
+        } else {
+            stderrEcho = nil
+        }
+
         readGroup.enter()
         startThread(named: "aro.exec.stdout") {
-            drain(stdoutPipe.fileHandleForReading, into: stdoutBox)
+            drain(stdoutPipe.fileHandleForReading, into: stdoutBox, echo: stdoutEcho)
+            stdoutEcho?(Data())  // EOF: flush a final line with no newline
             readGroup.leave()
         }
         readGroup.enter()
         startThread(named: "aro.exec.stderr") {
-            drain(stderrPipe.fileHandleForReading, into: stderrBox)
+            drain(stderrPipe.fileHandleForReading, into: stderrBox, echo: stderrEcho)
             readGroup.leave()
         }
 
@@ -615,6 +834,8 @@ public struct ExecuteAction: ActionImplementation, SynchronousAction {
             error: hasError,
             message: message,
             output: output,
+            stdout: stdout,
+            stderr: stderr,
             exitCode: exitCode,
             command: config.command
         )
@@ -675,11 +896,52 @@ private func childProcessGroup(of pid: pid_t) -> pid_t? {
 
 /// Reads a handle to EOF in chunks, appending to a lock-protected box so a
 /// partial read stays safe to take while the reader is still running.
-private func drain(_ handle: FileHandle, into box: DataBox) {
+private func drain(_ handle: FileHandle, into box: DataBox, echo: (@Sendable (Data) -> Void)? = nil) {
     while true {
         let chunk = handle.availableData
         if chunk.isEmpty { return }
         box.append(chunk)
+        echo?(chunk)
+    }
+}
+
+/// Echoes a byte stream to the console one complete line at a time.
+///
+/// Lines, not chunks, because a console sink (SOLARO's panel, a notebook
+/// cell) takes one message per call, and a chunk boundary can fall anywhere
+/// — mid-line, mid-character. An empty `feed` is end of stream and flushes
+/// whatever is left.
+private final class LineEcho: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = Data()
+    private let sink: (@Sendable (String) -> Void)?
+
+    init(sink: (@Sendable (String) -> Void)?) { self.sink = sink }
+
+    func feed(_ chunk: Data) {
+        lock.lock()
+        var lines: [Data] = []
+        if chunk.isEmpty {
+            if !pending.isEmpty { lines.append(pending); pending = Data() }
+        } else {
+            pending.append(chunk)
+            while let newline = pending.firstIndex(of: UInt8(ascii: "\n")) {
+                lines.append(pending[pending.startIndex..<newline])
+                pending = Data(pending[pending.index(after: newline)...])
+            }
+        }
+        lock.unlock()
+        for line in lines { emit(line) }
+    }
+
+    private func emit(_ line: Data) {
+        var text = String(decoding: line, as: UTF8.self)
+        if text.hasSuffix("\r") { text.removeLast() }
+        if let sink {
+            sink(text)
+        } else {
+            FileHandle.standardOutput.write(Data((text + "\n").utf8))
+        }
     }
 }
 

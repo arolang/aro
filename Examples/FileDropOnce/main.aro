@@ -1,0 +1,34 @@
+(* FileDropOnce - one Write, one File Event Handler run (GitLab #914) *)
+(* Writes a file into a watched directory, then overwrites it, and counts how
+   many times the handler ran by storing each run into a repository. Each
+   Write is one run naming the real file: `created` the first time,
+   `modified` the second. *)
+
+(Application-Start: File Drop Once) {
+    Make the <drop> to the <directory: "./drop-once">.
+    Start the <file-monitor> with "./drop-once".
+    Sleep the <settle> for 1.
+
+    Create the <rows> with "id,name\n1,harbor\n".
+    Write the <rows> to the <file: "./drop-once/harbor.csv">.
+    Sleep the <first-wait> for 2.
+
+    Create the <more-rows> with "id,name\n1,harbor\n2,station\n".
+    Write the <more-rows> to the <file: "./drop-once/harbor.csv">.
+    Sleep the <second-wait> for 2.
+
+    Retrieve the <runs> from the <drop-repository>.
+    Compute the <count: length> from <runs>.
+    Log "handler runs: " ++ <count> to the <console>.
+    Return an <OK: status> for the <startup>.
+}
+
+(Record Drop: File Event Handler) {
+    Extract the <path> from the <event: path>.
+    Extract the <kind> from the <event: kind>.
+    Compute the <name: basename> from <path>.
+    Log <kind> ++ " " ++ <name> to the <console>.
+    Create the <run> with { kind: <kind>, file: <name> }.
+    Store the <run> into the <drop-repository>.
+    Return an <OK: status> for the <drop>.
+}

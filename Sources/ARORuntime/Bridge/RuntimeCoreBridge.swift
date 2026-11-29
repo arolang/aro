@@ -454,6 +454,16 @@ public func aro_runtime_shutdown(_ runtimePtr: UnsafeMutableRawPointer?) {
     }
 
     Unmanaged<AROCRuntimeHandle>.fromOpaque(ptr).release()
+
+    // The exit-time drain abandoned handlers that were still in flight
+    // (GitLab #947). The generated `main` returns 0 unconditionally after
+    // this call, so the failure is turned into the exit status here — after
+    // the store flush above, so writable stores still persist. Only in a
+    // compiled binary: a test or host process calling this bridge must not be
+    // terminated from under itself.
+    if ShutdownDrain.abandonedCount > 0, DynamicLoading.linkMode != .interpreter {
+        exit(1)
+    }
 }
 
 /// Load plugins from the application directory
@@ -556,28 +566,17 @@ public func aro_runtime_await_pending_events(_ runtimePtr: UnsafeMutableRawPoint
     // rather than inheriting the current task context. This prevents deadlocks
     // on Linux where the default Task might try to use the blocked thread.
     //
-    // Loops with stall detection so long-running cascades (e.g. a crawler
-    // driven by fire-and-forget repository observers) aren't cut off after
-    // the per-call timeout. Uses `isQuiescent` rather than the raw handler
-    // count so we don't exit during the lull between fan-out waves while
-    // fire-and-forget publishes are queued but haven't yet incremented
-    // in-flight tracking. Bails only when the pending count stops decreasing
-    // across two windows — that's the signal that work has stalled.
+    // The same drain the interpreter runs (ShutdownDrain.swift, GitLab #947):
+    // it waits while the cascade makes progress and gives up only after
+    // ARO_EVENT_HANDLER_TIMEOUT seconds without any. `timeout` — the constant
+    // older generated code passes — is deliberately not the stall window any
+    // more, so a binary built before this change obeys the variable too. An
+    // abandonment is recorded and turned into a non-zero exit by
+    // `aro_runtime_shutdown`.
+    _ = timeout
     Task.detached { @Sendable in
-        var previousPending = -1
-        var finalResult = true
-        while true {
-            let completed = await runtimeHandle.runtime.awaitPendingEvents(timeout: timeout)
-            if completed { finalResult = true; break }
-            if await runtimeHandle.runtime.isQuiescent() { finalResult = true; break }
-            let pending = await runtimeHandle.runtime.getPendingHandlerCount()
-            if pending == previousPending {
-                finalResult = false
-                break
-            }
-            previousPending = pending
-        }
-        resultBox.set(finalResult)
+        let outcome = await ShutdownDrain.run(on: runtimeHandle.runtime.eventBus)
+        resultBox.set(outcome == .drained)
         semaphore.signal()
     }
 

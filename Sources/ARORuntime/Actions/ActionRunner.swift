@@ -455,6 +455,9 @@ extension ActionRunner {
         // registered the check is one uncontended lock read and behaviour is
         // unchanged.
         let canonicalVerb = Self.canonicalizeVerb(verb)
+        // The fast paths below bypass ActionRegistry.execute, which is where
+        // progress is otherwise counted for the shutdown drain (GitLab #947).
+        defer { RuntimeProgress.tick() }
         if !registry.hasMiddleware,
            let syncResult = executeSynchronouslyIfSupported(
             canonicalVerb: canonicalVerb, result: result, object: object, context: context

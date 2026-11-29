@@ -28,6 +28,29 @@ public enum RuntimeDefaults {
     /// `EventBus.publishAndWait(timeout:)`.
     public static let eventHandlerTimeout: TimeInterval = 10.0
 
+    /// How long the exit-time drain waits *without progress* before it
+    /// abandons the handlers still in flight and fails the run (ARO-0088 §7,
+    /// GitLab #947). Progress is any action finishing or a child process
+    /// still running, so a busy cascade is never cut off by this. Override
+    /// with `ARO_EVENT_HANDLER_TIMEOUT` (seconds); `0` waits indefinitely
+    /// while any handler is in flight.
+    public nonisolated(unsafe) static var shutdownDrainTimeout: TimeInterval = {
+        if let raw = ProcessInfo.processInfo.environment["ARO_EVENT_HANDLER_TIMEOUT"]?
+            .trimmingCharacters(in: .whitespaces),
+           let n = Double(raw), n >= 0, n.isFinite { return n }
+        return eventHandlerTimeout
+    }()
+
+    /// How long a watched directory must be quiet before the raw watcher
+    /// events collected for it are classified and reported (GitLab #914).
+    /// Long enough to outlast an atomic write's create-then-rename, short
+    /// enough that a handler still reacts promptly. See FileEventCoalescer.
+    public static let fileEventQuietWindow: TimeInterval = 0.3
+
+    /// The longest a burst of file events is held back under constant churn:
+    /// a directory that is never quiet still reports this often.
+    public static let fileEventMaxDelay: TimeInterval = 2.0
+
     /// Default deadline for invoking a Python plugin's subprocess
     /// action. Long-running plugins should declare a higher value
     /// in their `plugin.yaml` (follow-up).

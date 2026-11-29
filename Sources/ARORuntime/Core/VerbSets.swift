@@ -23,9 +23,16 @@ public enum VerbSets {
     /// user's name. They cannot go in `mustRunForEffect` instead — that list is
     /// for verbs which bind no result, and the whole point of `Prompt` is the
     /// result it binds.
+    /// `execute` and its synonyms are the fourth (GitLab #949): ARO-0010's own
+    /// examples — `Execute the <r> with "df -h".`, `Execute the <r> with
+    /// { command: "make", timeout: 0 }.` — put the command in expression
+    /// position, so the fast path bound the string or the options object to
+    /// `<r>`, ran nothing, and the next `<r: output>` read failed with
+    /// "Undefined member".
     public static let requestVerbs: Set<String> = [
         "call", "invoke", "request", "probe", "fetch", "retrieve", "listen", "parse", "exists",
         "prompt", "ask", "select", "choose",
+        "execute", "exec", "shell", "run",
     ]
 
     /// Mutation verbs — always execute so they can handle rebinding internally

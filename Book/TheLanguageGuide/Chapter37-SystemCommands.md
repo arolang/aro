@@ -88,8 +88,14 @@ Every `<Exec>` action returns a structured result object:
 |-------|------|-------------|
 | `error` | Boolean | `true` if command failed (non-zero exit code, or timed out) |
 | `message` | String | Human-readable status message |
-| `output` | String | Command stdout (or stderr if error) |
+| `output` | String | Command stdout, then stderr (stderr alone if the command failed) |
+| `stdout` | String | Standard output only — never mixed with stderr |
+| `stderr` | String | Standard error only |
 | `exitCode` | Int | Process exit code (0 = success, -1 = timeout) |
+
+Read `stdout` when you parse what a command prints: `output` appends stderr,
+so a tool that writes JSON to stdout and warnings to stderr only parses
+cleanly from `stdout`.
 | `command` | String | The executed command string |
 
 ### Accessing Result Fields
@@ -184,12 +190,38 @@ Exec the <result> on the <system> with {
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `command` | String | (required) | The shell command to execute |
+| `command` | String | (required) | The command to execute (not used with `<command: "…">`) |
+| `args` | List | — | Arguments, one element per argument; runs without a shell |
 | `workingDirectory` | String | current | Working directory for the command |
 | `timeout` | Int | 30000 | Timeout in milliseconds; `0` waits indefinitely |
-| `shell` | String | /bin/sh | Shell to use for execution |
+| `shell` | String | /bin/sh | Shell to use for execution (ignored with `args`) |
 | `environment` | Object | (inherited) | Additional environment variables |
 | `captureStderr` | Boolean | true | Include stderr in output |
+| `stdout` | String | `"capture"` | `"terminal"` also prints each line live |
+| `stderr` | String | `"capture"` | `"terminal"` also passes stderr through live |
+
+An unknown option is an error, so a misspelled `timout` cannot silently leave
+the 30-second default in place.
+
+### Arguments with Options
+
+The argument-vector form takes the same options. Put the arguments in `args`:
+
+```aro
+Execute the <training> for the <command: "python3"> with {
+    args: ["train.py", "--run-name", "nightly run"],
+    timeout: 0,
+    workingDirectory: "./forge",
+    environment: { PYTHONUNBUFFERED: "1" },
+    stdout: "terminal",
+    stderr: "terminal"
+}.
+```
+
+No shell is involved, so `"nightly run"` reaches the program as one argument
+without any quoting. With `stdout: "terminal"` each line appears on the console
+while the command runs, and the whole of it is still in `<training: stdout>`
+afterwards.
 
 ## Context-Aware Output
 

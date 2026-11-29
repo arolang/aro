@@ -327,13 +327,23 @@ Execute the <result> on the <system> with {
     workingDirectory: "/path",
     timeout: 30000
 }.
+
+(* Argument vector with options: no shell, same option names *)
+Execute the <result> for the <command: "tool"> with {
+    args: ["--name", "two words"],
+    timeout: 0,
+    stdout: "terminal",
+    stderr: "terminal"
+}.
 ```
 
 **Result Object:**
 The Execute action returns a structured result with the following fields:
 - `result.error` - Boolean: true if command failed (non-zero exit code)
 - `result.message` - Human-readable status message
-- `result.output` - Command stdout (or stderr if error)
+- `result.output` - Command stdout, then stderr (stderr alone if the command failed)
+- `result.stdout` - Standard output only
+- `result.stderr` - Standard error only
 - `result.exitCode` - Process exit code (0 = success, -1 = timeout)
 - `result.command` - The executed command string
 

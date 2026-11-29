@@ -2169,8 +2169,10 @@ public final class LLVMCodeGenerator {
     /// Phase 5 — wait for pending events to drain, then run the
     /// Application-End: Success handler if one is defined.
     private func emitApplicationEnd(program: AnalyzedProgram, runtime: IRValue, at ip: InsertionPoint) {
-        // Wait for pending events (10 second timeout)
-        // Must complete BEFORE Application-End so all handlers finish first
+        // Wait for pending events. Must complete BEFORE Application-End so all
+        // handlers finish first. The constant is no longer the stall window:
+        // the runtime's drain reads ARO_EVENT_HANDLER_TIMEOUT and waits while
+        // the cascade makes progress (ShutdownDrain.swift, GitLab #947).
         _ = ctx.module.insertCall(
             externals.runtimeAwaitPendingEvents,
             on: [runtime, ctx.doubleType.constant(10.0)],
@@ -2380,25 +2382,26 @@ public final class LLVMCodeGenerator {
 
                     // File Event Handlers: which event, from the feature set name.
                     if kind == .fileEvent {
+                        // Same rule as the interpreter's
+                        // registerFileEventHandlers: each kind the name asks
+                        // for, and all three when it asks for none. This used
+                        // to take the first match only and skip a name with
+                        // none — so `(File Changed: File Event Handler)`
+                        // never ran in a binary while it ran in `aro run`
+                        // (GitLab #570, #914).
                         let featureName = analyzed.featureSet.name.lowercased()
-                        let fileEventType: String
-                        if featureName.contains("created") {
-                            fileEventType = "file.created"
-                        } else if featureName.contains("modified") {
-                            fileEventType = "file.modified"
-                        } else if featureName.contains("deleted") {
-                            fileEventType = "file.deleted"
-                        } else {
-                            continue
-                        }
+                        let allKinds = ["created", "modified", "deleted"]
+                        let named = allKinds.filter { featureName.contains($0) }
                         let funcName = featureSetFunctionName(analyzed.featureSet.name)
                         if let handlerFunc = ctx.module.function(named: funcName) {
-                            let eventTypeStr = ctx.stringConstant(fileEventType)
-                            _ = ctx.module.insertCall(
-                                externals.runtimeRegisterHandler,
-                                on: [runtime, eventTypeStr, handlerFunc],
-                                at: ip
-                            )
+                            for fileKind in named.isEmpty ? allKinds : named {
+                                let eventTypeStr = ctx.stringConstant("file.\(fileKind)")
+                                _ = ctx.module.insertCall(
+                                    externals.runtimeRegisterHandler,
+                                    on: [runtime, eventTypeStr, handlerFunc],
+                                    at: ip
+                                )
+                            }
                         }
                         continue
                     }
