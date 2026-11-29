@@ -2169,8 +2169,10 @@ public final class LLVMCodeGenerator {
     /// Phase 5 — wait for pending events to drain, then run the
     /// Application-End: Success handler if one is defined.
     private func emitApplicationEnd(program: AnalyzedProgram, runtime: IRValue, at ip: InsertionPoint) {
-        // Wait for pending events (10 second timeout)
-        // Must complete BEFORE Application-End so all handlers finish first
+        // Wait for pending events. Must complete BEFORE Application-End so all
+        // handlers finish first. The constant is no longer the stall window:
+        // the runtime's drain reads ARO_EVENT_HANDLER_TIMEOUT and waits while
+        // the cascade makes progress (ShutdownDrain.swift, GitLab #947).
         _ = ctx.module.insertCall(
             externals.runtimeAwaitPendingEvents,
             on: [runtime, ctx.doubleType.constant(10.0)],

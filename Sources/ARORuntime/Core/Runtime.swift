@@ -257,7 +257,11 @@ public final class Runtime: @unchecked Sendable {
                     consecutiveIdleChecks += 1
                     if consecutiveIdleChecks >= idleThreshold {
                         // No events processed for 1 second - application is idle
-                        // Stop the loop (equivalent to graceful shutdown)
+                        // Stop the loop (equivalent to graceful shutdown).
+                        // The handlers an earlier drain gave up on have
+                        // finished after all, so nothing was abandoned
+                        // (GitLab #947).
+                        ShutdownDrain.reset()
                         break
                     }
                 } else {

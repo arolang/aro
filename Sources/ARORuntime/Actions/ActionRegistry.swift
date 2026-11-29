@@ -599,6 +599,8 @@ extension ActionRegistry {
         // and `ActionInvocation.verb` use the canonical lowercase form, so a hook
         // registered for ["log"] matches a statement written `Log …` or `Print …`.
         let canonicalVerb = ActionRunner.canonicalizeVerb(verb)
+        // Every finished action is progress to the shutdown drain (GitLab #947).
+        defer { RuntimeProgress.tick() }
 
         let resolved: (
             action: (any ActionImplementation)?,

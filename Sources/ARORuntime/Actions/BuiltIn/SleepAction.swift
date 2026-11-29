@@ -108,7 +108,13 @@ public struct SleepAction: ActionImplementation {
 
         // Cooperative sleep — suspends this Task only; the thread is released
         // so other concurrent Tasks (HTTP handlers, event handlers) run freely.
+        //
+        // Counted as busy for the shutdown drain: the delay is the statement's
+        // effect and it ends on its own, so a sleeping handler is running, not
+        // stalled (GitLab #947).
+        RuntimeProgress.beginBusy()
         try? await Task.sleep(nanoseconds: UInt64(max(0, durationSeconds) * 1_000_000_000))
+        RuntimeProgress.endBusy()
 
         // Bind result: { slept: N } where N mirrors the raw value provided
         // (e.g., 30 for "30 seconds", 500 for "500 milliseconds").

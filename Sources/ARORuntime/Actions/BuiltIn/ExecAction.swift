@@ -462,7 +462,15 @@ public struct ExecuteAction: ActionImplementation, SynchronousAction {
         input.split(whereSeparator: { $0.isWhitespace }).map(String.init)
     }
 
+    /// Runs the child counted as busy work for the shutdown drain: a handler
+    /// waiting on a live child is still running, and the child is bounded by
+    /// its own `timeout` (or was told to have none), so the drain defers to it
+    /// rather than abandoning the handler mid-command (GitLab #947).
     private static func runCommandSync(_ config: ExecConfig) -> ExecResult {
+        RuntimeProgress.whileBusy { runChildProcess(config) }
+    }
+
+    private static func runChildProcess(_ config: ExecConfig) -> ExecResult {
         let process = Process()
 
         if let argv = config.argv, let executable = argv.first {

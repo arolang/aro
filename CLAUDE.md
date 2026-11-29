@@ -417,7 +417,10 @@ they run at their own statement and force what they read first, so observable
 output stays in source order. `Emit` does not wait for its handlers; `Deliver`
 is the same statement awaited, for when the next statement depends on what a
 handler did (ARO-0088 §7, GitLab #905). Shutdown drains the cascade either
-way. Deferral is an allowlist of value-producing verbs
+way, for as long as it makes progress (an action finishing, a child process
+`Execute` is waiting on, a `Sleep`); after `ARO_EVENT_HANDLER_TIMEOUT` seconds
+without any (default 10, `0` = wait indefinitely) it abandons the handlers
+still in flight and the run exits 1, in both modes (GitLab #947). Deferral is an allowlist of value-producing verbs
 (`LazyActionPolicy.deferrableVerbs`); `Sleep` is deliberately excluded because
 the delay *is* the effect.
 

@@ -376,6 +376,11 @@ struct RunCommand: AsyncParsableCommand {
                     debug: debug
                 )
             }
+        } catch let exit as ExitCode {
+            // `runApplication` has already said why (a failed handler, an
+            // abandoned drain); the generic branch below would add a second,
+            // meaningless "Error: ExitCode(rawValue: 1)" line.
+            throw exit
         } catch let error as ActionError {
             let description = CLIErrorFormatter.describe(error)
             if TTYDetector.stderrIsTTY {
@@ -430,6 +435,12 @@ struct RunCommand: AsyncParsableCommand {
             let plural = failed.count == 1 ? "handler" : "handlers"
             FileHandle.standardError.write(Data(
                 "[ARO] \(failed.count) event \(plural) failed: \(names)\n".utf8))
+            throw ExitCode.failure
+        }
+
+        // Nor did one whose exit-time drain gave up on handlers that were
+        // still in flight (GitLab #947) — the drain printed why.
+        if ShutdownDrain.abandonedCount > 0 {
             throw ExitCode.failure
         }
     }
