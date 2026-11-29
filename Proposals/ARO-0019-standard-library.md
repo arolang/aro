@@ -327,6 +327,22 @@ An amount held as `Currency` cannot do that. It is a number, not a rendering,
 and it serialises as a JSON, CSV and YAML number at its own scale — `99.95`,
 in both `aro run` and an `aro build` binary.
 
+#### One spelling of a `Float` in every sink
+
+Full precision is not the same as noise. Every machine-facing sink — `Write`
+to a JSON, JSONL, CSV or YAML file, and an HTTP response body, in both
+`aro run` and an `aro build` binary — spells a `Float` the same way: the
+**shortest decimal that reads back as the same value**, with `.0` on a whole
+value so it stays distinguishable from an `Integer`; in JSON, a value that is
+not finite is `null`. A literal `99.95` is `99.95` everywhere, `1.0 / 3.0` is
+`0.3333333333333333`, and `3.0` is `3.0` while the integer `3` is `3`.
+
+HTTP bodies used to take whatever the platform's JSON serializer printed:
+`99.950000000000003` on macOS, `99.95` on Linux, and `3` for `3.0` on both —
+so one program served two spellings of one value depending on where it ran,
+and neither matched the file it wrote (GitLab #908). Key order and string
+escaping in a body are unchanged; only the number text is ARO's.
+
 #### `fixed` keeps its job
 
 | Qualifier | Purpose | Example |

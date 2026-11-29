@@ -845,6 +845,14 @@ scale, in both execution modes. `fixed` keeps its job — settling a
 `round`/`rounded`/`precision` still redirect to `fixed`;
 `money`/`currency`/`decimal`/`exact` redirect to `as Currency`.
 
+**A `Float` has one spelling in every sink** (ARO-0019, GitLab #908): files
+and HTTP bodies, both modes, write `FormatSerializer.renderDouble` — the
+shortest round-tripping decimal, `.0` on a whole value (`3.0`, never `3`),
+`null` in JSON when not finite. HTTP bodies still go through
+`JSONSerialization` for key order and escaping; `ResponsePayload.DoubleSpelling`
+swaps each `Double` in as a nonce-tagged placeholder and respells the bytes,
+because Darwin printed `99.950000000000003` where Linux printed `99.95`.
+
 Encoding qualifiers are specified in `Proposals/ARO-0019-standard-library.md` §3.1,
 collection/text qualifiers in §3.2. A template whose path ends `.html` or `.htm`
 escapes what it prints; `.tpl`, `.txt` and `.md` do not, so a `.tpl` emitting HTML

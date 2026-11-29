@@ -1032,30 +1032,19 @@ private func unwrapSendableForJSON(_ value: any Sendable) -> Any {
     }
 }
 
-/// Convert Any (from JSON) to Sendable
+/// Convert Any (from JSON) to Sendable — the interpreter's conversion.
+///
+/// This was a private copy that asked `as? Int` before `as? Double`, and an
+/// `NSNumber` holding a whole `Double` answers the Int cast: a client that
+/// sent `{"price":10.0}` had `10.0` in `aro run` and `10` in `aro build`.
+/// JSONSerialization spelled both `10`, so nobody saw it until HTTP bodies
+/// started spelling Doubles the way files do (GitLab #908). The interpreter
+/// reads request bodies through `SendableConverter.fromJSON`
+/// (`RequestBodyValue`), which reads the number's `objCType`, so the compiled
+/// server now does the same — which also makes a JSON `null` the same value
+/// in both modes.
 private func convertAnyToSendable(_ value: Any) -> any Sendable {
-    switch value {
-    case let str as String:
-        return str
-    case let int as Int:
-        return int
-    case let double as Double:
-        return double
-    case let bool as Bool:
-        return bool
-    case let dict as [String: Any]:
-        var result: [String: any Sendable] = [:]
-        for (k, v) in dict {
-            result[k] = convertAnyToSendable(v)
-        }
-        return result
-    case let array as [Any]:
-        return array.map { convertAnyToSendable($0) }
-    case is NSNull:
-        return "" // Represent null as empty string
-    default:
-        return String(describing: value)
-    }
+    SendableConverter.fromJSON(value)
 }
 
 // MARK: - Compiled-binary bootstrap registries

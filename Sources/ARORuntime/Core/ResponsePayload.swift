@@ -87,10 +87,12 @@ public enum ResponsePayload {
     /// The JSON text of a collection, as the flat form spells it.
     ///
     /// Returns nil when the collection holds something `JSONSerialization`
-    /// refuses — a non-finite `Double`, in practice, since
-    /// `SendableConverter.toJSON` maps everything else onto a JSON type.
+    /// refuses. Since GitLab #908 a non-finite `Double` is no longer one of
+    /// them — it is spelled `null` — and `SendableConverter.toJSON` maps
+    /// everything else onto a JSON type, so this is a defensive answer.
     public static func jsonText(for array: [any Sendable]) -> String? {
-        let jsonArray = foundationArray(array)
+        let spelling = DoubleSpelling()
+        let jsonArray = foundationArray(array, spelling)
         // try? is acceptable: a collection that cannot be serialised is
         // reported by the caller, which knows what it was rendering. The old
         // code logged `[ReturnAction] Warning:` here and substituted "[]";
@@ -98,7 +100,7 @@ public enum ResponsePayload {
         // and the HTTP renderers now fail the whole body instead of silently
         // shipping an empty list.
         guard let jsonData = try? JSONSerialization.data(withJSONObject: jsonArray),
-              let jsonString = String(data: jsonData, encoding: .utf8) else {
+              let jsonString = String(data: spelling.respell(jsonData), encoding: .utf8) else {
             FileHandle.standardError.write(
                 Data("[ResponsePayload] Warning: collection is not JSON-serializable\n".utf8))
             return nil
@@ -136,15 +138,18 @@ public enum ResponsePayload {
     /// against 1.67 ms saved, so the step is ~15% cheaper overall.
     ///
     /// What this gives up: nothing about the *output*. `JSONSerialization`
-    /// remains the only thing that formats a number, escapes a string or
-    /// orders keys, which is the whole reason the graph was changed instead of
-    /// the serialiser. Hand-writing JSON would have been faster still (3.75 ms
-    /// against 5.86 ms for the whole step, measured) and was rejected: Darwin's
+    /// remains the only thing that escapes a string or orders keys, which is
+    /// the whole reason the graph was changed instead of the serialiser.
+    /// Numbers are the one exception, and a deliberate one: a `Double` is
+    /// spelled by `FormatSerializer.renderDouble` through `DoubleSpelling`,
+    /// because the two Foundations print them differently (GitLab #908).
+    /// Hand-writing JSON would have been faster still (3.75 ms against
+    /// 5.86 ms for the whole step, measured) and was rejected: Darwin's
     /// `.sortedKeys` is a *collation* order rather than a byte order — it puts
     /// `item2` before `item10` and `a_b` before `a-b` — and corelibs-foundation
     /// collates differently again, so no single hand-rolled comparator can be
-    /// byte-identical on both platforms. Number formatting has the same split
-    /// (see `FormatSerializer.renderDouble`, GitLab #517).
+    /// byte-identical on both platforms. Number formatting had the same split
+    /// (see `DoubleSpelling` below, GitLab #517, #908).
     ///
     /// What it does *not* give up but cannot prove from a Mac: the bridge is a
     /// Darwin concept, and under corelibs-foundation `NSNumber` is a different
@@ -155,8 +160,9 @@ public enum ResponsePayload {
     /// evidence; it runs in CI.
     ///
     /// Throws what `JSONSerialization` throws: a payload holding a value it
-    /// refuses — a non-finite `Double`, in practice — is the caller's to
-    /// report, since only the caller knows what it was rendering.
+    /// refuses is the caller's to report, since only the caller knows what it
+    /// was rendering. A non-finite `Double` used to be that value; it is
+    /// spelled `null` now, as in a file (GitLab #908).
     /// ## Exact amounts take the other writer (GitLab #906)
     ///
     /// `JSONSerialization` cannot encode an `AROCurrency` — it is a Swift
@@ -187,16 +193,18 @@ public enum ResponsePayload {
             return try exactJSONBody(payload, whenEmpty: extras)
         }
 
+        let spelling = DoubleSpelling()
         let json = NSMutableDictionary(capacity: payload.count)
         for (key, value) in payload {
-            insert(value, as: key, into: json)
+            insert(value, as: key, into: json, spelling)
         }
         if json.count == 0 {
             for extra in extras {
                 json[extra.key] = extra.value as NSString
             }
         }
-        return try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
+        return spelling.respell(
+            try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]))
     }
 
     /// Whether `value`, or anything nested in it, is an exact amount
@@ -319,27 +327,30 @@ public enum ResponsePayload {
         return parsed
     }
 
-    private static func insert(_ value: any Sendable, as key: String, into json: NSMutableDictionary) {
+    private static func insert(
+        _ value: any Sendable, as key: String, into json: NSMutableDictionary,
+        _ spelling: DoubleSpelling
+    ) {
         switch value {
         case let str as String:
-            json[key] = inlineJSON(str)
+            json[key] = inlineJSON(str, spelling)
         case let int as Int:
             json[key] = int as NSNumber
         case let double as Double:
-            json[key] = double as NSNumber
+            json[key] = spelling.placeholder(for: double)
         case let bool as Bool:
             json[key] = bool as NSNumber
         case let dict as [String: any Sendable]:
             for (nestedKey, nested) in dict {
-                insert(nested, as: "\(key).\(nestedKey)", into: json)
+                insert(nested, as: "\(key).\(nestedKey)", into: json, spelling)
             }
         case let array as [any Sendable]:
             // The point of GitLab #711: the array goes into the body as an
             // array. It used to be serialised to text here and parsed back one
             // step later.
-            json[key] = foundationArray(array)
+            json[key] = foundationArray(array, spelling)
         default:
-            json[key] = inlineJSON(String(describing: value))
+            json[key] = inlineJSON(String(describing: value), spelling)
         }
     }
 
@@ -347,10 +358,12 @@ public enum ResponsePayload {
     /// walk (GitLab #904). Was `array.map { SendableConverter.toJSON($0) }`,
     /// which produced a Swift array for Foundation to bridge element by
     /// element.
-    private static func foundationArray(_ array: [any Sendable]) -> NSMutableArray {
+    private static func foundationArray(
+        _ array: [any Sendable], _ spelling: DoubleSpelling
+    ) -> NSMutableArray {
         let out = NSMutableArray(capacity: array.count)
         for element in array {
-            out.add(foundationValue(element))
+            out.add(foundationValue(element, spelling))
         }
         return out
     }
@@ -362,24 +375,26 @@ public enum ResponsePayload {
     /// Swift ones. The leaves `toJSON` reaches by a rule rather than by a type
     /// (`Date`, `Data`, and `String(describing:)` for everything else) are
     /// delegated to it, so that rule keeps a single definition.
-    private static func foundationValue(_ value: any Sendable) -> Any {
+    private static func foundationValue(
+        _ value: any Sendable, _ spelling: DoubleSpelling
+    ) -> Any {
         switch value {
         case let str as String:
             return str as NSString
         case let int as Int:
             return int as NSNumber
         case let double as Double:
-            return double as NSNumber
+            return spelling.placeholder(for: double)
         case let bool as Bool:
             return bool as NSNumber
         case let dict as [String: any Sendable]:
             let out = NSMutableDictionary(capacity: dict.count)
             for (key, nested) in dict {
-                out[key] = foundationValue(nested)
+                out[key] = foundationValue(nested, spelling)
             }
             return out
         case let array as [any Sendable]:
-            return foundationArray(array)
+            return foundationArray(array, spelling)
         default:
             // NSNull, Date, Data and the `String(describing:)` fallback. Each
             // lands on a JSON scalar, which bridges to its Foundation object
@@ -398,14 +413,146 @@ public enum ResponsePayload {
     /// The parsed form already *is* Foundation containers — it came out of
     /// `JSONSerialization` — so this case needed no change for GitLab #904;
     /// only the unparsed string is bridged here instead of later.
-    private static func inlineJSON(_ str: String) -> Any {
+    private static func inlineJSON(_ str: String, _ spelling: DoubleSpelling) -> Any {
         guard str.hasPrefix("{") || str.hasPrefix("[") else { return str as NSString }
         // try? is acceptable: this is a probe. A string that merely starts
         // with "{" or "[" need not be JSON, and the string is returned
         // unchanged when it is not, so nothing is lost.
         guard let data = str.data(using: .utf8),
               let parsed = try? JSONSerialization.jsonObject(with: data) else { return str as NSString }
-        return parsed
+        // The parsed numbers are `NSNumber`s that `JSONSerialization` would
+        // spell its own way on the way back out (GitLab #908).
+        return spelling.replacingFloats(in: parsed)
+    }
+
+    // MARK: - Number spelling (GitLab #908)
+
+    /// Spells every `Double` in a body the way the file writers do —
+    /// `FormatSerializer.renderDouble`, the shortest decimal that round-trips,
+    /// with `.0` on a whole value — while `JSONSerialization` keeps doing
+    /// everything else.
+    ///
+    /// HTTP bodies used to take whatever `JSONSerialization` printed, and the
+    /// two Foundations disagree: Darwin writes 17 significant digits
+    /// (`99.950000000000003`), corelibs the shortest form (`99.95`), and both
+    /// drop the `.0` of a whole value. So a value written to a file as
+    /// `99.95` was served by the same program as `99.950000000000003` on a
+    /// Mac and `99.95` on Linux. ARO now has one spelling of a number.
+    ///
+    /// ## Why placeholders, not a different writer
+    ///
+    /// `JSONSerialization` stays because it decides key order (`.sortedKeys`
+    /// is a collation — `item2` before `item10`, case-insensitive — that
+    /// clients already see, GitLab #904) and string escaping. Only the
+    /// *number* text has to change, and the serializer offers no hook for
+    /// it. So each `Double` goes into the
+    /// graph as a string placeholder — a noncharacter (U+FDD0), a random
+    /// per-body nonce, the value's index, U+FDD1 — and the serialized bytes
+    /// are scanned once to replace each quoted placeholder with the rendered
+    /// number. Noncharacters are never escaped by either Foundation, and the
+    /// nonce makes a payload string that happens to spell one inert: it would
+    /// have to guess a fresh 64-bit value per response. A body without a
+    /// `Double` is not scanned at all.
+    ///
+    /// A non-finite `Double` is a placeholder too, and comes out as `null`,
+    /// as `renderDouble` writes it to a file. Handed to `JSONSerialization`
+    /// it was not a catchable error on Darwin but an Objective-C exception
+    /// that ended the process; corelibs threw, and the route answered with a
+    /// status-only body. Neither was the file writers' answer.
+    final class DoubleSpelling {
+        private(set) var values: [Double] = []
+        /// Placeholder text before the index; the serializer adds the quote.
+        private let prefix: String
+        /// The same, as the bytes that open a placeholder in the output.
+        private let open: [UInt8]
+        private static let close: [UInt8] = Array((noncharacter(0xFDD1) + "\"").utf8)
+
+        /// Swift string literals refuse noncharacters, so they are built.
+        static func noncharacter(_ value: UInt32) -> String {
+            // A noncharacter is a valid scalar (only surrogates are not), so
+            // this cannot fail for the two code points used here.
+            String(Character(Unicode.Scalar(value)!))
+        }
+
+        init() {
+            let nonce = String(UInt64.random(in: .min ... .max), radix: 36)
+            prefix = Self.noncharacter(0xFDD0) + nonce + "-"
+            open = Array(("\"" + prefix).utf8)
+        }
+
+        /// The graph leaf for `value`.
+        func placeholder(for value: Double) -> Any {
+            values.append(value)
+            return (prefix + String(values.count - 1) + Self.noncharacter(0xFDD1)) as NSString
+        }
+
+        /// A value parsed by `JSONSerialization`, with each floating-point
+        /// `NSNumber` replaced by a placeholder. Integers and booleans are
+        /// left as they are — `numberKind` reads `objCType`, which survives
+        /// on both Foundations, so a parsed `true` is not mistaken for a
+        /// number and a parsed `3` is not turned into `3.0`.
+        func replacingFloats(in value: Any) -> Any {
+            switch value {
+            case let number as NSNumber:
+                return FormatSerializer.isFloatingPoint(number)
+                    ? placeholder(for: number.doubleValue) : number
+            case let dict as NSDictionary:
+                let out = NSMutableDictionary(capacity: dict.count)
+                // A parsed JSON object's keys are strings. The String
+                // subscript is also the only settable one on corelibs.
+                for (key, nested) in dict {
+                    out[String(describing: key)] = replacingFloats(in: nested)
+                }
+                return out
+            case let array as NSArray:
+                let out = NSMutableArray(capacity: array.count)
+                for nested in array {
+                    out.add(replacingFloats(in: nested))
+                }
+                return out
+            default:
+                return value
+            }
+        }
+
+        /// The serialized body with every placeholder spelled as its number.
+        func respell(_ data: Data) -> Data {
+            guard !values.isEmpty else { return data }
+            let bytes = [UInt8](data)
+            let close = Self.close
+            var out: [UInt8] = []
+            out.reserveCapacity(bytes.count)
+
+            func matches(_ pattern: [UInt8], at start: Int) -> Bool {
+                guard start + pattern.count <= bytes.count else { return false }
+                for k in 0..<pattern.count where bytes[start + k] != pattern[k] {
+                    return false
+                }
+                return true
+            }
+
+            var i = 0
+            while i < bytes.count {
+                if bytes[i] == 0x22, matches(open, at: i) {
+                    var j = i + open.count
+                    var index = 0
+                    var digits = 0
+                    while j < bytes.count, digits < 18, (0x30...0x39).contains(bytes[j]) {
+                        index = index * 10 + Int(bytes[j] - 0x30)
+                        j += 1
+                        digits += 1
+                    }
+                    if digits > 0, index < values.count, matches(close, at: j) {
+                        out.append(contentsOf: FormatSerializer.renderDouble(values[index]).utf8)
+                        i = j + close.count
+                        continue
+                    }
+                }
+                out.append(bytes[i])
+                i += 1
+            }
+            return Data(out)
+        }
     }
 
     // MARK: - Content-type sniffing

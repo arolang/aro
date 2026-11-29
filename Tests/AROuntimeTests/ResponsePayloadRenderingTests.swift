@@ -208,33 +208,48 @@ struct ResponsePayloadRenderingTests {
     /// the serialiser Foundation containers instead changed the cost and not
     /// the bytes — including on Linux, where the bridge is a different
     /// implementation and this test is the only thing watching.
+    ///
+    /// One change since: a `Double` is spelled by `renderDouble` through
+    /// `DoubleSpelling` in both graphs (GitLab #908), so this comparison is
+    /// about the bridge — booleans, integers, escapes, key order — and the
+    /// number spelling is pinned separately in `ResponseDoubleSpellingTests`.
     private func swiftNativeJSONBody(_ payload: [String: any Sendable]) throws -> Data {
+        let spelling = ResponsePayload.DoubleSpelling()
         func inlineJSON(_ str: String) -> Any {
             guard str.hasPrefix("{") || str.hasPrefix("[") else { return str }
             // try? is acceptable: reproduces the old probe, which kept the raw
             // string when it did not parse.
             guard let data = str.data(using: .utf8),
                   let parsed = try? JSONSerialization.jsonObject(with: data) else { return str }
-            return parsed
+            return spelling.replacingFloats(in: parsed)
+        }
+        func swiftValue(_ value: any Sendable) -> Any {
+            switch value {
+            case let double as Double: return spelling.placeholder(for: double)
+            case let dict as [String: any Sendable]: return dict.mapValues { swiftValue($0) }
+            case let array as [any Sendable]: return array.map { swiftValue($0) }
+            default: return SendableConverter.toJSON(value)
+            }
         }
         func insert(_ value: any Sendable, as key: String, into json: inout [String: Any]) {
             switch value {
             case let str as String: json[key] = inlineJSON(str)
             case let int as Int: json[key] = int
-            case let double as Double: json[key] = double
+            case let double as Double: json[key] = spelling.placeholder(for: double)
             case let bool as Bool: json[key] = bool
             case let dict as [String: any Sendable]:
                 for (nestedKey, nested) in dict {
                     insert(nested, as: "\(key).\(nestedKey)", into: &json)
                 }
             case let array as [any Sendable]:
-                json[key] = array.map { SendableConverter.toJSON($0) }
+                json[key] = array.map { swiftValue($0) }
             default: json[key] = inlineJSON(String(describing: value))
             }
         }
         var json: [String: Any] = [:]
         for (key, value) in payload { insert(value, as: key, into: &json) }
-        return try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
+        return spelling.respell(
+            try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]))
     }
 
     /// Payloads chosen for the places the two graphs could disagree: every
