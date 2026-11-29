@@ -41,6 +41,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 
 import paths  # noqa: E402
+from seq_length import SERVED_CONTEXT_WINDOW  # noqa: E402
 
 DEFAULT_MODEL = 'mlx-community/Qwen3-0.6B-4bit'
 PROXY_HP = {
@@ -50,7 +51,10 @@ PROXY_HP = {
     'batch_size': 4,
     'learning_rate': 1e-4,
     'num_layers': 16,
-    'max_seq_length': 2048,
+    # The served window, not 2048: a served agent row is ~5-7k tokens, and
+    # mlx_lm truncates silently, so a shorter proxy window trained on rows
+    # the real stage keeps whole (GitLab #946, #925).
+    'max_seq_length': SERVED_CONTEXT_WINDOW,
     'eval_max_tokens': 1024,
     'seed': 0,
 }
