@@ -171,19 +171,61 @@ public final class EventChainAnalyzer: Sendable {
         )
         guard !graph.guardedEdges.isEmpty else { return unguarded }
 
-        let reported = Set(unguarded.map { Self.canonical($0.events) })
-        let guarded = detectCyclesInGraph(
-            graph.graph,
-            handlerLocations: graph.handlerLocations,
-            eventToHandler: graph.eventToHandler,
-            isGuarded: true
-        ).filter { cycle in
-            !reported.contains(Self.canonical(cycle.events))
-                && zip(cycle.events, cycle.events.dropFirst()).contains { from, to in
-                    graph.guardedEdges[from]?.contains(to) == true
+        // Not a second coloured DFS: that finds one cycle per back edge, and
+        // which one depends on the order it meets a shared node's neighbours.
+        // Entering A → C → B first blackens B, so the guarded A → B → A behind
+        // it was never seen. That order is Set iteration order, randomised
+        // per process, so the warning came and went between runs. Instead, a
+        // guarded edge u → v closes a cycle exactly when v reaches u, and the
+        // shortest such path is that cycle.
+        var seen = Set(unguarded.map { Self.canonical($0.events) })
+        var guarded: [EventCycle] = []
+        for from in graph.guardedEdges.keys.sorted() {
+            for to in (graph.guardedEdges[from] ?? []).sorted() {
+                guard let back = Self.shortestPath(from: to, to: from, in: graph.graph) else {
+                    continue
                 }
+                let events = [from] + back
+                guard seen.insert(Self.canonical(events)).inserted else { continue }
+                guarded.append(EventCycle(
+                    events: events,
+                    featureSets: events.dropLast().compactMap { graph.eventToHandler[$0] },
+                    location: graph.handlerLocations[from],
+                    isGuarded: true
+                ))
+            }
         }
         return unguarded + guarded
+    }
+
+    /// The shortest path `start` … `goal` (both included), breadth first with
+    /// sorted neighbours, so the same graph always yields the same path.
+    /// `start == goal` is the zero-length path: a self-loop's return leg.
+    private static func shortestPath(
+        from start: String, to goal: String, in graph: [String: Set<String>]
+    ) -> [String]? {
+        if start == goal { return [start] }
+        var previous: [String: String] = [start: start]
+        var queue = [start]
+        var index = 0
+        while index < queue.count {
+            let node = queue[index]
+            index += 1
+            for next in (graph[node] ?? []).sorted() where previous[next] == nil {
+                previous[next] = node
+                if next == goal {
+                    var path = [goal]
+                    var cursor = goal
+                    while cursor != start {
+                        cursor = previous[cursor]!
+                        path.append(cursor)
+                    }
+                    return path.reversed()
+                }
+                queue.append(next)
+            }
+        }
+        return nil
     }
 
     /// One spelling per cycle, whichever node the DFS entered it from.
@@ -330,7 +372,7 @@ public final class EventChainAnalyzer: Sendable {
             colors[node] = .gray
             path.append(node)
 
-            for neighbor in graph[node] ?? [] {
+            for neighbor in (graph[node] ?? []).sorted() {
                 if colors[neighbor] == .gray {
                     // Found cycle - extract it from path
                     if let startIndex = path.firstIndex(of: neighbor) {
@@ -365,7 +407,7 @@ public final class EventChainAnalyzer: Sendable {
         }
 
         // Run DFS from all nodes
-        for node in graph.keys {
+        for node in graph.keys.sorted() {
             if colors[node] != .black {
                 dfs(node)
             }
