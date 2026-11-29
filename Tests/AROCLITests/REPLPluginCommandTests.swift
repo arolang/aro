@@ -8,16 +8,21 @@
 // here is the name→directory resolution the update/remove
 // subcommands depend on, and the directory override that keeps
 // tests and sandboxed CI out of the real home directory.
+//
+// The override is resolved against an explicit environment, and the
+// resolution against an explicit directory. These tests used to point
+// ARO_REPL_PLUGINS_DIR at a scratch directory with `setenv`, which
+// reallocates glibc's unlocked `environ` while other suites read it in
+// parallel — a segfault, not a test failure, on Linux (GitLab #916).
 
 import Testing
 import Foundation
 @testable import AROCLI
 
-@Suite("REPL :plugin command", .serialized)
+@Suite("REPL :plugin command")
 struct REPLPluginCommandTests {
 
-    /// Point ARO_REPL_PLUGINS_DIR at a scratch dir for the duration
-    /// of one test body.
+    /// A scratch REPL plugins root for the duration of one test body.
     private func withPluginsDir<T>(
         _ body: (URL) throws -> T
     ) throws -> T {
@@ -26,11 +31,7 @@ struct REPLPluginCommandTests {
         try FileManager.default.createDirectory(
             at: dir.appendingPathComponent("Plugins"),
             withIntermediateDirectories: true)
-        setenv("ARO_REPL_PLUGINS_DIR", dir.path, 1)
-        defer {
-            unsetenv("ARO_REPL_PLUGINS_DIR")
-            try? FileManager.default.removeItem(at: dir)
-        }
+        defer { try? FileManager.default.removeItem(at: dir) }
         return try body(dir)
     }
 
@@ -51,12 +52,15 @@ struct REPLPluginCommandTests {
     }
 
     @Test("ARO_REPL_PLUGINS_DIR overrides the home-directory default")
-    func directoryOverride() throws {
-        try withPluginsDir { dir in
-            #expect(PluginCommand.replPluginsDirectory.path == dir.path)
-        }
-        // Cleared again afterwards: back to the home default.
-        #expect(PluginCommand.replPluginsDirectory.path.contains(".aro/repl-plugins"))
+    func directoryOverride() {
+        let dir = "/tmp/aro-repl-plugins-override"
+        #expect(PluginCommand.replPluginsDirectory(
+            environment: ["ARO_REPL_PLUGINS_DIR": dir]).path == dir)
+        // Unset or empty: the home default.
+        #expect(PluginCommand.replPluginsDirectory(environment: [:])
+            .path.contains(".aro/repl-plugins"))
+        #expect(PluginCommand.replPluginsDirectory(
+            environment: ["ARO_REPL_PLUGINS_DIR": ""]).path.contains(".aro/repl-plugins"))
     }
 
     @Test("Directory resolution finds a plugin by its directory name")
@@ -64,7 +68,7 @@ struct REPLPluginCommandTests {
         try withPluginsDir { dir in
             let pluginsDir = dir.appendingPathComponent("Plugins")
             try writePlugin(in: pluginsDir, directory: "simple", manifestName: "simple")
-            let found = PluginCommand.installedPluginDirectory(named: "simple")
+            let found = PluginCommand.installedPluginDirectory(named: "simple", in: dir)
             #expect(found?.lastPathComponent == "simple")
         }
     }
@@ -77,10 +81,10 @@ struct REPLPluginCommandTests {
             try writePlugin(in: pluginsDir,
                             directory: "stats-src",
                             manifestName: "plugin-collection")
-            let found = PluginCommand.installedPluginDirectory(named: "plugin-collection")
+            let found = PluginCommand.installedPluginDirectory(named: "plugin-collection", in: dir)
             #expect(found?.lastPathComponent == "stats-src")
             // And an unknown name stays unknown.
-            #expect(PluginCommand.installedPluginDirectory(named: "nope") == nil)
+            #expect(PluginCommand.installedPluginDirectory(named: "nope", in: dir) == nil)
         }
     }
 }

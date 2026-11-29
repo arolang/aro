@@ -1443,7 +1443,7 @@ public final class FeatureSetExecutor: Sendable {
             break
         case .environment:
             // Environment variables
-            if let envValue = ProcessInfo.processInfo.environment[statement.variableName] {
+            if let envValue = RuntimeEnvironment.programValue(statement.variableName) {
                 context.bind(statement.variableName, value: envValue)
             }
         case .featureSet(let name):

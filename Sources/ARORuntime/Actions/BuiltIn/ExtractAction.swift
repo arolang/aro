@@ -50,7 +50,7 @@ public struct ExtractAction: SynchronousAction {
         // (GitLab #547). Without a default the old empty string stands, so
         // nothing that worked before reads differently now.
         if object.base == "env", let varName = object.specifiers.first {
-            if let value = ProcessInfo.processInfo.environment[varName] {
+            if let value = RuntimeEnvironment.programValue(varName) {
                 return value
             }
             if let defaultVal = context.resolveAny("_default_value_") {

@@ -60,13 +60,14 @@ struct ModelArtifactTests {
     func embeddedManifestHasGGUF() async throws {
         let home = FileManager.default.temporaryDirectory
             .appendingPathComponent("aro-model-artifact-\(UUID().uuidString)")
-        setenv("HF_HOME", home.path, 1)
-        defer { unsetenv("HF_HOME"); try? FileManager.default.removeItem(at: home) }
-        let manager = try ModelManager(format: .gguf)
+        // The cache directory is passed, not arranged with `setenv("HF_HOME")`,
+        // which races other suites' reads of `environ` on Linux (GitLab #916).
+        defer { try? FileManager.default.removeItem(at: home) }
+        let manager = try ModelManager(format: .gguf, cacheDirectory: home)
         let file = await manager.primaryFileURL(for: "ARO-Lang/aro-coder-6bit")
         #expect(file.lastPathComponent.hasSuffix(".gguf"))
         #expect(file.deletingLastPathComponent().lastPathComponent == "ARO-Lang--aro-coder-gguf")
-        let mlx = try ModelManager(format: .mlx)
+        let mlx = try ModelManager(format: .mlx, cacheDirectory: home)
         let cfg = await mlx.primaryFileURL(for: "ARO-Lang/aro-coder-6bit")
         #expect(cfg.lastPathComponent == "config.json")
     }
@@ -78,12 +79,18 @@ struct ModelArtifactTests {
         let dir = home.appendingPathComponent("local--candidate")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try Data().write(to: dir.appendingPathComponent("candidate-Q6_K.gguf"))
-        setenv("HF_HOME", home.path, 1)
-        defer { unsetenv("HF_HOME"); try? FileManager.default.removeItem(at: home) }
-        let manager = try ModelManager(format: .gguf)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let manager = try ModelManager(format: .gguf, cacheDirectory: home)
         let file = await manager.primaryFileURL(for: "local/candidate")
         #expect(file.lastPathComponent == "candidate-Q6_K.gguf")
         #expect(await manager.isInstalled("local/candidate"))
+    }
+
+    @Test("HF_HOME moves the model cache; unset or empty keeps the default")
+    func hfHomeMovesTheCache() {
+        #expect(ModelManager.defaultCacheDirectory(environment: ["HF_HOME": "/tmp/hf"]).path == "/tmp/hf")
+        #expect(ModelManager.defaultCacheDirectory(environment: [:]).path.hasSuffix(".cache/aro/ask"))
+        #expect(ModelManager.defaultCacheDirectory(environment: ["HF_HOME": ""]).path.hasSuffix(".cache/aro/ask"))
     }
 
     @Test("ARO_ASK_FORMAT overrides the platform's format")

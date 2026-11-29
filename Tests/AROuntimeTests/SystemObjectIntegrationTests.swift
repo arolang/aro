@@ -136,17 +136,20 @@ struct EnvironmentSystemObjectTests {
     func testEnvironmentReadSpecific() async throws {
         let env = EnvironmentObject()
 
-        // Set a test environment variable (cross-platform)
-        #if os(Windows)
-        _putenv("ARO_TEST_VAR=test_value")
-        defer { _putenv("ARO_TEST_VAR=") }
-        #else
-        setenv("ARO_TEST_VAR", "test_value", 1)
-        defer { unsetenv("ARO_TEST_VAR") }
-        #endif
+        // Through the runtime's overlay rather than `setenv`/`_putenv`, which
+        // reallocate `environ` under other suites' reads — unlocked on glibc,
+        // so a segfault in a parallel run (GitLab #916).
+        try await RuntimeEnvironment.withProgramVariables(["ARO_TEST_VAR": "test_value"]) {
+            let value = try await env.read(property: "ARO_TEST_VAR")
+            #expect(value as? String == "test_value")
 
-        let value = try await env.read(property: "ARO_TEST_VAR")
-        #expect(value as? String == "test_value")
+            let all = try await env.read(property: nil) as? [String: String]
+            #expect(all?["ARO_TEST_VAR"] == "test_value")
+        }
+        // Gone again once the scope ends.
+        await #expect(throws: (any Error).self) {
+            _ = try await env.read(property: "ARO_TEST_VAR")
+        }
     }
 
     @Test("EnvironmentObject read non-existent variable throws")

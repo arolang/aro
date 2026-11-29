@@ -579,7 +579,14 @@ public struct PluginCommand: MetaCommand {
     /// `ARO_REPL_PLUGINS_DIR` overrides it — tests and sandboxed CI
     /// must not install into the real home directory.
     static var replPluginsDirectory: URL {
-        if let override = ProcessInfo.processInfo.environment["ARO_REPL_PLUGINS_DIR"],
+        replPluginsDirectory(environment: ProcessInfo.processInfo.environment)
+    }
+
+    /// `replPluginsDirectory`, resolved against an explicit environment so
+    /// tests do not have to `setenv` — which races every other suite's read of
+    /// `environ` on Linux (GitLab #916).
+    static func replPluginsDirectory(environment: [String: String]) -> URL {
+        if let override = environment["ARO_REPL_PLUGINS_DIR"],
            !override.isEmpty {
             return URL(fileURLWithPath: override)
         }
@@ -670,11 +677,14 @@ public struct PluginCommand: MetaCommand {
     /// the directory that shares the manifest name, then a manifest
     /// scan (installs from before the manifest-named-directory fix
     /// may sit in a repository-named directory).
-    static func installedPluginDirectory(named name: String) -> URL? {
+    static func installedPluginDirectory(
+        named name: String,
+        in replRoot: URL = replPluginsDirectory
+    ) -> URL? {
         if let loaded = UnifiedPluginLoader.shared.pluginDirectory(named: name) {
             return loaded
         }
-        let pluginsDir = replPluginsDirectory.appendingPathComponent("Plugins")
+        let pluginsDir = replRoot.appendingPathComponent("Plugins")
         let fm = FileManager.default
 
         let direct = pluginsDir.appendingPathComponent(name)

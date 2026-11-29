@@ -74,19 +74,23 @@ struct RequireEnvironmentTests {
         }
     }
 
+    // Every case gives the program its environment through
+    // `RuntimeEnvironment.withProgramVariables` rather than `setenv`. The
+    // variable is one only this suite uses, so the process-wide overlay is
+    // ours alone; `setenv` instead reallocated glibc's unlocked `environ`
+    // while other suites read it in parallel, and segfaulted the test process
+    // on Linux (GitLab #916).
+
     @Test("A set variable is bound, under its own name")
     func bindsWhenSet() async throws {
-        setenv(Self.name, "secret123", 1)
-        defer { unsetenv(Self.name) }
-
-        let bound = try await requireInCompiledContext(Self.name)
+        let bound = try await RuntimeEnvironment.withProgramVariables([Self.name: "secret123"]) {
+            try await requireInCompiledContext(Self.name)
+        }
         #expect(bound == "secret123")
     }
 
     @Test("An unset variable binds nothing, rather than binding empty")
     func bindsNothingWhenUnset() async throws {
-        unsetenv(Self.name)
-
         let bound = try await requireInCompiledContext(Self.name)
         // Binding "" would let the program run on a silently wrong value.
         // Leaving it unbound makes the later read fail where the read is,
@@ -96,30 +100,28 @@ struct RequireEnvironmentTests {
 
     @Test("The compiled answer is the interpreter's answer")
     func matchesTheInterpreter() async throws {
-        setenv(Self.name, "shared-value", 1)
-        defer { unsetenv(Self.name) }
+        try await RuntimeEnvironment.withProgramVariables([Self.name: "shared-value"]) {
+            // What `FeatureSetExecutor.executeRequireStatement` reads.
+            let interpreted = RuntimeEnvironment.programValue(Self.name)
+            #expect(interpreted == "shared-value")
 
-        // What `FeatureSetExecutor.executeRequireStatement` does.
-        let interpreted = ProcessInfo.processInfo.environment[Self.name]
-
-        let bound = try await requireInCompiledContext(Self.name)
-        #expect(bound == .some(interpreted))
+            let bound = try await requireInCompiledContext(Self.name)
+            #expect(bound == .some(interpreted))
+        }
     }
 
     @Test("An empty value is a value, and is bound")
     func emptyValueIsStillSet() async throws {
         // `TOKEN=` is something somebody wrote, and it is distinguishable from
         // not setting it at all — the same rule `default` follows (#547).
-        setenv(Self.name, "", 1)
-        defer { unsetenv(Self.name) }
-
-        let bound = try await requireInCompiledContext(Self.name)
+        let bound = try await RuntimeEnvironment.withProgramVariables([Self.name: ""]) {
+            try await requireInCompiledContext(Self.name)
+        }
         #expect(bound == "")
     }
 
     @Test("A null name is ignored rather than crashing")
     func nullNameIsSafe() async throws {
-        unsetenv(Self.name)
         let bound = try await requireInCompiledContext(nil)
         #expect(bound == .none)
     }
