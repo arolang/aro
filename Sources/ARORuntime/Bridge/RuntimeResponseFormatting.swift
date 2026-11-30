@@ -23,6 +23,13 @@ public func aro_context_print_response(_ contextPtr: UnsafeMutableRawPointer?) {
 
     let contextHandle = Unmanaged<AROCContextHandle>.fromOpaque(ptr).takeUnretainedValue()
 
+    // A feature set that failed has no response to report, even if a
+    // `Return` ran before the failure surfaced. A deferred action that failed
+    // is drained at exit, after `Return` has set `[OK] startup`. Printing it
+    // under the error made a failed start look finished, which `aro run`
+    // never does (GitLab #963).
+    if contextHandle.context.hasExecutionError() { return }
+
     if let response = contextHandle.context.getResponse() {
         // Don't print lifecycle exit response (e.g., "Return ... for the <application>")
         if response.reason != "application" {

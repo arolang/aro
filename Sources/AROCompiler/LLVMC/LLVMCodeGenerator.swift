@@ -1922,13 +1922,19 @@ public final class LLVMCodeGenerator {
 
         // Phase 4: invoke all Application-Start feature sets; the last one's
         // context is retained for response printing and teardown.
-        let mainCtx = emitApplicationStart(program: program, runtime: runtime, at: ip)
+        let start = emitApplicationStart(program: program, runtime: runtime, at: ip)
 
         // Phase 5: drain pending events, then run the Application-End handler.
         emitApplicationEnd(program: program, runtime: runtime, at: ip)
 
         // Phase 6: print the response (unless --keep-alive) and tear down.
-        emitCleanup(mainFunc: mainFunc, runtime: runtime, mainCtx: mainCtx, at: ip)
+        emitCleanup(
+            mainFunc: mainFunc,
+            runtime: runtime,
+            mainCtx: start.mainCtx,
+            importedFailures: start.importedFailures,
+            at: ip
+        )
     }
 
     /// Emit the body of a test-harness `main` (GitLab #694).
@@ -2124,8 +2130,14 @@ public final class LLVMCodeGenerator {
 
     /// Phase 4 — create a context for each Application-Start feature set and
     /// invoke it. Returns the main application's context (the last one), which
-    /// is retained for response printing and teardown.
-    private func emitApplicationStart(program: AnalyzedProgram, runtime: IRValue, at ip: InsertionPoint) -> IRValue {
+    /// is retained for response printing and teardown, and — when modules were
+    /// imported — the number of their `Application-Start`s that failed, read
+    /// before their contexts are destroyed (GitLab #963).
+    private func emitApplicationStart(
+        program: AnalyzedProgram,
+        runtime: IRValue,
+        at ip: InsertionPoint
+    ) -> (mainCtx: IRValue, importedFailures: IRValue?) {
         // Find all Application-Start feature sets
         let appStartFeatureSets = program.featureSets.filter {
             $0.featureSet.name == "Application-Start"
@@ -2133,6 +2145,7 @@ public final class LLVMCodeGenerator {
 
         // Variable to hold the main context (last Application-Start)
         var mainCtx: IRValue!
+        var importedFailures: IRValue?
 
         // Call all Application-Start functions in order
         // Imported modules come first, main application comes last
@@ -2159,11 +2172,15 @@ public final class LLVMCodeGenerator {
             if isMain {
                 mainCtx = appCtx
             } else {
+                let failed = ctx.module.insertCall(externals.contextHasError, on: [appCtx], at: ip)
+                importedFailures = importedFailures.map {
+                    ctx.module.insertAdd($0, failed, at: ip)
+                } ?? failed
                 _ = ctx.module.insertCall(externals.contextDestroy, on: [appCtx], at: ip)
             }
         }
 
-        return mainCtx
+        return (mainCtx, importedFailures)
     }
 
     /// Phase 5 — wait for pending events to drain, then run the
@@ -2202,8 +2219,22 @@ public final class LLVMCodeGenerator {
 
     /// Phase 6 — branch on the --keep-alive flag to optionally print the
     /// response, then destroy the main context, shut down the runtime, and
-    /// return success.
-    private func emitCleanup(mainFunc: Function, runtime: IRValue, mainCtx: IRValue, at ip: InsertionPoint) {
+    /// return the exit status.
+    ///
+    /// The status is 1 when an `Application-Start` failed, as `aro run`'s is
+    /// (GitLab #963). Its error block prints the error and returns to `main`,
+    /// which used to end in `ret i32 0` regardless — so the failure was on the
+    /// screen and nowhere a script could see it. The flag is read before the
+    /// context is destroyed and acted on after shutdown, so stores still flush
+    /// and `aro_runtime_shutdown`'s own exits (abandoned handlers, GitLab #947;
+    /// failed handlers, GitLab #955) keep their messages.
+    private func emitCleanup(
+        mainFunc: Function,
+        runtime: IRValue,
+        mainCtx: IRValue,
+        importedFailures: IRValue?,
+        at ip: InsertionPoint
+    ) {
         // Print response (unless --keep-alive flag is set)
         let keepAliveFlag = ctx.module.insertCall(externals.hasKeepAlive, on: [], at: ip)
         let isNotKeepAlive = ctx.module.insertIntegerComparison(.eq, keepAliveFlag, ctx.i32Type.zero, at: ip)
@@ -2223,12 +2254,26 @@ public final class LLVMCodeGenerator {
         ctx.setInsertionPoint(atEndOf: cleanupBlock)
         let cleanupIP = ctx.insertionPoint
 
+        // Did any Application-Start fail? Read before the context goes away.
+        var failures = ctx.module.insertCall(externals.contextHasError, on: [mainCtx], at: cleanupIP)
+        if let imported = importedFailures {
+            failures = ctx.module.insertAdd(failures, imported, at: cleanupIP)
+        }
+        let startFailed = ctx.module.insertIntegerComparison(.ne, failures, ctx.i32Type.zero, at: cleanupIP)
+
         // Cleanup
         _ = ctx.module.insertCall(externals.contextDestroy, on: [mainCtx], at: cleanupIP)
         _ = ctx.module.insertCall(externals.runtimeShutdown, on: [runtime], at: cleanupIP)
 
-        // Return success
-        ctx.module.insertReturn(ctx.i32Type.zero, at: cleanupIP)
+        let failureBlock = ctx.module.appendBlock(named: "exit_start_failed", to: mainFunc)
+        let successBlock = ctx.module.appendBlock(named: "exit_success", to: mainFunc)
+        ctx.module.insertCondBr(if: startFailed, then: failureBlock, else: successBlock, at: cleanupIP)
+
+        ctx.setInsertionPoint(atEndOf: failureBlock)
+        ctx.module.insertReturn(ctx.i32Type.constant(1), at: ctx.insertionPoint)
+
+        ctx.setInsertionPoint(atEndOf: successBlock)
+        ctx.module.insertReturn(ctx.i32Type.zero, at: ctx.insertionPoint)
     }
 
     /// Emit a `aro_register_user_action` call for every feature set

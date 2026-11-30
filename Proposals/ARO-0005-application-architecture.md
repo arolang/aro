@@ -142,6 +142,11 @@ Every application must have **exactly one** feature set named `Application-Start
 - No `Application-Start` found: Error - "No entry point defined"
 - Multiple `Application-Start` found: Error - "Multiple entry points found in: file1.aro, file2.aro"
 
+**Exit status:** if a statement in `Application-Start` fails, the run prints
+the error and exits 1. This applies to `aro run` and to an `aro build` binary
+alike. Two other runtime failures also exit 1: an event handler that threw,
+and handlers the exit-time drain abandoned (ARO-0088 §7).
+
 ### Application-End: Success (Optional)
 
 Called when the application terminates normally (SIGTERM, graceful shutdown):

@@ -1,0 +1,7 @@
+# Example: StartFailureExit
+# Type: console
+# Note: not compared by the harness — test.sh asserts the exit code (1), the
+# error naming the missing file, and the absence of [OK] in both modes, which
+# output comparison cannot (GitLab #963).
+---
+starting
