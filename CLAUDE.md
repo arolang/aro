@@ -1159,10 +1159,10 @@ Sources/
 │       └── RuntimeExecutionBridge.swift # Expression evaluation for built code
 └── AROCLI/             # CLI (run, compile, check, build commands)
 
-Examples/               # 123 examples organized by category (run `ls Examples/` for full list)
+Examples/               # 124 examples organized by category (run `ls Examples/` for full list)
 │                       #
 │                       # plan.md is the canonical description of an example:
-│                       # 114 of the 123 have one, and it is the prompt the
+│                       # 115 of the 124 have one, and it is the prompt the
 │                       # example was written from. expected.txt is its
 │                       # executable contract, and test.hint tells the
 │                       # integration harness how (or whether) to run it.
@@ -1192,6 +1192,7 @@ Examples/               # 123 examples organized by category (run `ls Examples/`
 ├── EventExample/       # Custom event emission and handling
 ├── EventListener/      # Event subscription patterns
 ├── ApplicationEnd/     # Graceful shutdown handlers
+├── HandlerFailureExit/ # A throwing handler exits 1, interpreted and compiled (GitLab #955)
 ├── StateMachine/       # State transitions with Accept action
 ├── OrderService/       # Full state machine example
 │

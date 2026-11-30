@@ -1089,7 +1089,18 @@ public func aro_register_feature_set(
     typealias FSFunction = @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?
     let fn = unsafeBitCast(function, to: FSFunction.self)
     httpRouteHandlers[opId] = { context in fn(context) }
+    compiledFeatureSetNames[Int(bitPattern: function)] = opId
 }
+
+/// Feature-set name by compiled entry-point address (GitLab #955).
+///
+/// `aro_runtime_register_handler` receives only the event type and the
+/// function pointer, so a failing compiled handler could name itself only as
+/// "Ping Handler" where `aro run` says "Fail On Ping". Every feature set is
+/// registered through `aro_register_feature_set` first, which is where the
+/// real name is known. Sendable-safety: the same bootstrap-only rule as
+/// `httpRouteHandlers` — written before any handler runs, read-only after.
+nonisolated(unsafe) public var compiledFeatureSetNames: [Int: String] = [:]
 
 /// Route registry for matching paths to operationIds
 /// Sendable-safety: see bootstrap note above; appends also hold `httpServerLock`.

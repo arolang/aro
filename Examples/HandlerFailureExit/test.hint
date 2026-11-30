@@ -1,0 +1,8 @@
+# GitLab #955: a run whose handler threw exits 1 — interpreter AND binary.
+#
+# The harness runs the interpreter half; `test.sh` builds the binary itself and
+# repeats the same assertions against it, because the bug was exactly the two
+# modes disagreeing. A failed build fails the test rather than skipping it.
+mode: interpreter
+timeout: 180
+test-script: ./Examples/HandlerFailureExit/test.sh

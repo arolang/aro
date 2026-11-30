@@ -1,0 +1,17 @@
+(* A run whose event handler throws did not succeed, and says so with its
+   exit code: 1, in `aro run` and in the binary `aro build` makes of it
+   (GitLab #816, GitLab #955). The application itself keeps running after the
+   failure — one bad event does not take a process down — so the startup
+   still completes and prints its [OK]. *)
+
+(Application-Start: Handler Failure Exit) {
+    Log "Emitting an order..." to the <console>.
+    Emit an <OrderReceived: event> with { id: 7, total: 42 }.
+    Return an <OK: status> for the <startup>.
+}
+
+(Reject Order: OrderReceived Handler) {
+    Extract the <id> from the <event: id>.
+    Log "Rejecting the order" to the <console>.
+    Throw a <Rejected: error> for the <order>.
+}

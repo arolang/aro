@@ -14,6 +14,27 @@
 import Foundation
 import AROParser
 
+/// Record whether a compiled handler failed, the way the interpreter's
+/// handler path does (GitLab #955).
+///
+/// The interpreter records every throwing handler in `HandlerFailureLog`, and
+/// `aro run` exits 1 when that log is non-empty (GitLab #816). The compiled
+/// handler paths called the function, published `success: true`, and recorded
+/// nothing — so the same application exited 0 once built. The handler's own
+/// code has already printed the error; this only makes it count.
+/// - Returns: whether the handler succeeded, for `FeatureSetCompletedEvent`.
+func recordCompiledHandlerOutcome(
+    _ contextHandle: AROCContextHandle,
+    handlerAddress: Int,
+    fallbackName: String
+) -> Bool {
+    guard let error = contextHandle.context.getExecutionError() else { return true }
+    HandlerFailureLog.record(
+        featureSet: compiledFeatureSetNames[handlerAddress] ?? fallbackName,
+        error: String(describing: error))
+    return false
+}
+
 
 /// Register a compiled event handler
 /// - Parameters:
@@ -97,6 +118,8 @@ public func aro_runtime_register_handler(
                 typealias HandlerFunc = @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?
                 let handlerFunc = unsafeBitCast(handlerPtrReconstructed, to: HandlerFunc.self)
                 let result = handlerFunc(contextPtr)
+                let succeeded = recordCompiledHandlerOutcome(
+                    contextHandle, handlerAddress: handlerAddress, fallbackName: handlerName)
 
                 // Emit FeatureSetCompletedEvent for metrics tracking
                 let duration = Date().timeIntervalSince(startTime) * 1000
@@ -104,7 +127,7 @@ public func aro_runtime_register_handler(
                     featureSetName: handlerName,
                     businessActivity: eventTypeStr,
                     executionId: contextHandle.context.executionId,
-                    success: true,
+                    success: succeeded,
                     durationMs: duration
                 ))
 
@@ -425,6 +448,8 @@ public func aro_register_repository_observer_with_guard(
                 typealias ObserverFunc = @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?
                 let observerFunc = unsafeBitCast(observerPtrReconstructed, to: ObserverFunc.self)
                 let result = observerFunc(contextPtr)
+                let succeeded = recordCompiledHandlerOutcome(
+                    contextHandle, handlerAddress: observerAddress, fallbackName: observerName)
 
                 // Emit FeatureSetCompletedEvent for metrics tracking
                 let duration = Date().timeIntervalSince(startTime) * 1000
@@ -432,7 +457,7 @@ public func aro_register_repository_observer_with_guard(
                     featureSetName: observerName,
                     businessActivity: "\(repositoryName) Observer",
                     executionId: contextHandle.context.executionId,
-                    success: true,
+                    success: succeeded,
                     durationMs: duration
                 ))
 
@@ -535,13 +560,15 @@ public func aro_runtime_register_state_transition_handler(
                 typealias HandlerFunc = @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?
                 let handlerFunc = unsafeBitCast(handlerPtrReconstructed, to: HandlerFunc.self)
                 let result = handlerFunc(contextPtr)
+                let succeeded = recordCompiledHandlerOutcome(
+                    contextHandle, handlerAddress: handlerAddress, fallbackName: handlerName)
 
                 let duration = Date().timeIntervalSince(Date()) * 1000
                 runtimeHandle.runtime.eventBus.publish(FeatureSetCompletedEvent(
                     featureSetName: handlerName,
                     businessActivity: "StateTransition Handler",
                     executionId: contextHandle.context.executionId,
-                    success: true,
+                    success: succeeded,
                     durationMs: duration
                 ))
 
@@ -646,13 +673,15 @@ public func aro_runtime_register_notification_handler(
                 typealias HandlerFunc = @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?
                 let handlerFunc = unsafeBitCast(handlerPtrReconstructed, to: HandlerFunc.self)
                 let result = handlerFunc(contextPtr)
+                let succeeded = recordCompiledHandlerOutcome(
+                    contextHandle, handlerAddress: handlerAddress, fallbackName: handlerName)
 
                 let duration = Date().timeIntervalSince(Date()) * 1000
                 runtimeHandle.runtime.eventBus.publish(FeatureSetCompletedEvent(
                     featureSetName: handlerName,
                     businessActivity: "NotificationSent Handler",
                     executionId: contextHandle.context.executionId,
-                    success: true,
+                    success: succeeded,
                     durationMs: duration
                 ))
 

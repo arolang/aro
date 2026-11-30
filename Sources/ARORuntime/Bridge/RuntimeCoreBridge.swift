@@ -464,6 +464,18 @@ public func aro_runtime_shutdown(_ runtimePtr: UnsafeMutableRawPointer?) {
     if ShutdownDrain.abandonedCount > 0, DynamicLoading.linkMode != .interpreter {
         exit(1)
     }
+
+    // Nor did a run whose event handlers threw (GitLab #955). `aro run` has
+    // exited 1 on this since GitLab #816 (`RunCommand.runApplication`); the
+    // compiled `main` never asked, so the same application exited 0 once
+    // built. Same message, same place in the order: after the flush.
+    let failed = HandlerFailureLog.failedFeatureSets
+    if !failed.isEmpty, DynamicLoading.linkMode != .interpreter {
+        let plural = failed.count == 1 ? "handler" : "handlers"
+        FileHandle.standardError.write(Data(
+            "[ARO] \(failed.count) event \(plural) failed: \(failed.joined(separator: ", "))\n".utf8))
+        exit(1)
+    }
 }
 
 /// Load plugins from the application directory

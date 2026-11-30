@@ -1,0 +1,8 @@
+# Example: HandlerFailureExit
+# Type: console
+# Note: not compared by the harness — test.sh asserts the exit code (1) and the
+# stderr summary in both modes, which output comparison cannot (GitLab #955).
+---
+Emitting an order...
+Rejecting the order
+[OK] startup
