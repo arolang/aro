@@ -505,6 +505,17 @@ watcher.
      ⦿ HANDLER saw ./inbox/harbor.csv          <- background, marked
 ```
 
+**The Python shim kernel does the same in Jupyter** (`Editor/jupyter-aro`,
+GitLab #959). It publishes a background stream on IOPub the moment it reads it,
+parented to the last `execute_request` it ran. The first branch above never
+applies there: background output arrives only between executions. The shim
+keeps that request's header itself, because ipykernel's current parent is
+replaced by every shell message, and a completion request sent while the user
+types is not a cell. A Jupyter `stream` message has no field for an origin, so
+the marker goes into the text: each line starts with `⦿ `. Before any cell has
+run, the stream is published with no parent. It used to queue such output for
+the next request, which showed it late and under an unrelated cell.
+
 Output produced *while* a cell is executing still carries that cell's `id`,
 including a handler the cell itself woke — the cell is running, so it is the
 honest owner even when it is not the cause.

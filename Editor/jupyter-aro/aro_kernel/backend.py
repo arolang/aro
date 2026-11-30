@@ -9,6 +9,13 @@ into the channel.
 Ordering is guaranteed by the server: every `stream` message for a request
 is written before that request's `result`. This client therefore never has
 to guess when a cell's output is finished.
+
+Output from a handler that runs while no cell is executing — a `File Event
+Handler`, say — arrives as a `stream` with no `id` and `"origin":
+"background"` (ARO-0091 §Output with no cell). It belongs to no request, so it
+is not queued for one: it goes to `on_background` the moment it is read.
+Queueing it handed it to whichever cell ran next, which showed it late and
+under an unrelated cell (GitLab #959).
 """
 
 from __future__ import annotations
@@ -52,9 +59,18 @@ def find_aro() -> str:
 class AROBackend:
     """A running `aro repl --json` process."""
 
-    def __init__(self, executable: Optional[str] = None, cwd: Optional[str] = None):
+    def __init__(
+        self,
+        executable: Optional[str] = None,
+        cwd: Optional[str] = None,
+        on_background: Optional[Callable[[str, str], None]] = None,
+    ):
         self.executable = executable or find_aro()
         self.cwd = cwd or os.getcwd()
+        # Called with (name, text) for output that belongs to no request, on
+        # the reader thread, as soon as it arrives. Without one, such output
+        # is queued and reaches the next request's `on_stream`.
+        self.on_background = on_background
         self._process: Optional[subprocess.Popen] = None
         self._messages: "Queue[Optional[Dict[str, Any]]]" = Queue()
         self._reader: Optional[threading.Thread] = None
@@ -134,11 +150,28 @@ class AROBackend:
             if not line:
                 continue
             try:
-                self._messages.put(json.loads(line))
+                message = json.loads(line)
             except json.JSONDecodeError:
                 # Anything unparseable is output that escaped capture (a
                 # crash report, say). Surface it rather than discard it.
                 self._messages.put({"type": "stream", "name": "stderr", "text": line + "\n"})
+                continue
+
+            handler = self.on_background
+            if (
+                handler is not None
+                and message.get("type") == "stream"
+                and message.get("origin") == "background"
+            ):
+                try:
+                    handler(message.get("name", "stdout"), message.get("text", ""))
+                except Exception:
+                    # A failure to display it must not stop the reader, which
+                    # every later request depends on.
+                    pass
+                continue
+
+            self._messages.put(message)
         self._messages.put(None)  # EOF sentinel
 
     def _read_stderr(self) -> None:
