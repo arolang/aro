@@ -1,0 +1,12 @@
+(* StartFailureExit - a failing Application-Start exits 1 (GitLab #963) *)
+(* The entry point reads a file that is not there. The run prints the error
+   and exits 1, in `aro run` and in the `aro build` binary alike. The binary
+   used to print the same error and exit 0, so a script could not tell a
+   program that failed to start from one that finished. *)
+
+(Application-Start: Start Failure Exit) {
+    Log "starting" to the <console>.
+    Read the <settings> from the <file: "./missing-settings.yaml">.
+    Log <settings> to the <console>.
+    Return an <OK: status> for the <startup>.
+}
