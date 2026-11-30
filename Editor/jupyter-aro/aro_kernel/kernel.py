@@ -8,13 +8,17 @@ embedding the same protocol behave identically.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ipykernel.kernelbase import Kernel
 
 from .backend import AROBackend, AROBackendError
 
 __version__ = "0.1.0"
+
+# Drawn at the start of every background line, as Solaro does: output a cell
+# did not print must not pass for that cell's own (ARO-0091, GitLab #917).
+BACKGROUND_MARKER = "\u29bf "
 
 
 class AROKernel(Kernel):
@@ -46,8 +50,14 @@ class AROKernel(Kernel):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._backend_error: str | None = None
+        # The `execute_request` that ran last: where background output goes
+        # (GitLab #959). Kept here because ipykernel's current parent is
+        # replaced by every shell message, and a completion request sent
+        # while the user types is not a cell.
+        self._background_parent: Optional[Dict[str, Any]] = None
+        self._background_at_line_start: Dict[str, bool] = {}
         try:
-            self.backend: AROBackend | None = AROBackend()
+            self.backend: AROBackend | None = AROBackend(on_background=self._publish_background)
         except AROBackendError as exc:
             # Failing here would leave the client with a kernel that dies at
             # startup and no explanation. Start anyway and report the reason
@@ -72,6 +82,9 @@ class AROKernel(Kernel):
 
         if not code.strip():
             return self._ok()
+
+        if not silent:
+            self._set_background_target(self.get_parent("shell"))
 
         def on_stream(name: str, text: str) -> None:
             if silent or not text:
@@ -105,6 +118,7 @@ class AROKernel(Kernel):
             # restarted session that has lost its variables is worse than an
             # interruption the user knows about.
             self.backend.restart()
+            self._set_background_target(None)
             return self._fail(
                 "Interrupted",
                 "Execution was interrupted. The ARO session has been restarted, "
@@ -199,12 +213,49 @@ class AROKernel(Kernel):
 
     def do_shutdown(self, restart):
         if self.backend is not None:
+            # A restart ends the session and any watcher it started; the
+            # cell that ran last no longer owns anything.
+            self._set_background_target(None)
             if restart:
                 self.backend.restart()
             else:
                 self.backend.stop()
                 self.backend = None
         return {"status": "ok", "restart": restart}
+
+    # -- background output --------------------------------------------
+
+    def _set_background_target(self, parent: Optional[Dict[str, Any]]) -> None:
+        self._background_parent = parent
+        self._background_at_line_start = {}
+
+    def _publish_background(self, name: str, text: str) -> None:
+        """Show output that arrived while no cell was executing (GitLab #959).
+
+        Called on the backend's reader thread, as soon as the line is read.
+        It goes under the cell that ran last — in the common case the one
+        that started the watcher, and where Jupyter puts output from threads
+        a cell started — marked so it does not pass for that cell's own.
+        Before any cell has run there is nothing to attach it to, so it is
+        published unparented. `iopub_socket` is ipykernel's thread-safe
+        background socket, so publishing from here is allowed.
+        """
+        if not text:
+            return
+        stream = "stderr" if name == "stderr" else "stdout"
+        at_start = self._background_at_line_start.get(stream, True)
+        marked = []
+        for piece in text.splitlines(keepends=True):
+            marked.append((BACKGROUND_MARKER if at_start else "") + piece)
+            at_start = piece.endswith("\n")
+        self._background_at_line_start[stream] = at_start
+        self.session.send(
+            self.iopub_socket,
+            "stream",
+            {"name": stream, "text": "".join(marked)},
+            parent=self._background_parent or {},
+            ident=self._topic("stream"),
+        )
 
     # -- helpers ------------------------------------------------------
 

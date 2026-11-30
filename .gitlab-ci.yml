@@ -1498,6 +1498,8 @@ integration:jupyter:
     # PEP 668 again: noble's system Python is externally-managed (#897).
     - pip3 install --quiet --break-system-packages ./Editor/jupyter-aro nbconvert
       || pip3 install --quiet ./Editor/jupyter-aro nbconvert
+    # The shim's own unit tests: no `aro` needed, a fake REPL stands in (GitLab #959).
+    - python3 -m unittest discover -s Editor/jupyter-aro/tests -v
     - python3 -m aro_kernel.install --sys-prefix
     - jupyter kernelspec list
     # Exercise the protocol before the notebooks do, and triage it.
