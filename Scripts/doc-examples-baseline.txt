@@ -82,7 +82,6 @@ Proposals/ARO-0008-io-services.md:229cce00589f  # line 1231
 Proposals/ARO-0008-io-services.md:7364b1d17603  # line 1241
 Proposals/ARO-0008-io-services.md:e613f3061c71  # line 1254
 Proposals/ARO-0009-native-compilation.md:dc697e6ae41d  # line 655
-Proposals/ARO-0010-advanced-features.md:ee085da48b47  # line 39
 Proposals/ARO-0010-advanced-features.md:b9dbef25352a  # line 272
 Proposals/ARO-0010-advanced-features.md:472fee46475e  # line 289
 Proposals/ARO-0010-advanced-features.md:66847041a6bb  # line 345
