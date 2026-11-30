@@ -656,6 +656,16 @@ cannot reach is not a speed/size trade the way `-Os` is, so it is not gated
 behind `--strip` or `--release` — a one-feature-set application dropped from
 39 184 088 to 34 126 088 bytes on macOS arm64 when it stopped being.
 
+`--strip` (and `--release`) removes the symbol table, which on macOS is most
+of what is left: the Swift runtime carries ~30 000 global symbols. A plain
+`strip` would also make `dlsym` miss every symbol of the executable, so it
+keeps exactly the names something looks up at run time — the `aro_*` C ABI
+(feature-set entry points, the bridge a `dynamic_lookup` plugin binds) and,
+when CPython is embedded, the `Py*` API — and drops the rest. On
+`Examples/CSVProcessor` that is 28.5 MB → 14.6 MB; the earlier `strip -S -x`,
+which kept every global, stopped at 25.9 MB. Linux strips with `-s`, which
+leaves `.dynsym` and therefore `dlsym` intact.
+
 This is only safe because the compiled feature sets are anchored. Nothing in
 the binary *calls* a route handler: HTTP dispatch resolves
 `aro_fs_<operationId>` with `dlsym`, which no linker can see. The code

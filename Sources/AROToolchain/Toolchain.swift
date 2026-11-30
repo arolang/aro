@@ -252,7 +252,7 @@ public enum Toolchain {
 
         // PATH first, so an Xcode or toolchain `strip`/`codesign` wins over the
         // system one — the order these two already had.
-        case "codesign", "strip", "ar":
+        case "codesign", "strip", "ar", "nm":
             return ToolSpec(name: tool, fallbackPaths: ["/usr/bin/\(tool)"])
 
         // --- Anything else ----------------------------------------------

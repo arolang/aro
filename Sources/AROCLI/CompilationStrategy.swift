@@ -743,19 +743,67 @@ struct CompilationStrategy: Sendable {
         guard let stripPath = Toolchain.find("strip") else {
             return  // strip is optional — skip silently if not found
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: stripPath)
         #if os(macOS)
-        // -S: Remove debug symbols only, keep global symbols for dynamic linking
-        // -x: Remove local symbols (non-global)
-        process.arguments = ["-S", "-x", binaryPath]
+        // `-S -x` kept every global symbol, and a Swift runtime has ~30 000
+        // of them: 12.7 MB of the 25.9 MB Examples/CSVProcessor binary was
+        // symbol table after it ran. A full strip is 14.6 MB but also makes
+        // `dlsym(RTLD_DEFAULT, …)` miss every symbol of the executable
+        // (measured; `strip -x` does not), and two lookups depend on it: the
+        // embedded Python host resolves `Py_*` from its own image, and a
+        // plugin built `-undefined dynamic_lookup` binds `aro_*` from the
+        // host. So strip everything except those two families: 14.63 MB,
+        // `dlsym` intact.
+        if let keepList = Self.writeStripKeepList(for: binaryPath) {
+            defer { try? FileManager.default.removeItem(atPath: keepList) }  // temp file; leaking it is harmless
+            if Self.run(stripPath, ["-s", keepList, binaryPath]) { return }
+            FileHandle.standardError.write(Data(
+                "[build] Warning: keep-list strip failed; keeping global symbols (larger binary)\n".utf8))
+        }
+        // No `nm`, or the keep-list strip failed: the conservative strip.
+        _ = Self.run(stripPath, ["-S", "-x", binaryPath])
         #else
-        // Linux: strip all symbols
-        process.arguments = ["-s", binaryPath]
+        // Linux: strip all symbols. `.dynsym`, which `dlsym` reads, survives.
+        _ = Self.run(stripPath, ["-s", binaryPath])
         #endif
+    }
 
-        try process.run()
+    #if os(macOS)
+    /// Global symbols a stripped binary must keep so `dlsym` still finds them:
+    /// the `aro_*` C ABI and, when CPython is embedded, the `Py*` API. Written
+    /// one per line for `strip -s`. `nil` when `nm` is unavailable.
+    private static func writeStripKeepList(for binaryPath: String) -> String? {
+        guard let nmPath = Toolchain.find("nm") else { return nil }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: nmPath)
+        process.arguments = ["-gUj", binaryPath]  // defined globals, names only
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+
+        let keep = String(decoding: data, as: UTF8.self)
+            .split(separator: "\n")
+            .filter { $0.hasPrefix("_aro_") || $0.hasPrefix("_Py") || $0.hasPrefix("__Py") }
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aro-strip-keep-\(ProcessInfo.processInfo.processIdentifier).txt").path
+        // An empty list is valid: `strip -s` then removes every global.
+        let contents = keep.joined(separator: "\n") + "\n"
+        guard FileManager.default.createFile(atPath: path, contents: Data(contents.utf8)) else { return nil }
+        return path
+    }
+    #endif
+
+    /// Run a tool to completion; `true` when it exited 0.
+    private static func run(_ executable: String, _ arguments: [String]) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        do { try process.run() } catch { return false }
+        process.waitUntilExit()
+        return process.terminationStatus == 0
     }
 }
 
