@@ -769,6 +769,12 @@ public func aro_action_keepalive(
     // Emit event
     ctxHandle.context.emit(WaitStateEnteredEvent())
 
+    // Busy for the shutdown drain while waiting, as in the interpreter's
+    // WaitForEventsAction (GitLab #956): a Keepalive inside an event handler
+    // is blocking on purpose, and the drain abandoned it as a stall.
+    RuntimeProgress.beginBusy()
+    defer { RuntimeProgress.endBusy() }
+
     if EventBus.shared.hasActiveEventSourcesSync() {
         // Long-running service mode (HTTP server, file monitor, socket):
         // wait for explicit shutdown signal only (SIGINT/SIGTERM)

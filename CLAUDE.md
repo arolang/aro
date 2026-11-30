@@ -420,7 +420,8 @@ output stays in source order. `Emit` does not wait for its handlers; `Deliver`
 is the same statement awaited, for when the next statement depends on what a
 handler did (ARO-0088 §7, GitLab #905). Shutdown drains the cascade either
 way, for as long as it makes progress (an action finishing, a child process
-`Execute` is waiting on, a `Sleep`); after `ARO_EVENT_HANDLER_TIMEOUT` seconds
+`Execute` is waiting on, a `Sleep`, a `Keepalive` — in a handler too, GitLab
+#956); after `ARO_EVENT_HANDLER_TIMEOUT` seconds
 without any (default 10, `0` = wait indefinitely) it abandons the handlers
 still in flight and the run exits 1, in both modes (GitLab #947). Deferral is an allowlist of value-producing verbs
 (`LazyActionPolicy.deferrableVerbs`); `Sleep` is deliberately excluded because
@@ -1159,10 +1160,10 @@ Sources/
 │       └── RuntimeExecutionBridge.swift # Expression evaluation for built code
 └── AROCLI/             # CLI (run, compile, check, build commands)
 
-Examples/               # 124 examples organized by category (run `ls Examples/` for full list)
+Examples/               # 125 examples organized by category (run `ls Examples/` for full list)
 │                       #
 │                       # plan.md is the canonical description of an example:
-│                       # 115 of the 124 have one, and it is the prompt the
+│                       # 116 of the 125 have one, and it is the prompt the
 │                       # example was written from. expected.txt is its
 │                       # executable contract, and test.hint tells the
 │                       # integration harness how (or whether) to run it.
@@ -1193,6 +1194,7 @@ Examples/               # 124 examples organized by category (run `ls Examples/`
 ├── EventListener/      # Event subscription patterns
 ├── ApplicationEnd/     # Graceful shutdown handlers
 ├── HandlerFailureExit/ # A throwing handler exits 1, interpreted and compiled (GitLab #955)
+├── KeepaliveInHandler/ # Keepalive in an event handler blocks until SIGINT (GitLab #956)
 ├── StateMachine/       # State transitions with Accept action
 ├── OrderService/       # Full state machine example
 │

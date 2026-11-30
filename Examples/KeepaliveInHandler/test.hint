@@ -1,0 +1,8 @@
+# GitLab #956: a Keepalive inside an event handler blocks until SIGINT, in
+# both modes. `test.sh` runs the interpreter and builds and runs the binary
+# itself; a failed build fails the test rather than skipping it.
+mode: interpreter
+timeout: 180
+# SIGINT delivery to a background process is POSIX-only.
+skip-on-windows: the test sends SIGINT to a background process
+test-script: ./Examples/KeepaliveInHandler/test.sh

@@ -1,0 +1,17 @@
+(* `Keepalive` blocks until SIGINT/SIGTERM wherever it appears — in
+   Application-Start or, as here, in an event handler that starts the service
+   it keeps alive (GitLab #956). The handler outlives Application-Start, so the
+   exit-time drain sees it still running; a Keepalive is waiting on purpose and
+   counts as busy, the way a Sleep does, so the drain waits with it. *)
+
+(Application-Start: Keepalive In Handler) {
+    Emit a <Boot: event> with { reason: "start" }.
+    Return an <OK: status> for the <startup>.
+}
+
+(Serve On Boot: Boot Handler) {
+    Start the <file-monitor> with ".".
+    Log "watching" to the <console>.
+    Keepalive the <application> for the <events>.
+    Return an <OK: status> for the <boot>.
+}

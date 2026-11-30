@@ -253,8 +253,15 @@ progress =  any action finished, anywhere in the process
          or a statement is busy with work that ends on its own:
             a child process `Execute` is waiting on (bounded by its own
             `timeout`, or told to have none), or a `Sleep`
+         or a statement is waiting on purpose: a `Keepalive`, which
+            blocks until SIGINT/SIGTERM
          or the number of in-flight handlers changed
 ```
+
+A `Keepalive` is not only for `Application-Start`. In an event handler — one
+that starts the service it keeps alive — it outlives `Application-Start`, so
+the drain finds it still running. Waiting is what the statement promises, so
+it counts as busy and the drain waits with it, in both modes (GitLab #956).
 
 A handler running one long step — a training command through `Execute` with `timeout: 0`, five slow requests in a row — is therefore still running, not stalled, however long it takes. The drain gives up only after `ARO_EVENT_HANDLER_TIMEOUT` seconds (default 10) in which *none* of that happened: a handler blocked on something with no deadline of its own, such as a server that accepted a request and never answers. `ARO_EVENT_HANDLER_TIMEOUT=0` never gives up while any handler is in flight.
 

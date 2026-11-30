@@ -1,0 +1,7 @@
+# Example: KeepaliveInHandler
+# Type: console
+# Note: not compared by the harness — test.sh checks the process stays up past
+# the drain's stall window and exits 0 on SIGINT, in both modes (GitLab #956).
+---
+watching
+[OK] startup

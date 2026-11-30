@@ -900,6 +900,14 @@ public struct WaitForEventsAction: ActionImplementation {
         // Emit event to signal we're waiting
         context.emit(WaitStateEnteredEvent())
 
+        // Busy for the shutdown drain, the way `Sleep` is (GitLab #956). A
+        // Keepalive reached from an event handler outlives Application-Start,
+        // so the exit-time drain saw a handler with no progress and abandoned
+        // it after ARO_EVENT_HANDLER_TIMEOUT — the statement promises to block
+        // until SIGINT/SIGTERM, and waiting is what it is doing, not a stall.
+        RuntimeProgress.beginBusy()
+        defer { RuntimeProgress.endBusy() }
+
         // If there are active event sources (HTTP server, file monitor, socket server),
         // only exit on explicit shutdown signal (SIGINT/SIGTERM).
         // Otherwise, also monitor for idle state to auto-exit batch processors.
