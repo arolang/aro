@@ -1304,6 +1304,15 @@ public actor RuntimeContext: ExecutionContext {
     /// Whether the deferred failure has been written to stderr already.
     nonisolated(unsafe) private var _deferredFailureReported: Bool = false
 
+    /// The failed futures (`binding@location`) already written to stderr.
+    ///
+    /// `_deferredFailure` is consumed when a statement throws it (GitLab #960),
+    /// and the same failed future is read again afterwards — by the exit
+    /// drain, say — which records it again. Keyed by the future rather than by
+    /// the slot, so one failed statement is reported once however often its
+    /// result is read.
+    nonisolated(unsafe) private var _reportedDeferredFailures: Set<String> = []
+
     nonisolated func recordDeferredFailure(
         _ error: Error,
         binding: String,
@@ -1328,7 +1337,7 @@ public actor RuntimeContext: ExecutionContext {
             _deferredFailure = error
             _deferredFailureLocation = sourceLocation
             _deferredFailureReported = true
-            return true
+            return _reportedDeferredFailures.insert("\(binding)@\(sourceLocation ?? "")").inserted
         }
         guard isFirst else { return }
 

@@ -1,0 +1,7 @@
+# GitLab #960: a failed deferred Retrieve fails the statement that reads it,
+# so nothing runs on the empty value. `test.sh` runs the interpreter and builds
+# and runs the binary itself; a failed build fails the test rather than
+# skipping it.
+mode: interpreter
+timeout: 180
+test-script: ./Examples/DeferredFailureRead/test.sh

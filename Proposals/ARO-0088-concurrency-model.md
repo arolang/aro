@@ -138,7 +138,18 @@ Forcing is memoized: many readers of one binding wait for one execution, and a s
 
 A deferred failure is reported with the statement that **caused** it, not the statement that noticed it. The error is built at the deferred statement — verb, result, object, feature set, source location — and carried with the handle, so the message names the right line even though it surfaces later.
 
-Reads stay total: a read of a failed result yields an empty value rather than throwing at an arbitrary point, and the recorded failure is raised at feature-set exit. The consequence to know: **a failure can be reported after side effects that followed its statement have already run.** A `Log` between a failing `Retrieve` and the read of its result will have printed.
+Reads stay total: a read of a failed result yields an empty value rather than throwing at an arbitrary point inside an action, and the failure is recorded. **The statement that made the read then fails instead of running**, once it has read its inputs and before its action starts. If nothing reads the result, the failure is raised at feature-set exit. Both modes behave the same way: the interpreter checks after awaiting a statement's inputs, and a compiled binary checks on entry to each action.
+
+```
+Retrieve the <log> from the <git: "./not-a-repository">.   (* deferred; fails *)
+Log "still running" to the <console>.                      (* reads nothing: prints *)
+Compute the <count: length> from the <log>.                (* first read: fails here *)
+Log "Recent commits: " ++ <count> to the <console>.        (* never runs *)
+```
+
+The error still names the `Retrieve`, as above. Before GitLab #960 the record was consulted only at exit, so the `Compute` got `""` and the last `Log` printed "Recent commits: 0" before the error arrived. A compiled binary printed it and exited 0.
+
+The consequence to know: **a failure can be reported after side effects that ran between its statement and the first read of its result.** In the example, "still running" is printed.
 
 ## 5. Feature Sets Run Concurrently
 

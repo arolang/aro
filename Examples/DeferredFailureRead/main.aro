@@ -1,0 +1,17 @@
+(* A deferred action that fails stops the statement that reads its result
+   (ARO-0088 §3, GitLab #960). `Retrieve` starts the git log read and the
+   handler moves on; `Compute` is the first statement to read <log>, and it
+   fails there, naming the Retrieve. Nothing after it runs on an empty value,
+   so "Recent commits:" is never printed, in either mode. *)
+
+(Application-Start: Deferred Failure Read) {
+    Emit a <Report: event> with { reason: "startup" }.
+    Return an <OK: status> for the <startup>.
+}
+
+(Count Commits: Report Handler) {
+    Retrieve the <log> from the <git: "./not-a-repository">.
+    Compute the <count: length> from the <log>.
+    Log "Recent commits: " ++ <count> to the <console>.
+    Return an <OK: status> for the <report>.
+}
