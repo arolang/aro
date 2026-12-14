@@ -1,0 +1,3 @@
+created spaced drop/a b.txt
+handler runs: 1
+[OK] startup

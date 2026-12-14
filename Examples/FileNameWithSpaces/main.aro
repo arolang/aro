@@ -1,0 +1,32 @@
+(* FileNameWithSpaces - a file whose path contains a space is reported (GitLab #957) *)
+(* Watches a directory whose name has a space in it, writes a file whose name
+   has one too, and counts the handler's runs through a repository. The Linux
+   watcher used to build the event's URL with URL(string:), which rejects an
+   unescaped space, so the event was dropped without a word. *)
+
+(Application-Start: File Name With Spaces) {
+    Make the <drop> to the <directory: "./spaced drop">.
+    Start the <file-monitor> with "./spaced drop".
+    Sleep the <settle> for 1.
+
+    Create the <note> with "a note\n".
+    Write the <note> to the <file: "./spaced drop/a b.txt">.
+    Sleep the <wait> for 2.
+
+    Retrieve the <runs> from the <spaced-repository>.
+    Compute the <count: length> from <runs>.
+    Log "handler runs: " ++ <count> to the <console>.
+    Return an <OK: status> for the <startup>.
+}
+
+(Record Spaced File: File Event Handler) {
+    Extract the <path> from the <event: path>.
+    Extract the <kind> from the <event: kind>.
+    Compute the <name: basename> from <path>.
+    Compute the <folder-path: dirname> from <path>.
+    Compute the <folder: basename> from <folder-path>.
+    Log <kind> ++ " " ++ <folder> ++ "/" ++ <name> to the <console>.
+    Create the <run> with { kind: <kind>, file: <name> }.
+    Store the <run> into the <spaced-repository>.
+    Return an <OK: status> for the <drop>.
+}

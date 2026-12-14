@@ -32,12 +32,14 @@
 //    watcher already knew it (a ledger seeded at watch start) and whether it
 //    exists now. Known and present: modified. New and present: created. Known
 //    and gone: deleted.
-// 4. A path that is new *and* already gone lived entirely inside the window.
-//    When it is an atomic-write temporary — by name, or because a sibling in
-//    the same directory changed in the same window, which is exactly what a
-//    rename into place looks like — it is dropped: the sibling's own event
-//    is the one that matters, and it names the real file. Otherwise both
-//    halves are reported, so a short-lived file is not lost.
+// 4. A path named like an atomic-write temporary is never reported, even
+//    when a flush finds it still on disk because the window closed mid-write.
+//    Any other path that is new *and* already gone lived entirely inside the
+//    window. If a sibling in the same directory changed in the same window,
+//    which is what a rename into place looks like, it is dropped: the
+//    sibling's own event is the one that matters, and it names the real
+//    file. Otherwise both halves are reported, so a short-lived file is not
+//    lost.
 //
 // So one `Write` produces exactly one event, naming the destination: `created`
 // for a new file, `modified` for one that was there. The interpreter's
@@ -171,6 +173,18 @@ final class FileEventCoalescer: @unchecked Sendable {
 
         for key in order {
             guard let path = paths[key] else { continue }
+            // An atomic write's temporary is never reported, whatever state a
+            // flush finds it in. The quiet window usually covers the whole
+            // write, so the temporary is created and gone inside one window.
+            // Under load the window can close while the temporary still
+            // exists, between Foundation creating it and renaming it into
+            // place. A flush then reported it created, the next one reported
+            // it deleted, and the handler ran three times for one `Write`
+            // (Linux CI). The rename's event names the real file either way.
+            if Self.isAtomicWriteTemporary((path as NSString).lastPathComponent) {
+                known.remove(key)
+                continue
+            }
             let exists = FileManager.default.fileExists(atPath: path)
             let wasKnown = known.contains(key)
             switch (wasKnown, exists) {
@@ -189,14 +203,12 @@ final class FileEventCoalescer: @unchecked Sendable {
             }
         }
 
-        // A path that came and went inside the window. An atomic write's
-        // temporary is renamed into a sibling that is reported above, so the
-        // temporary itself is noise; anything else is a real, short-lived file.
+        // A path that came and went inside the window. A temporary with a name
+        // we don't know is renamed into a sibling that is reported above, so
+        // it is dropped. Anything else is a real, short-lived file.
         var trailing: [(FileWatchChange, String)] = []
         for transient in transients {
-            let name = (transient.path as NSString).lastPathComponent
-            if Self.isAtomicWriteTemporary(name)
-                || touchedDirectories.contains(Self.directory(of: transient.key)) {
+            if touchedDirectories.contains(Self.directory(of: transient.key)) {
                 continue
             }
             trailing.append((.created, transient.path))

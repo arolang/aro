@@ -1215,6 +1215,7 @@ Examples/               # 126 examples organized by category (run `ls Examples/`
 │   # File System
 ├── FileWatcher/        # File system monitoring
 ├── FileDropOnce/       # One Write, one File Event Handler run, real path (GitLab #914)
+├── FileNameWithSpaces/ # A path with a space in it still reaches the handler (GitLab #957)
 ├── FileOperations/     # File I/O (read, write, copy, move)
 ├── FileMetadata/       # File stats and attributes
 ├── PathOperations/     # basename/dirname/extension/stem/absolute/path-join, chmod, touch (ARO-0036 §9-10)

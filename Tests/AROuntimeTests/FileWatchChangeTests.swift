@@ -95,6 +95,34 @@ struct FileWatchChangeTests {
         #expect(sink.paths == [final])
     }
 
+    @Test("A flush that lands mid-write reports nothing for the temporary, then one creation")
+    func flushBetweenTemporaryAndRename() throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let sink = Deliveries()
+        let c = coalescer(sink)
+        c.seed(directory: dir)
+
+        // The quiet window closed while Foundation was still writing: the
+        // temporary exists at the first flush and is gone at the second.
+        // Linux CI saw `created .dat.nosync…`, `deleted .dat.nosync…`,
+        // `created n.txt`: three runs for one Write.
+        let temp = dir + "/.dat.nosync3F3F.I01brN"
+        let final = dir + "/n.txt"
+        try "x".write(toFile: temp, atomically: false, encoding: .utf8)
+        c.note(temp)    // IN_CREATE, IN_MODIFY
+        c.flush()
+        #expect(sink.all.isEmpty)
+
+        try FileManager.default.moveItem(atPath: temp, toPath: final)
+        c.note(temp)    // IN_MOVED_FROM
+        c.note(final)   // IN_MOVED_TO
+        c.flush()
+
+        #expect(sink.kinds == [.created])
+        #expect(sink.paths == [final])
+    }
+
     @Test("Overwriting a file that was there is one modification")
     func overwriteIsOneModification() throws {
         let dir = try tempDirectory()

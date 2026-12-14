@@ -77,6 +77,9 @@
 /drop-once
 /Examples/FileDropOnce/drop-once
 /Examples/FileDropOnce/FileDropOnce
+/spaced drop
+/Examples/FileNameWithSpaces/spaced drop
+/Examples/FileNameWithSpaces/FileNameWithSpaces
 /Examples/Split/.build
 /Examples/Split/Split
 /Examples/DateTimeDemo/DateTimeDemo
