@@ -433,7 +433,10 @@ work that would unblock them). Each statement gets its own scope for framework
 variables (`_with_`, `_literal_`, …) — otherwise a deferred action would read
 the next statement's modifiers. Feature-set exit forces whatever is outstanding,
 so a failure nobody read is still reported, attributed to the statement that
-caused it. Slow-force warnings fire after `ARO_FORCE_WARN_SECONDS` (default 5s).
+caused it. A failure somebody *did* read stops that reader: the read hands back
+an empty value and records the failure, and the statement then fails before its
+action runs, in both modes. Nothing runs on the empty value (ARO-0088 §4,
+GitLab #960). Slow-force warnings fire after `ARO_FORCE_WARN_SECONDS` (default 5s).
 
 Streams pipeline the same way: the producer runs ahead of the consumer by
 `ARO_STREAM_PREFETCH` elements (default 2) through a bounded channel.
@@ -1160,10 +1163,10 @@ Sources/
 │       └── RuntimeExecutionBridge.swift # Expression evaluation for built code
 └── AROCLI/             # CLI (run, compile, check, build commands)
 
-Examples/               # 125 examples organized by category (run `ls Examples/` for full list)
+Examples/               # 126 examples organized by category (run `ls Examples/` for full list)
 │                       #
 │                       # plan.md is the canonical description of an example:
-│                       # 116 of the 125 have one, and it is the prompt the
+│                       # 117 of the 126 have one, and it is the prompt the
 │                       # example was written from. expected.txt is its
 │                       # executable contract, and test.hint tells the
 │                       # integration harness how (or whether) to run it.
@@ -1195,6 +1198,7 @@ Examples/               # 125 examples organized by category (run `ls Examples/`
 ├── ApplicationEnd/     # Graceful shutdown handlers
 ├── HandlerFailureExit/ # A throwing handler exits 1, interpreted and compiled (GitLab #955)
 ├── KeepaliveInHandler/ # Keepalive in an event handler blocks until SIGINT (GitLab #956)
+├── DeferredFailureRead/ # A failed deferred Retrieve fails its first reader (GitLab #960)
 ├── StateMachine/       # State transitions with Accept action
 ├── OrderService/       # Full state machine example
 │

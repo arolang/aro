@@ -451,6 +451,17 @@ public final class FeatureSetExecutor: Sendable {
             // to its own statement; this catches the ones the statement forms
             // above don't check themselves (Publish, loop result bindings).
             try throwRefusedRebind(context: context)
+        } catch let observed as ObservedDeferredFailure {
+            // A read found a deferred action that had failed (GitLab #960).
+            // Pause once, at the statement that created the future rather
+            // than the one that read it, and rethrow the failure itself — the
+            // wrapper exists only to carry that line here.
+            await fireErrorCheckpoint(
+                error: observed.underlying,
+                context: context,
+                line: observed.line
+            )
+            throw observed.underlying
         } catch {
             // Issue #229 / SOLARO error border (#?). The runtime
             // declares `errorCheckpoint` on `DebugController` so a
@@ -821,6 +832,11 @@ public final class FeatureSetExecutor: Sendable {
             context: context
         )
 
+        // The statement has read its inputs. If a read found a deferred action
+        // that failed, it got an empty value back — reads are total — and this
+        // statement must not run on it (ARO-0088 §3, GitLab #960).
+        try await throwObservedDeferredFailure(context: outerContext)
+
         // Deferred execution (ARO-0088 §2): the action starts here, but the wait
         // for its result moves to the first read of the binding. Statements that
         // follow run while it is in flight; a read forces it.
@@ -996,6 +1012,34 @@ public final class FeatureSetExecutor: Sendable {
         // hint, so `aro run` explained an unresolvable repository scope and
         // `aro build` did not.
         AROError.curatedHint(for: error)
+    }
+
+    /// Fail this statement if a read has already observed a deferred failure
+    /// (ARO-0088 §3, GitLab #960).
+    ///
+    /// Reads stay total: `resolveAny` hands back `""` for a deferred action
+    /// that failed and records the failure. Only feature-set exit used to look
+    /// at the record, so every statement between the read and the exit ran on
+    /// the empty value. `Retrieve` of a git log failed, the `Compute … length`
+    /// that read it got `""`, and `Log` printed "Recent commits: 0" before the
+    /// error arrived. A statement now checks the record once it has read its
+    /// inputs and throws the failure instead of running. The error names the
+    /// statement that created the future, as the exit check does.
+    ///
+    /// The failure is thrown wrapped, so `executeStatement`'s catch fires the
+    /// error checkpoint once, with the creating statement's line, instead of
+    /// once here and again there with the reading statement's.
+    private func throwObservedDeferredFailure(context: ExecutionContext) async throws {
+        guard let runtime = context as? RuntimeContext,
+              let observed = runtime.takeDeferredFailure() else { return }
+        throw ObservedDeferredFailure(underlying: observed, line: runtime.deferredFailureLine)
+    }
+
+    /// A deferred failure a statement observed among its inputs, on its way to
+    /// `executeStatement`'s catch, which unwraps it (GitLab #960).
+    private struct ObservedDeferredFailure: Error {
+        let underlying: Error
+        let line: Int?
     }
 
     /// Force everything still outstanding and rethrow the first failure.

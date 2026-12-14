@@ -191,6 +191,19 @@ private func executeAction(
           let result = resultPtr,
           let object = objectPtr else { return nil }
 
+    // A read before this statement found a deferred action that failed and got
+    // an empty value back (reads are total). Don't run the statement on that
+    // value: report the failure as this statement's error, so the generated
+    // per-statement check takes the error path (ARO-0088 §3, GitLab #960).
+    // Without this check a compiled binary printed "Recent commits: 0" and
+    // exited 0, because the failed Retrieve was only recorded and never
+    // surfaced.
+    if let runtime = ctxHandle.context as? RuntimeContext,
+       let observed = runtime.takeDeferredFailure() {
+        ctxHandle.context.setExecutionError(deferredFailureAsExecutionError(observed))
+        return nil
+    }
+
     let resultDesc = toResultDescriptor(
         result, asType: compiledAsType(ctxHandle.context))
     let objectDesc = toObjectDescriptor(object)

@@ -60,15 +60,29 @@ public func aro_context_drain_deferred(_ contextPtr: UnsafeMutableRawPointer?) {
 
     let drainError = runtime.drainPendingFutures()
     if let observed = runtime.takeDeferredFailure() {
-        runtime.setExecutionError(observed)
+        runtime.setExecutionError(deferredFailureAsExecutionError(observed))
     } else if let drainError {
-        runtime.setExecutionError(drainError)
+        runtime.setExecutionError(deferredFailureAsExecutionError(drainError))
     } else if let violation = runtime.takeRebindViolation() {
         // GitLab #495: an immutable rebind `bindTyped` refused during a
         // deferred action or event-driven bind — no per-statement check saw
         // it, so feature-set exit reports it, same as the interpreter.
         runtime.setExecutionError(ActionError.statementFailed(violation))
     }
+}
+
+/// A deferred action's failure, as the error a compiled statement reports.
+///
+/// A deferred future fails with whatever the action threw, which in a compiled
+/// binary is often a bare Swift error. `aro_context_print_error` prints those
+/// with `localizedDescription`, so a failed git `Retrieve` read "The operation
+/// couldn't be completed. (ARORuntime.GitServiceError error 0.)" where the
+/// stderr line one above it said "Not a Git repository: …" (GitLab #960).
+/// ARO's own error types keep their shape; anything else is reported by its
+/// description.
+func deferredFailureAsExecutionError(_ error: Error) -> Error {
+    if error is AROError || error is ActionError { return error }
+    return ActionError.runtimeError(String(describing: error))
 }
 
 /// Print the execution error from the context (for compiled binaries)

@@ -1,0 +1,5 @@
+# Example: DeferredFailureRead
+# Type: console
+# Note: not compared by the harness — test.sh checks that the run fails with
+# the git error and never prints "Recent commits:", in both modes (GitLab #960).
+---
