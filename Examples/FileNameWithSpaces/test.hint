@@ -1,0 +1,10 @@
+# Test hints for FileNameWithSpaces (GitLab #957)
+# A file whose path contains a space runs the File Event Handler once, in both
+# modes. Linux is the platform this guards: its watcher dropped such events.
+mode: both
+# The compiled watcher also prints "[FileMonitor] Watching/Created" lines;
+# the handler's own lines are what is asserted.
+occurrence-check: true
+pre-script: rm -rf "spaced drop"
+skip-on-windows: File watcher tests not supported on Windows CI
+type: console

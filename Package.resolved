@@ -33,8 +33,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/KrisSimon/FileMonitor.git",
       "state" : {
-        "revision" : "798d49acf0beffab5a2edb59021f93df3b4b389b",
-        "version" : "2.1.0"
+        "revision" : "b9ffc6c35b67811435699811c3da9af2029d92d7",
+        "version" : "2.1.1"
       }
     },
     {
