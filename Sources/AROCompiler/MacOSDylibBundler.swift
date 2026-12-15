@@ -19,9 +19,23 @@
 // linker's signature and arm64 macOS refuses to run an unsigned or
 // invalidly signed Mach-O. A `--sign` identity re-signs afterwards, as
 // the last step (GitLab #617).
+//
+// An `@rpath/…` reference is resolved the way dyld resolves it: through
+// the `LC_RPATH` entries of the file that references it and of the
+// executable. Every binary `aro build` writes carries `/usr/lib/swift`
+// there (ARO-0093 §macOS) because the toolchain references its
+// back-deployment shims — `libswiftCompatibilitySpan.dylib` — as
+// `@rpath/…`. Found through that entry, the shim is the OS's and stays
+// where it is. It cannot be found by looking at the disk: on macOS 26
+// `/usr/lib/swift/libswiftCompatibilitySpan.dylib` is a symlink to
+// `libswiftCore.dylib`, which lives only in the dyld shared cache, so
+// `fileExists` follows the link to nothing. That is what made every
+// `--dynamic` build on such a Mac fail with "cannot find
+// @rpath/libswiftCompatibilitySpan.dylib".
 
 #if os(macOS)
 import Foundation
+import MachO   // _dyld_shared_cache_contains_path
 
 public enum MacOSDylibBundler {
 
@@ -30,18 +44,79 @@ public enum MacOSDylibBundler {
         path.hasPrefix("/usr/lib/") || path.hasPrefix("/System/")
     }
 
+    /// One load command naming a dylib.
+    struct Dependency: Equatable {
+        let installName: String
+        /// `LC_LOAD_WEAK_DYLIB`: dyld launches the binary without it.
+        let weak: Bool
+    }
+
     /// `otool -L` output → the dependency install names, without the
     /// file's own id line.
-    static func dependencies(fromOtoolOutput output: String, of file: String) -> [String] {
-        var result: [String] = []
+    static func dependencies(fromOtoolOutput output: String, of file: String) -> [Dependency] {
+        var result: [Dependency] = []
         for (index, raw) in output.split(separator: "\n").enumerated() {
             if index == 0 { continue }                      // "<file>:"
             let line = raw.trimmingCharacters(in: .whitespaces)
             guard let paren = line.range(of: " (compatibility") ?? line.range(of: " (") else { continue }
             let name = String(line[..<paren.lowerBound])
-            if !name.isEmpty { result.append(name) }
+            if !name.isEmpty {
+                result.append(Dependency(installName: name, weak: line.hasSuffix(", weak)")))
+            }
         }
         return result
+    }
+
+    /// `otool -l` output → the `LC_RPATH` directories, in load-command
+    /// order, which is the order dyld searches them in.
+    static func rpaths(fromOtoolLoadCommands output: String) -> [String] {
+        var result: [String] = []
+        var inRpath = false
+        for raw in output.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("cmd ") {
+                inRpath = (line == "cmd LC_RPATH")
+            } else if inRpath, line.hasPrefix("path ") {
+                var path = String(line.dropFirst("path ".count))
+                if let offset = path.range(of: " (offset ", options: .backwards) {
+                    path = String(path[..<offset.lowerBound])
+                }
+                result.append(path)
+                inRpath = false
+            }
+        }
+        return result
+    }
+
+    /// Whether `installName`, an `@rpath/…` reference, is found through a
+    /// system `LC_RPATH` entry ahead of any other — the OS's copy, which
+    /// dyld loads and the bundle must not replace.
+    ///
+    /// `exists` is asked about each candidate; it must not follow
+    /// symlinks, since the system copy is typically a link into the dyld
+    /// shared cache (see the header).
+    static func isSystemThroughRpath(
+        _ installName: String,
+        rpaths: [String],
+        exists: (String) -> Bool = MacOSDylibBundler.entryExists
+    ) -> Bool {
+        guard installName.hasPrefix("@rpath/") else { return false }
+        let rest = String(installName.dropFirst("@rpath/".count))
+        for dir in rpaths where !dir.hasPrefix("@") {
+            let candidate = "\(dir)/\(rest)"
+            if exists(candidate) {
+                return isSystemLibrary(candidate)
+            }
+        }
+        return false
+    }
+
+    /// The directory entry exists — a file, or a symlink whether or not
+    /// its target is on disk — or dyld's shared cache holds the path.
+    static func entryExists(_ path: String) -> Bool {
+        var info = stat()
+        if lstat(path, &info) == 0 { return true }
+        return _dyld_shared_cache_contains_path(path)
     }
 
     /// Bundle every non-system dependency of `binary` into `directory`.
@@ -51,14 +126,36 @@ public enum MacOSDylibBundler {
         var copied: [String: String] = [:]   // original path → bundled file name
         var queue: [String] = [binary]
         var processed = Set<String>()
+        // dyld searches the referencing image's rpaths, then the
+        // executable's.
+        let binaryRpaths = rpaths(fromOtoolLoadCommands: try run("/usr/bin/otool", ["-l", binary]))
 
         while let file = queue.first {
             queue.removeFirst()
             guard processed.insert(file).inserted else { continue }
             let deps = dependencies(fromOtoolOutput: try run("/usr/bin/otool", ["-L", file]), of: file)
+            let searchPaths = file == binary
+                ? binaryRpaths
+                : rpaths(fromOtoolLoadCommands: try run("/usr/bin/otool", ["-l", file])) + binaryRpaths
             var changes: [String] = []
-            for dep in deps where !isSystemLibrary(dep) && !dep.hasPrefix("@executable_path/") {
+            for entry in deps {
+                let dep = entry.installName
+                if isSystemLibrary(dep) || dep.hasPrefix("@executable_path/") { continue }
+                if isSystemThroughRpath(dep, rpaths: searchPaths) {
+                    if verbose {
+                        FileHandle.standardError.write(Data("  system \(dep) (through LC_RPATH)\n".utf8))
+                    }
+                    continue
+                }
                 guard let source = resolve(dep, loader: file) else {
+                    // A weak reference dyld may leave unloaded: the binary
+                    // runs without it, so there is nothing to ship.
+                    if entry.weak {
+                        if verbose {
+                            FileHandle.standardError.write(Data("  skipped weak \(dep) (not found)\n".utf8))
+                        }
+                        continue
+                    }
                     throw BundleError.unresolved(dep, file)
                 }
                 let name = URL(fileURLWithPath: source).lastPathComponent

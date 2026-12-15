@@ -280,7 +280,14 @@ available to link against differs:
   its references are rewritten to `@executable_path/…`, and the
   result is re-signed ad hoc (GitLab #603). The output is a
   directory, as on Linux; no Homebrew path is named and no host
-  rpath is embedded (GitLab #602).
+  rpath is embedded (GitLab #602). "Non-system" is decided the way
+  dyld decides it: an `@rpath/…` reference that resolves through a
+  system `LC_RPATH` entry — `/usr/lib/swift`, which every output
+  carries for the back-deployment shims — is the OS's and stays
+  there, even when the file on disk is only a symlink into the dyld
+  shared cache, as `libswiftCompatibilitySpan.dylib` is on macOS 26+.
+  A weak reference that cannot be found is skipped, since dyld
+  launches without it; any other unresolved reference is an error.
 - **Linux — the Swift runtime as well.** `--dynamic` links
   `libswiftCore.so` and its siblings rather than the
   `swift_static/linux` archives, embeds `rpath=$ORIGIN`, and copies
