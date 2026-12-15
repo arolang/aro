@@ -41,7 +41,10 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     container:
-      image: swift:6.3-jammy
+      # noble, like every job that builds or runs the Linux aro: the unit
+      # suite should exercise the libgit2 (1.7) the release links, not
+      # jammy's 1.1, which cannot walk a shallow clone (GitLab #897).
+      image: swift:6.3-noble
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -55,11 +58,12 @@ jobs:
       - name: Install LLVM 20 and dependencies
         run: |
           apt-get update -qq
-          apt-get install -y -qq wget gnupg software-properties-common libgit2-dev libzmq3-dev
+          apt-get install -y -qq wget gnupg libgit2-dev libzmq3-dev
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" > /etc/apt/sources.list.d/llvm.list
           apt-get update -qq
           apt-get install -y -qq llvm-20-dev libzstd-dev
+          mkdir -p /usr/lib/pkgconfig
           cat > /usr/lib/pkgconfig/llvm.pc << 'PKGCONFIG'
           prefix=/usr/lib/llvm-20
           exec_prefix=${prefix}
@@ -205,12 +209,39 @@ jobs:
   # ===========================================================================
   # Linux Build & Test
   # ===========================================================================
+  # One job per architecture (GitLab #614). arm64 builds natively on GitHub's
+  # ubuntu-24.04-arm runner rather than under QEMU: the buildsystem image's
+  # emulated arm64 build is the one that runs into the ~6 h job ceiling, and a
+  # native runner takes about as long as the amd64 one. Both use the same
+  # multi-arch swift:6.3-noble image, so the two tarballs are built from the
+  # same toolchain, glibc and libgit2 and differ only in the CPU.
+  #
+  # Noble, not jammy, because this artifact IS the released tarball, which
+  # ships no libgit2 and links the build host's glibc (GitLab #897). On jammy
+  # it linked libgit2.so.1.1 (no shallow-clone walk, absent on 24.04) and
+  # glibc 2.35; on noble it links libgit2.so.1.7 and glibc 2.39, which is
+  # what README promises and what GitLab's build:linux has shipped since
+  # #897. The cost is the same as there: the download needs Ubuntu 24.04+.
+  #
+  # The unit `test` gate stays amd64-only. The arm64 build is checked the same
+  # way amd64 is: by integration-tests-linux and integration-tests-repl, which
+  # run the whole example suite against each architecture's own artifact.
   linux:
     needs: test
-    name: Linux
-    runs-on: ubuntu-latest
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      # A broken arm64 build must not cancel the amd64 one, or the reason the
+      # amd64 release asset is missing would be a sibling's failure.
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     container:
-      image: swift:6.3-jammy
+      image: swift:6.3-noble
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -222,16 +253,20 @@ jobs:
         uses: actions/cache@v5
         with:
           path: .build
-          key: linux-swift-${{ env.SWIFT_VERSION }}-v3-${{ hashFiles('Package.resolved', 'Sources/**/*.swift') }}
+          # The architecture is in the key: .build holds host-triple objects,
+          # and an arm64 job restoring the amd64 cache would relink x86_64
+          # objects (or rebuild everything while believing it had a hit).
+          key: linux-${{ matrix.arch }}-swift-${{ env.SWIFT_VERSION }}-v3-${{ hashFiles('Package.resolved', 'Sources/**/*.swift') }}
 
       - name: Install LLVM 20 and dependencies
         run: |
           apt-get update -qq
-          apt-get install -y -qq wget gnupg software-properties-common libgit2-dev libzmq3-dev
+          apt-get install -y -qq wget gnupg libgit2-dev libzmq3-dev
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" > /etc/apt/sources.list.d/llvm.list
           apt-get update -qq
           apt-get install -y -qq llvm-20-dev libzstd-dev
+          mkdir -p /usr/lib/pkgconfig
           cat > /usr/lib/pkgconfig/llvm.pc << 'PKGCONFIG'
           prefix=/usr/lib/llvm-20
           exec_prefix=${prefix}
@@ -327,14 +362,24 @@ jobs:
 
       - name: Prepare artifact directory
         run: |
+          # --show-bin-path is the host triple's release directory
+          # (x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu), so the
+          # runtime archive is found on either architecture without naming it.
+          BIN_PATH="$(swift build -c release --show-bin-path)"
           mkdir -p aro-dist
-          cp .build/release/aro aro-dist/
-          cp .build/x86_64-unknown-linux-gnu/release/libARORuntime.a aro-dist/
+          cp "$BIN_PATH/aro" aro-dist/
+          cp "$BIN_PATH/libARORuntime.a" aro-dist/
+          # Fail here, not in a user's shell, if the runner was not the CPU
+          # this artifact is named after.
+          case "${{ matrix.arch }}:$(uname -m)" in
+            amd64:x86_64|arm64:aarch64) ;;
+            *) echo "error: built on $(uname -m) for ${{ matrix.arch }}" >&2; exit 1 ;;
+          esac
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: aro-linux-amd64
+          name: aro-linux-${{ matrix.arch }}
           path: aro-dist/
           retention-days: 30
 
@@ -1329,12 +1374,25 @@ jobs:
   # ===========================================================================
   # Integration Tests - Linux
   # ===========================================================================
+  # Run per architecture, each against its own build artifact (GitLab #614):
+  # this is the job that makes aro-linux-arm64 a tested release asset rather
+  # than a binary that merely linked.
   integration-tests-linux:
     needs: [linux]
-    name: Integration Tests - Linux
-    runs-on: ubuntu-latest
+    name: Integration Tests - Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     container:
-      image: swift:6.3-jammy
+      # The image the artifact was built in: it links noble's glibc 2.39 and
+      # libgit2.so.1.7 and does not start on jammy.
+      image: swift:6.3-noble
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -1343,9 +1401,9 @@ jobs:
         run: |
           # Running inside container as root (no sudo needed)
           apt-get update -qq
-          apt-get install -y -qq wget gnupg software-properties-common libgit2-dev
+          apt-get install -y -qq wget gnupg libgit2-dev
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" > /etc/apt/sources.list.d/llvm.list
           apt-get update -qq
           apt-get install -y -qq llvm-20-dev libzstd-dev libxml2-dev
           ln -sf /usr/bin/llc-20 /usr/bin/llc
@@ -1385,7 +1443,7 @@ jobs:
       - name: Download ARO artifact
         uses: actions/download-artifact@v4
         with:
-          name: aro-linux-amd64
+          name: aro-linux-${{ matrix.arch }}
           path: ./aro-bin
 
       - name: Prepare ARO binary
@@ -1432,11 +1490,15 @@ jobs:
       # exercised no plugin.
       - name: Install Python plugin SDK
         run: |
-          # No sudo: this job runs in the swift:6.3-jammy container as
+          # No sudo: this job runs in the swift:6.3-noble container as
           # root, and `sudo` is not installed there. Every other step in
           # this job calls apt-get bare.
+          #
+          # --break-system-packages: noble marks its system Python
+          # externally-managed (PEP 668), so a plain pip install refuses.
+          # GitLab's integration:linux hit the same wall moving to noble (#897).
           apt-get install -y -qq python3-pip
-          python3 -m pip install --quiet "git+https://github.com/arolang/aro-plugin-sdk-python.git@main"
+          python3 -m pip install --quiet --break-system-packages "git+https://github.com/arolang/aro-plugin-sdk-python.git@main"
           python3 -c "import aro_plugin_sdk; print('aro-plugin-sdk ready')"
 
       - name: Clean and compile Swift plugins
@@ -1482,7 +1544,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: test-failures-Linux
+          name: test-failures-Linux-${{ matrix.arch }}
           path: |
             Examples/**/expected.*
             Examples/**/testrun.*
@@ -1493,10 +1555,20 @@ jobs:
   # ===========================================================================
   integration-tests-repl:
     needs: [linux]
-    name: REPL Tests - Linux
-    runs-on: ubuntu-latest
+    name: REPL Tests - Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     container:
-      image: ubuntu:22.04
+      # No Swift, the Ubuntu release the artifact was built on (24.04):
+      # what a user who downloads the tarball has.
+      image: ubuntu:24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -1505,10 +1577,10 @@ jobs:
         run: |
           apt-get update -qq
           export DEBIAN_FRONTEND=noninteractive
-          apt-get install -y -qq wget gnupg software-properties-common perl libgit2-dev libcurl4 libzmq5
+          apt-get install -y -qq wget gnupg perl libgit2-dev libcurl4t64 libzmq5
           # Add LLVM APT repository for LLVM 20 (required for aro binary which links against libLLVM-20)
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" > /etc/apt/sources.list.d/llvm.list
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" > /etc/apt/sources.list.d/llvm.list
           apt-get update -qq
           apt-get install -y -qq libllvm20
           # Install Perl modules for REPL tests
@@ -1518,7 +1590,7 @@ jobs:
       - name: Download ARO artifact
         uses: actions/download-artifact@v4
         with:
-          name: aro-linux-amd64
+          name: aro-linux-${{ matrix.arch }}
           path: ./aro-bin
 
       - name: Prepare ARO binary
@@ -2149,11 +2221,15 @@ jobs:
 
       - name: Package release assets
         run: |
-          # Linux
-          cd artifacts/aro-linux-amd64
-          chmod +x aro
-          tar -czvf ../aro-linux-amd64.tar.gz aro libARORuntime.a
-          cd ../..
+          # Linux, both architectures (GitLab #614). Required, not optional:
+          # the release job only runs once both integration matrices passed,
+          # so a missing directory here is a pipeline bug, not a skipped build.
+          for ARCH in amd64 arm64; do
+            cd "artifacts/aro-linux-$ARCH"
+            chmod +x aro
+            tar -czvf "../aro-linux-$ARCH.tar.gz" aro libARORuntime.a
+            cd ../..
+          done
 
           # macOS
           cd artifacts/aro-macos-arm64
@@ -2199,6 +2275,7 @@ jobs:
           FILES=""
           for f in \
             artifacts/aro-linux-amd64.tar.gz \
+            artifacts/aro-linux-arm64.tar.gz \
             artifacts/aro-macos-arm64.tar.gz \
             artifacts/aro-windows-amd64.zip \
             artifacts/solaro-macos-arm64/solaro-macos-arm64.dmg \
@@ -2225,6 +2302,7 @@ jobs:
           # Build downloads table — only include platforms that were built
           DOWNLOADS="| Platform | Architecture | Download |\n|----------|--------------|----------|\n"
           DOWNLOADS="${DOWNLOADS}| Linux | x86_64 | [aro-linux-amd64.tar.gz](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/aro-linux-amd64.tar.gz) |\n"
+          DOWNLOADS="${DOWNLOADS}| Linux | aarch64 | [aro-linux-arm64.tar.gz](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/aro-linux-arm64.tar.gz) |\n"
           DOWNLOADS="${DOWNLOADS}| Fully static Linux targets (\`--target *-linux-musl\`, x86_64 + aarch64) | any | [aro-musl-sdk-linux.tar.gz](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/aro-musl-sdk-linux.tar.gz) — unpack over the aro install |\n"
           DOWNLOADS="${DOWNLOADS}| macOS | Apple Silicon | [aro-macos-arm64.tar.gz](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/aro-macos-arm64.tar.gz) |\n"
           if [ -f "artifacts/aro-windows-amd64.zip" ]; then
@@ -2250,6 +2328,7 @@ jobs:
           generate_release_notes: true
           files: |
             artifacts/aro-linux-amd64.tar.gz
+            artifacts/aro-linux-arm64.tar.gz
             artifacts/aro-musl-sdk-linux/aro-musl-sdk-linux.tar.gz
             artifacts/aro-macos-arm64.tar.gz
             artifacts/aro-windows-amd64.zip
@@ -2322,9 +2401,11 @@ jobs:
             sudo mv mlx.metallib /usr/local/bin/   # next to `aro` for `aro ask`
             ```
 
-            **Linux**
+            **Linux** (x86_64 or aarch64; Ubuntu 24.04 or newer — the binary
+            links glibc 2.39 and `libgit2.so.1.7`, so install `libgit2-1.7`)
             ```bash
-            curl -L https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/aro-linux-amd64.tar.gz | tar xz
+            ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+            curl -L https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/aro-linux-$ARCH.tar.gz | tar xz
             sudo mv aro /usr/local/bin/
             sudo mv libARORuntime.a /usr/local/lib/
             ```

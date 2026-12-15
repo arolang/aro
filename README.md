@@ -22,8 +22,9 @@ sentence that asked for it.
 # macOS
 brew tap arolang/aro && brew install aro
 
-# Linux (Ubuntu 24.04 or newer)
-curl -L https://github.com/arolang/aro/releases/latest/download/aro-linux-amd64.tar.gz | tar xz
+# Linux (Ubuntu 24.04 or newer; x86_64 or aarch64)
+ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+curl -L https://github.com/arolang/aro/releases/latest/download/aro-linux-$ARCH.tar.gz | tar xz
 sudo mv aro /usr/local/bin/ && sudo mv libARORuntime.a /usr/local/lib/
 
 aro --version
