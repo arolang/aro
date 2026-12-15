@@ -49,6 +49,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # The container runs as root; the workspace is owned by the runner user
+      # (uid 1001). libgit2 1.7 (noble) checks repository ownership exactly as
+      # git's safe.directory does, so without this GitService cannot open the
+      # checkout: discovery finds .git, git_repository_open refuses it, and
+      # every `<git>` test fails. jammy's libgit2 1.1 never checked, which hid
+      # it. actions/checkout trusts the directory only in a temporary HOME.
+      # git (2.43) needs it too: `git describe` in the linux job failed the
+      # same way and silently stamped every non-tag build "dev".
+      - name: Trust the workspace for git and libgit2
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Cache Swift packages
         uses: actions/cache@v5
         with:
@@ -248,6 +259,11 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
+
+      # See the `test` job: libgit2 1.7 and git refuse a checkout owned by
+      # another user, and this container runs as root on the runner's workspace.
+      - name: Trust the workspace for git and libgit2
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Cache Swift packages
         uses: actions/cache@v5
@@ -1396,6 +1412,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # See the `test` job: libgit2 1.7 and git refuse a checkout owned by
+      # another user, and this container runs as root on the runner's workspace.
+      - name: Trust the workspace for git and libgit2
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Install LLVM 20 and dependencies
         run: |
