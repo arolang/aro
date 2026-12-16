@@ -1064,10 +1064,27 @@ public final class Parser {
                     case .plus, .minus, .hyphen, .star, .slash, .percent,
                          .plusPlus, .equalEqual, .bangEqual, .lessEqual,
                          .greaterEqual, .and, .or, .contains, .matches,
+                         // `=` is equality, as `==` is: `<state: over> = false`
+                         // failed with "Expected '.', but got =" while
+                         // `<over> = false` parsed.
+                         .equals, .in,
                          // The range operator makes the reference the lower
                          // endpoint of an expression — `from <lo: n>-><hi>`
                          // (ARO-0089, GitLab #546).
                          .arrow:
+                        return true
+                    // The two-word condition operators `when` and `where` share
+                    // with expressions (GitLab #830), recognised with the same
+                    // lookahead `infixPrecedence` uses: `not` only before `in`,
+                    // `starts`/`ends` only before `with`.
+                    case .not:
+                        guard index + 2 < tokens.count,
+                              case .in = tokens[index + 2].kind else { return false }
+                        return true
+                    case .identifier(let word) where word.lowercased() == "starts"
+                                                  || word.lowercased() == "ends":
+                        guard index + 2 < tokens.count,
+                              case .preposition(.with) = tokens[index + 2].kind else { return false }
                         return true
                     // `<params: count> default 3` is an expression, not an
                     // object with a query modifier (GitLab #547): read as an
