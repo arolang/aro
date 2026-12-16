@@ -100,7 +100,7 @@ public struct StoreFileLoader: Sendable {
             isWritable = false
         }
         #endif
-        let entries = parseYAMLEntries(content, filePath: fileURL)
+        let entries = parseEntries(content)
 
         // Clean up stale .tmp file from previous crash if present
         let tmpURL = fileURL.appendingPathExtension("tmp")
@@ -146,8 +146,12 @@ public struct StoreFileLoader: Sendable {
         return false
     }
 
-    /// Parse YAML content into an array of dictionary entries
-    private func parseYAMLEntries(_ content: String, filePath: URL) -> [[String: any Sendable]] {
+    /// Parse .store YAML content into an array of dictionary entries.
+    ///
+    /// Exposed (not private) so the embedded-seed path can parse a repository's
+    /// YAML directly: a seed baked into a compiled binary has no file on disk to
+    /// hand `parseStoreFile`, but it still has to seed the repository the same way.
+    func parseEntries(_ content: String) -> [[String: any Sendable]] {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 

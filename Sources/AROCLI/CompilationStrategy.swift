@@ -45,6 +45,8 @@ struct CompilationStrategy: Sendable {
         var openAPISpecJSON: String?
         /// Serialized templates to embed, if present.
         var templatesJSON: String?
+        /// Serialized .store seed files to embed, if present (ARO-0073 §6).
+        var storesJSON: String?
 
         // Issue #231 — DWARF source-mapping provenance.
         /// Absolute app source directory, used as `DW_AT_comp_dir`.
@@ -147,6 +149,7 @@ struct CompilationStrategy: Sendable {
                 program: request.mergedProgram,
                 openAPISpecJSON: request.openAPISpecJSON,
                 templatesJSON: request.templatesJSON,
+                storesJSON: request.storesJSON,
                 embeddedPlugins: request.embeddedPlugins.isEmpty ? nil : request.embeddedPlugins,
                 staticPlugins: request.staticPluginIRInfos.isEmpty ? nil : request.staticPluginIRInfos,
                 pythonPlugins: request.pythonPluginIRInfos.isEmpty ? nil : request.pythonPluginIRInfos,

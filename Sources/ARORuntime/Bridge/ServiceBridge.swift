@@ -1118,6 +1118,13 @@ nonisolated(unsafe) public var embeddedOpenAPISpec: String? = nil
 /// Sendable-safety: see "Compiled-binary bootstrap registries" note above.
 nonisolated(unsafe) public var embeddedTemplates: [String: String]? = nil
 
+/// Global storage for embedded .store seeds (JSON dictionary: repositoryName -> YAML
+/// content, set at compile time). Mirrors `embeddedTemplates`: the compiled binary's
+/// generated main calls `aro_set_embedded_stores` before any handler runs, and the
+/// seeding path consults it for a repository no on-disk .store file backs (ARO-0073 §6).
+/// Sendable-safety: see "Compiled-binary bootstrap registries" note above.
+nonisolated(unsafe) public var embeddedStores: [String: String]? = nil
+
 /// Global registry for embedded plugin libraries (base64-encoded .so files compiled into the binary)
 /// Key: plugin name, Value: (yaml: plugin.yaml content, base64So: base64-encoded library bytes)
 /// Sendable-safety: see "Compiled-binary bootstrap registries" note above.
@@ -1182,6 +1189,28 @@ public func aro_set_embedded_templates(_ jsonPtr: UnsafePointer<CChar>?) {
         return
     }
     embeddedTemplates = dict
+}
+
+/// Set the embedded .store seeds (called from generated main) - ARO-0073 §6
+///
+/// The JSON is a dictionary of repository name -> raw .store YAML, generated at
+/// compile time by `BuildAssetCollector.storesJSON`. A parse failure means the
+/// embedded store table is corrupt: returning silently would make every Retrieve
+/// fail later with no clue why — log it, matching the templates path.
+@_cdecl("aro_set_embedded_stores")
+public func aro_set_embedded_stores(_ jsonPtr: UnsafePointer<CChar>?) {
+    guard let ptr = jsonPtr else { return }
+    let jsonString = String(cString: ptr)
+
+    // Parse the JSON dictionary. The JSON is generated at compile time, so a
+    // parse failure means the embedded store table is corrupt: returning
+    // silently would make every Retrieve fail later with no clue why — log it.
+    guard let data = jsonString.data(using: .utf8),
+          let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
+        FileHandle.standardError.write(Data("[ServiceBridge] Warning: unparseable embedded stores JSON, stores unavailable\n".utf8))
+        return
+    }
+    embeddedStores = dict
 }
 
 /// Register an embedded plugin library (called from generated main for each compiled plugin)
@@ -2041,6 +2070,12 @@ public func aro_set_embedded_openapi(_ specPtr: UnsafePointer<CChar>?) {
 /// Set the embedded templates (Windows stub) - ARO-0050
 @_cdecl("aro_set_embedded_templates")
 public func aro_set_embedded_templates(_ jsonPtr: UnsafePointer<CChar>?) {
+    // No-op on Windows
+}
+
+/// Set the embedded .store seeds (Windows stub) - ARO-0073 §6
+@_cdecl("aro_set_embedded_stores")
+public func aro_set_embedded_stores(_ jsonPtr: UnsafePointer<CChar>?) {
     // No-op on Windows
 }
 

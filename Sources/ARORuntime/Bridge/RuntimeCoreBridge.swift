@@ -359,6 +359,15 @@ public func aro_runtime_init() -> UnsafeMutableRawPointer? {
             // seeded — that is data loss, so it must be visible (ARO-0073).
             FileHandle.standardError.write(Data("[RuntimeBridge] Warning: failed to discover .store files in \(binDir), repositories start unseeded: \(error)\n".utf8))
         }
+        // Fold in the seeds baked into the binary: a repository with no .store
+        // file on disk is seeded from its embedded copy, and the bytes are
+        // materialised beside the on-disk store files so the next run — and any
+        // write-back — finds a real file (ARO-0073 §6).
+        discoveredStoreFiles = StoreSeedResolver.resolve(
+            onDisk: discoveredStoreFiles,
+            embedded: embeddedStores,
+            targetDirectory: URL(fileURLWithPath: binDir)
+        )
         if !discoveredStoreFiles.isEmpty {
             let repoStorage = InMemoryRepositoryStorage.shared
             for descriptor in discoveredStoreFiles {
