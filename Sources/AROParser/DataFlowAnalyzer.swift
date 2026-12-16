@@ -679,12 +679,23 @@ public struct DataFlowAnalyzer {
             outputs.insert(resultName)
 
             let dataType = TypeInferencer.inferResultType(statement)
-            checkImmutabilityViolation(
-                name: resultName, verb: statement.action.verb,
-                objectName: objectName, preposition: statement.object.preposition,
-                span: statement.result.span,
-                definedSymbols: definedSymbols, inMutableScope: inMutableScope
-            )
+            // A lifecycle verb whose result is a service object acts on that
+            // service; it does not produce a new value under its name. So
+            // `Configure the <application: concurrency> with 8.` followed by
+            // `Keepalive the <application> for the <events>.`, or
+            // `Configure the <http-server: max-body> …` followed by
+            // `Start the <http-server> with <contract>.`, is not a rebinding.
+            // Both pairs are documented Application-Start patterns, and both
+            // were rejected with "Cannot rebind variable". Two Configures of
+            // one category are still reported (GitLab #564).
+            if !isServiceObject(resultName) {
+                checkImmutabilityViolation(
+                    name: resultName, verb: statement.action.verb,
+                    objectName: objectName, preposition: statement.object.preposition,
+                    span: statement.result.span,
+                    definedSymbols: definedSymbols, inMutableScope: inMutableScope
+                )
+            }
 
             builder.define(
                 name: resultName,
