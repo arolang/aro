@@ -1229,6 +1229,11 @@ public struct ComputeAction: SynchronousAction {
         var width = 80
         if let w = context.resolveAny("_with_") as? Int { width = w }
         else if let w = context.resolveAny("_with_") as? Double { width = Int(w) }
+        // A negative width reached `prefix`, which traps: the whole process
+        // died instead of the statement failing.
+        guard width >= 0 else {
+            throw ActionError.validationFailed("clip requires a width of 0 or more, got \(width)")
+        }
         if str.count <= width { return str }
         return String(str.prefix(width))
     }
@@ -1237,6 +1242,11 @@ public struct ComputeAction: SynchronousAction {
         var n = 0
         if let w = context.resolveAny("_with_") as? Int { n = w }
         else if let w = context.resolveAny("_with_") as? Double { n = Int(w) }
+        // As for clip: `prefix` traps on a negative count, which took the
+        // process down with "Can't take a prefix of negative length".
+        guard n >= 0 else {
+            throw ActionError.validationFailed("take requires a count of 0 or more, got \(n)")
+        }
         if let arr = input as? [any Sendable] { return Array(arr.prefix(n)) }
         if let str = input as? String { return String(str.prefix(n)) }
         return input
