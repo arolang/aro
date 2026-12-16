@@ -169,4 +169,39 @@ struct QualifiedRefExpressionTests {
         #expect(statement.expression == nil)
         #expect(statement.object.noun.base == "response")
     }
+
+    // MARK: - Condition operators after a qualified ref
+
+    // `Compute the <paused> from <state: paused> = false.` failed with
+    // "Expected '.', but got =" while `<paused> = false` parsed: the scan
+    // above knew `==` but not `=`, nor the condition operators `when` and
+    // `where` share with expressions.
+
+    private func operatorAfterQualifiedRef(_ tail: String) throws -> BinaryOperator {
+        let source = "(Test: Demo) { Compute the <flag> from <state: field> \(tail). }"
+        let program = try Parser.parse(source)
+        let statement = program.featureSets[0].statements[0] as! AROStatement
+        let binary = try #require(statement.expression as? BinaryExpression)
+        let left = try #require(binary.left as? VariableRefExpression)
+        #expect(left.noun.base == "state")
+        #expect(left.noun.specifiers == ["field"])
+        return binary.op
+    }
+
+    @Test("`=` after a qualified ref is equality")
+    func singleEquals() throws {
+        #expect(try operatorAfterQualifiedRef("= false") == .equal)
+    }
+
+    @Test("`in` and `not in` after a qualified ref")
+    func membership() throws {
+        #expect(try operatorAfterQualifiedRef("in <names>") == .in)
+        #expect(try operatorAfterQualifiedRef("not in <names>") == .notIn)
+    }
+
+    @Test("`starts with` and `ends with` after a qualified ref")
+    func affixes() throws {
+        #expect(try operatorAfterQualifiedRef("starts with \"a\"") == .startsWith)
+        #expect(try operatorAfterQualifiedRef("ends with \"z\"") == .endsWith)
+    }
 }
