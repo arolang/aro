@@ -991,9 +991,12 @@ public final class TemplateExecutor: @unchecked Sendable {
 
             let iterationContext = runtimeContext.createTemplateContext()
 
-            // Bind the item variable
-            // Note: item is already Any, we wrap it for Sendable compatibility
-            iterationContext.bind(config.itemVariable, value: AnySendableWrapper(item), allowRebind: true)
+            // Bind the item as the value it is. Wrapping every item made the
+            // loop variable usable only by interpolation (`formatValue`
+            // unwraps): `++` printed "AnySendableWrapper(value: 0)", `in` and
+            // `=` compared the wrapper and were always false, and a field
+            // access such as `<cell: x>` failed outright.
+            iterationContext.bind(config.itemVariable, value: Self.loopValue(item), allowRebind: true)
 
             // Bind the index variable if specified
             if let indexVar = config.indexVariable {
@@ -1011,6 +1014,23 @@ public final class TemplateExecutor: @unchecked Sendable {
         }
 
         return parts.joined()
+    }
+
+    /// A loop item as a binding: the plain value for every type the
+    /// runtime's expressions understand, the wrapper only for anything else.
+    static func loopValue(_ item: Any) -> any Sendable {
+        if let wrapper = item as? AnySendableWrapper {
+            return loopValue(wrapper.value)
+        }
+        switch item {
+        case let v as String: return v
+        case let v as Int: return v
+        case let v as Double: return v
+        case let v as Bool: return v
+        case let v as [String: any Sendable]: return v
+        case let v as [any Sendable]: return v
+        default: return AnySendableWrapper(item)
+        }
     }
 
     // MARK: - Formatting
