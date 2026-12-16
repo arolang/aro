@@ -381,11 +381,13 @@ struct BuildCommand: AsyncParsableCommand {
 
         AROLogger.debug("Starting LLVM IR generation", subsystem: "build")
 
-        // Gather assets embedded into the binary (OpenAPI contract + templates).
-        // The serialization / directory-walking lives in BuildAssetCollector (#354);
-        // both return nil to fall back to file-based loading at runtime.
+        // Gather assets embedded into the binary (OpenAPI contract + templates +
+        // .store seed files). The serialization / directory-walking lives in
+        // BuildAssetCollector (#354); both return nil to fall back to file-based
+        // loading at runtime.
         let openAPISpecJSON = BuildAssetCollector.openAPISpecJSON(from: appConfig.openAPISpec, verbose: verbose)
         let templatesJSON = BuildAssetCollector.templatesJSON(rootPath: appConfig.rootPath, verbose: verbose)
+        let storesJSON = BuildAssetCollector.storesJSON(rootPath: appConfig.rootPath, verbose: verbose)
 
         #if os(Windows)
         // `aro build` does not exist on Windows (GitLab #613).
@@ -429,6 +431,7 @@ struct BuildCommand: AsyncParsableCommand {
             buildDir: buildDir,
             openAPISpecJSON: openAPISpecJSON,
             templatesJSON: templatesJSON,
+            storesJSON: storesJSON,
             sourceDirectory: sourceDirectory,
             sourceFileMap: sourceFileMap,
             entryFilename: resolvedEntryFilename,

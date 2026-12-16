@@ -158,6 +158,7 @@ public final class LLVMCodeGenerator {
     ///   - program: The analyzed ARO program
     ///   - openAPISpecJSON: Optional OpenAPI specification as JSON string
     ///   - templatesJSON: Optional templates dictionary as JSON string (ARO-0050)
+    ///   - storesJSON: Optional .store seed dictionary as JSON string (ARO-0073 §6)
     ///   - embeddedPlugins: Optional array of plugin libraries to embed in the binary (legacy base64)
     ///   - staticPlugins: Optional array of statically-linked plugin metadata (native plugins)
     ///   - pythonPlugins: Optional array of embedded Python plugin metadata
@@ -171,6 +172,7 @@ public final class LLVMCodeGenerator {
         program: AnalyzedProgram,
         openAPISpecJSON: String? = nil,
         templatesJSON: String? = nil,
+        storesJSON: String? = nil,
         embeddedPlugins: [(name: String, yaml: String, base64Library: String)]? = nil,
         staticPlugins: [StaticPluginIRInfo]? = nil,
         pythonPlugins: [EmbeddedPythonPluginIRInfo]? = nil,
@@ -223,7 +225,7 @@ public final class LLVMCodeGenerator {
 
         // Collect and emit string constants
         let stringCollector = StringConstantCollector(context: ctx)
-        stringCollector.collect(from: program, openAPISpecJSON: openAPISpecJSON, templatesJSON: templatesJSON, embeddedPlugins: embeddedPlugins, staticPlugins: staticPlugins, pythonPlugins: pythonPlugins)
+        stringCollector.collect(from: program, openAPISpecJSON: openAPISpecJSON, templatesJSON: templatesJSON, storesJSON: storesJSON, embeddedPlugins: embeddedPlugins, staticPlugins: staticPlugins, pythonPlugins: pythonPlugins)
 
         // Generate feature set functions
         for analyzedFS in program.featureSets {
@@ -231,7 +233,7 @@ public final class LLVMCodeGenerator {
         }
 
         // Generate main function
-        generateMainFunction(program: program, openAPISpecJSON: openAPISpecJSON, templatesJSON: templatesJSON, embeddedPlugins: embeddedPlugins, staticPlugins: staticPlugins, pythonPlugins: pythonPlugins, pythonBundle: pythonBundle, linkMode: linkMode)
+        generateMainFunction(program: program, openAPISpecJSON: openAPISpecJSON, templatesJSON: templatesJSON, storesJSON: storesJSON, embeddedPlugins: embeddedPlugins, staticPlugins: staticPlugins, pythonPlugins: pythonPlugins, pythonBundle: pythonBundle, linkMode: linkMode)
 
         // GitLab #616 — keep the linker from deleting feature sets that only
         // `dlsym` ever names. Must run after every feature set exists.
@@ -1851,7 +1853,7 @@ public final class LLVMCodeGenerator {
     /// phase is a private `emit*` helper below; the emission order here is the
     /// contract — the helpers only move cohesive blocks of IR emission out of
     /// this method, they must never reorder it.
-    private func generateMainFunction(program: AnalyzedProgram, openAPISpecJSON: String?, templatesJSON: String? = nil, embeddedPlugins: [(name: String, yaml: String, base64Library: String)]? = nil, staticPlugins: [StaticPluginIRInfo]? = nil, pythonPlugins: [EmbeddedPythonPluginIRInfo]? = nil, pythonBundle: PythonBundleIRInfo? = nil, linkMode: String? = nil) {
+    private func generateMainFunction(program: AnalyzedProgram, openAPISpecJSON: String?, templatesJSON: String? = nil, storesJSON: String? = nil, embeddedPlugins: [(name: String, yaml: String, base64Library: String)]? = nil, staticPlugins: [StaticPluginIRInfo]? = nil, pythonPlugins: [EmbeddedPythonPluginIRInfo]? = nil, pythonBundle: PythonBundleIRInfo? = nil, linkMode: String? = nil) {
         let mainFunc = ctx.module.declareFunction("main", types.mainFunctionType)
 
         let entryBlock = ctx.module.appendBlock(named: "entry", to: mainFunc)
@@ -1889,7 +1891,7 @@ public final class LLVMCodeGenerator {
         _ = ctx.module.insertCall(externals.parseArguments, on: [argc, argv], at: ip)
 
         // Phase 1: embed OpenAPI spec + templates metadata into the runtime.
-        emitRuntimeMetadataSetup(openAPISpecJSON: openAPISpecJSON, templatesJSON: templatesJSON, at: ip)
+        emitRuntimeMetadataSetup(openAPISpecJSON: openAPISpecJSON, templatesJSON: templatesJSON, storesJSON: storesJSON, at: ip)
 
         // Phase 1b: bake in each route's request-body policy (GitLab #477).
         emitBodyPolicies(program: program, openAPISpecJSON: openAPISpecJSON, at: ip)
@@ -1993,8 +1995,9 @@ public final class LLVMCodeGenerator {
         ctx.module.insertReturn(exitCode, at: ip)
     }
 
-    /// Phase 1 — embed the OpenAPI spec and template bundle into the runtime.
-    private func emitRuntimeMetadataSetup(openAPISpecJSON: String?, templatesJSON: String?, at ip: InsertionPoint) {
+    /// Phase 1 — embed the OpenAPI spec, template bundle, and .store seeds into
+    /// the runtime.
+    private func emitRuntimeMetadataSetup(openAPISpecJSON: String?, templatesJSON: String?, storesJSON: String?, at ip: InsertionPoint) {
         // Set embedded OpenAPI spec if provided
         if let spec = openAPISpecJSON {
             let specStr = ctx.stringConstant(spec)
@@ -2005,6 +2008,12 @@ public final class LLVMCodeGenerator {
         if let templates = templatesJSON {
             let templatesStr = ctx.stringConstant(templates)
             _ = ctx.module.insertCall(externals.setEmbeddedTemplates, on: [templatesStr], at: ip)
+        }
+
+        // Set embedded .store seeds if provided (ARO-0073 §6)
+        if let stores = storesJSON {
+            let storesStr = ctx.stringConstant(stores)
+            _ = ctx.module.insertCall(externals.setEmbeddedStores, on: [storesStr], at: ip)
         }
     }
 
@@ -2508,7 +2517,7 @@ private final class StringConstantCollector {
         self.ctx = context
     }
 
-    func collect(from program: AnalyzedProgram, openAPISpecJSON: String?, templatesJSON: String? = nil, embeddedPlugins: [(name: String, yaml: String, base64Library: String)]? = nil, staticPlugins: [StaticPluginIRInfo]? = nil, pythonPlugins: [EmbeddedPythonPluginIRInfo]? = nil) {
+    func collect(from program: AnalyzedProgram, openAPISpecJSON: String?, templatesJSON: String? = nil, storesJSON: String? = nil, embeddedPlugins: [(name: String, yaml: String, base64Library: String)]? = nil, staticPlugins: [StaticPluginIRInfo]? = nil, pythonPlugins: [EmbeddedPythonPluginIRInfo]? = nil) {
         // Register built-in variable names. The framework variables come from
         // `FrameworkVariables` — the same constant the statement generator
         // sweeps — so a name added there is pre-registered here without a
@@ -2528,6 +2537,11 @@ private final class StringConstantCollector {
         // Register templates JSON if provided (ARO-0050)
         if let templates = templatesJSON {
             _ = ctx.stringConstant(templates)
+        }
+
+        // Register .store seeds JSON if provided (ARO-0073 §6)
+        if let stores = storesJSON {
+            _ = ctx.stringConstant(stores)
         }
 
         // Pre-register embedded plugin strings

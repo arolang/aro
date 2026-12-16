@@ -73,4 +73,40 @@ enum BuildAssetCollector {
             return nil
         }
     }
+
+    /// Discover the `.store` files under `rootPath` and serialize them into a
+    /// `{ repositoryName: yamlContent }` JSON map for embedding (ARO-0073 §6).
+    /// Returns `nil` when there are no `.store` files, or serialization fails
+    /// (the runtime then falls back to file-based loading).
+    ///
+    /// The repository-name derivation mirrors `StoreFileLoader`, so an embedded
+    /// seed and an on-disk file of the same name map to the same repository.
+    static func storesJSON(rootPath: URL, verbose: Bool) -> String? {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: rootPath,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
+        ) else { return nil }
+        do {
+            var stores: [String: String] = [:]
+            for case let fileURL as URL in enumerator {
+                guard fileURL.pathExtension == "store" else { continue }
+                // Repository name derivation mirrors StoreFileLoader.parseStoreFile.
+                let stem = fileURL.deletingPathExtension().lastPathComponent
+                let repositoryName = "\(stem)-repository"
+                stores[repositoryName] = try String(contentsOf: fileURL, encoding: .utf8)
+            }
+            guard !stores.isEmpty else { return nil }
+            let jsonData = try JSONSerialization.data(withJSONObject: stores)
+            if verbose {
+                print("  Embedding \(stores.count) store file(s) (\(jsonData.count) bytes)")
+            }
+            return String(data: jsonData, encoding: .utf8)
+        } catch {
+            print("Warning: Could not serialize store files: \(error)")
+            // Continue without embedding - fall back to file-based loading at runtime
+            return nil
+        }
+    }
 }
