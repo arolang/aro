@@ -479,6 +479,12 @@ HPARAMS = {
         'learning_rate': 2e-5,
         'batch_size':    1,
         'grad_accum':    16,
+        # The train-time validation signal (GitLab #965). The teacher stages
+        # ('sft', 'warm_start') validate at 25 batches; the student row had no
+        # val_batches, so lora_command passed mlx_lm none and the run recorded
+        # no best_val_iter for NB27's selector to read — overfitting went
+        # unseen. Matching the teacher keeps the two signals comparable.
+        'val_batches':   25,
     }),
 
     # Optional preference pass on the fused student (22), run only when an

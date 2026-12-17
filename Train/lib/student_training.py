@@ -16,7 +16,9 @@ modules, weight decay, the LR schedule):
   * `lora_rank`, `lora_scale`, `lora_dropout` — the adapter;
   * `lora_keys` — the modules inside each block to adapt, or None for
     mlx_lm's default of every linear layer (attention AND MLP);
-  * `mask_prompt`, `max_seq_len`, `grad_checkpoint` — #922, #925.
+  * `mask_prompt`, `max_seq_len`, `grad_checkpoint` — #922, #925;
+  * `val_batches` — the train-time validation signal (#965), read from the row
+    when the caller passes none, so the student validates like the teacher.
 """
 
 from __future__ import annotations
@@ -95,6 +97,8 @@ def lora_command(*, model, data, adapter_path, hp, iters, config_path,
            '--steps-per-report', str(int(steps_per_report)),
            '--steps-per-eval', str(int(steps_per_eval)),
            '--save-every', str(int(save_every))]
+    if val_batches is None:
+        val_batches = hp.get('val_batches')   # the row is the source (#965)
     if val_batches is not None:
         cmd += ['--val-batches', str(int(val_batches))]
     if hp.get('mask_prompt', True):
