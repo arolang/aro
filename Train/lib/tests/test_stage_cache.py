@@ -399,7 +399,7 @@ class TestRealGraph(unittest.TestCase):
         order = self.stage_names()
         tags = sg.earlier_pair_tags(order, '10_book_qa_pairs')
         self.assertIn('NB04', tags)          # 06 ran before 10
-        self.assertNotIn('NB08', tags)       # 10's own
+        self.assertNotIn('NB10', tags)       # 10's own
         self.assertNotIn('NB11', tags)       # 12 runs after
 
     def test_a_generation_stage_does_not_depend_on_training_hparams(self):

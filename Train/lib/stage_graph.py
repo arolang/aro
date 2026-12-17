@@ -119,7 +119,7 @@ STAGES = {
     '10_book_qa_pairs': _io(
         inputs=('repo:Book', 'repo:Proposals', _KB, 'pairs:<', *_GATE,
                 *_STALE),
-        outputs=('pairs:NB08',)),
+        outputs=('pairs:NB10',)),
     '11_synthetic_data_generation': _io(
         inputs=(_KB, 'pairs:<', _EXAMPLES, 'app:', *_GATE),
         outputs=('work:03_raw_generated/samples.jsonl', 'work:GEN_TODO.md?'),

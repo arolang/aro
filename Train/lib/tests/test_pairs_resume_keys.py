@@ -22,7 +22,7 @@ def code_cells(name):
 
 class TestNoResumeFromPairs(unittest.TestCase):
     CASES = (('06_llm_knowledge_extraction.ipynb', 'NB04'),
-             ('10_book_qa_pairs.ipynb', 'NB08'))
+             ('10_book_qa_pairs.ipynb', 'NB10'))
 
     def test_no_cell_preloads_keys_from_the_pairs_file(self):
         for name, _tag in self.CASES:

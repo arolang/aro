@@ -88,6 +88,9 @@ DATA_DIR     = DATA_IN                       # alias used by some notebooks
 
 KB_FILE      = DATA_IN / 'knowledge.json'
 PAIRS_FILE   = DATA_IN / 'knowledge_pairs.jsonl'
+# Summarized knowledge (topic/tags/paragraph) mined from the books — the
+# prose-knowledge training signal, distinct from the Q&A pairs above.
+SUMMARIES_FILE = DATA_IN / 'knowledge_summaries.jsonl'
 
 ADAPTER_DIR  = DATA_ROOT / 'adapters'
 ADAPTER_DIR.mkdir(parents=True, exist_ok=True)
@@ -2368,6 +2371,71 @@ def save_notebook_pairs(notebook_tag: str, pairs: list[dict],
     # stage in this kernel) does not re-spawn what it already checked.
     _persist_gate_cache(_pair_gate_cache.get('cache'), force=True)
     return written
+
+
+# ── Knowledge summaries (topic/tags/paragraph) ───────────────────────────────
+# The books are mined twice: once for Q&A pairs (above), and once for
+# distilled prose knowledge. A summary captures what a chapter teaches in
+# portable form — topic, tags, and a self-contained paragraph — so the model
+# learns to *explain* ARO, not just emit it. These feed the same training
+# pipeline as the Q&A pairs, via stage 17's dataset assembly.
+
+def save_knowledge_summary(notebook_tag: str, topic: str, tags: list,
+                           paragraph: str, source: str = '',
+                           metadata: dict = None,
+                           generation_strategy=None) -> bool:
+    """Append one knowledge summary to SUMMARIES_FILE.
+
+    Returns True if written. Summaries are prose (no ```aro blocks), so the
+    code-validation gates that guard Q&A pairs do not apply; provenance is
+    still stamped so every row is traceable to its generating stage.
+    """
+    topic = (topic or '').strip()
+    paragraph = (paragraph or '').strip()
+    if not topic or not paragraph:
+        return False
+    tags = [str(t).strip().lower() for t in (tags or []) if str(t).strip()]
+    record = {
+        'topic':     topic,
+        'tags':      tags,
+        'paragraph': paragraph,
+        'source':    source,
+        'task_type': 'knowledge_summary',
+        'notebook':  notebook_tag,
+        'metadata':  metadata or {},
+    }
+    record = stamp_provenance(record, notebook_tag, generation_strategy or source)
+    SUMMARIES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(SUMMARIES_FILE, 'a') as f:
+        f.write(json.dumps(record, ensure_ascii=False) + '\n')
+    return True
+
+
+def load_knowledge_summaries(limit: int = 0) -> list:
+    """Load knowledge summaries, optionally capped at `limit` (0 = all)."""
+    if not SUMMARIES_FILE.exists():
+        return []
+    rows = []
+    with open(SUMMARIES_FILE) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except Exception:
+                pass
+    return rows[:limit] if limit else rows
+
+
+def knowledge_summary_stats() -> dict:
+    """Coverage stats: how many summaries, across how many books/chapters."""
+    rows = load_knowledge_summaries()
+    by_source = _Counter(r.get('source', '?').split(':')[1] if ':' in r.get('source', '') else '?'
+                        for r in rows)
+    all_tags = _Counter(t for r in rows for t in r.get('tags', []))
+    return {'total': len(rows), 'by_source': dict(by_source),
+            'top_tags': dict(all_tags.most_common(25)), 'rows': rows}
 
 
 def _record_pairs_saved(notebook_tag, offered, written, gate_dropped,
