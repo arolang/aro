@@ -372,7 +372,11 @@ _SHARED = {
     'max_seq_len':   8192,
     # What happens to a row longer than max_seq_len: 'drop' it and count it
     # (seq_length.length_report). Never truncate — under --mask-prompt a cut
-    # row trains on part of an answer, or on none of it.
+    # row trains on part of an answer, or on none of it. Before dropping, a
+    # over-length row is offered to the split recovery (seq_length.
+    # split_over_length, GitLab #964): the longest rows are the hardest, so a
+    # conversation too long for the window is recovered as the assistant-turn
+    # prefixes that fit rather than lost whole.
     'length_policy': 'drop',
     # Loss on the assistant tokens only (GitLab #922). Every row carries the
     # ~2k-token system prompt; without the mask that prompt, repeated on every

@@ -11,13 +11,18 @@ prefix of its answer or none of it.
 The window is now the served context window — `context_length` in the model
 manifest `aro ask` ships (`Sources/AROAsk/ModelManager.swift`, 8192). That is
 the longest sequence the model is ever asked to continue, so a row longer
-than it is a conversation no user can have, and the honest policy is to drop
-it and say how many went. `length_report` counts every row, keeps a
-histogram, and the stages write it to stats.json.
+than it is a conversation no user can have. The honest policy is to recover
+what it can and say what went: `split_over_length` (#964) splits an
+over-length conversation at its assistant-turn boundaries into the prefixes
+that fit — the longest rows are the hardest, so they are not lost whole — and
+`length_report` counts every row, keeps a histogram and per-task drop rates,
+and the stages write it to stats.json. `check_drop_rate` fails a stage when
+too much of the corpus went after the recovery.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter
@@ -36,6 +41,15 @@ MIN_ANSWER_TOKENS = 512 + 256
 # Rough characters per token for ARO + English with this tokenizer, used only
 # when no tokenizer can be loaded. The report says when it was used.
 CHARS_PER_TOKEN_ESTIMATE = 4.0   # measured 4.3 on the served first turn; rounded down so an estimate errs long
+
+# How much of a split a stage may lose to the length policy before it fails
+# (GitLab #964). Over-length rows are recovered by splitting at assistant-turn
+# boundaries, so what is still dropped is a row whose single answer does not fit
+# the window at all. Losing many of those means the window is too small for the
+# corpus or the served prompt too long — the stage says so loudly instead of
+# quietly training on the easy rows only and biasing the student toward simple
+# examples. Tunable per call; this is the default.
+MAX_DROP_RATE = 0.15
 
 POLICIES = ('drop', 'error', 'keep')
 
@@ -118,6 +132,68 @@ def histogram(lengths, edges=HISTOGRAM_EDGES):
     return {k: bins[k] for k in order if bins[k]}
 
 
+def _turn_prefixes(messages):
+    """The conversation prefixes that end on each assistant turn.
+
+    The same prefixes `served_format.expand_assistant_turns` produces
+    (#919): each is the history the CLI sends at that round, so a prefix
+    trains exactly one assistant decision conditioned on the rounds before
+    it. Kept here rather than imported so this module stays importable
+    without the served-format stack.
+    """
+    return [messages[:i + 1] for i, m in enumerate(messages)
+            if m.get('role') == 'assistant']
+
+
+def _row_key(messages):
+    return json.dumps(messages, sort_keys=True, ensure_ascii=False)
+
+
+def split_over_length(rows, count, max_seq_len):
+    """Recover over-length rows by splitting them at assistant-turn boundaries.
+
+    The rows the length policy drops are the corpus's longest — multi-file
+    applications and long repair traces — and dropping them whole biases
+    training toward the simple examples (GitLab #964). An over-length row is
+    replaced by the prefixes of its conversation that end on an assistant turn
+    and still fit the window, so every decision the conversation made that
+    fits is trained. Prefixes already present among the rows are not repeated,
+    so a set that was turn-expanded (#919) is not split into duplicates. A row
+    with no prefix that fits — a single answer too long for the window — cannot
+    be recovered; it is passed through for the policy to drop and count.
+
+    Returns (kept rows, stats) counting over_length / recovered / prefixes /
+    unrecoverable.
+    """
+    seen = {_row_key(r.get('messages') or []) for r in rows}
+    kept = []
+    over_length = recovered = prefixes = unrecoverable = 0
+    for r in rows:
+        if count(r) <= max_seq_len:
+            kept.append(r)
+            continue
+        over_length += 1
+        added = 0
+        for prefix in _turn_prefixes(r.get('messages') or []):
+            key = _row_key(prefix)
+            if key in seen:
+                continue
+            probe = dict(r, messages=prefix)
+            if count(probe) > max_seq_len:
+                continue
+            seen.add(key)
+            kept.append(probe)
+            added += 1
+        if added:
+            recovered += 1
+            prefixes += added
+        else:
+            unrecoverable += 1
+            kept.append(r)  # unrecoverable: let the policy drop and count it
+    return kept, {'over_length': over_length, 'recovered': recovered,
+                  'prefixes': prefixes, 'unrecoverable': unrecoverable}
+
+
 def length_report(rows, count, max_seq_len, policy='drop'):
     """(kept rows, report). Never truncates: `drop` removes over-length rows,
     `error` raises on any, `keep` passes them on to mlx_lm (which truncates,
@@ -137,15 +213,23 @@ def length_report(rows, count, max_seq_len, policy='drop'):
         return srt[min(len(srt) - 1, int(len(srt) * p / 100))] if srt else 0
 
     over_by_task = Counter((rows[i].get('task_type') or 'unknown') for i in over)
+    dropped_idx = over if policy == 'drop' else []
+    dropped_by_task = Counter((rows[i].get('task_type') or 'unknown')
+                              for i in dropped_idx)
+    rows_by_task = Counter((r.get('task_type') or 'unknown') for r in rows)
     report = {
         'max_seq_len': int(max_seq_len),
         'policy': policy,
         'estimated': bool(getattr(count, 'estimated', False)),
         'rows': len(rows),
         'over_max': len(over),
-        'dropped': len(over) if policy == 'drop' else 0,
+        'dropped': len(dropped_idx),
         'truncated_by_trainer': len(over) if policy == 'keep' else 0,
         'over_max_by_task': dict(over_by_task),
+        'rows_by_task': dict(rows_by_task),
+        'dropped_by_task': dict(dropped_by_task),
+        'drop_rate_by_task': {t: dropped_by_task.get(t, 0) / n
+                              for t, n in rows_by_task.items() if n},
         'p50': pct(50), 'p95': pct(95), 'max': srt[-1] if srt else 0,
         'histogram': histogram(lengths),
     }
@@ -154,11 +238,52 @@ def length_report(rows, count, max_seq_len, policy='drop'):
 
 def describe(report, label='rows'):
     est = ' (estimated)' if report.get('estimated') else ''
-    return (f'Length{est}: {report["rows"]} {label}, p50 {report["p50"]}, '
+    line = (f'Length{est}: {report["rows"]} {label}, p50 {report["p50"]}, '
             f'p95 {report["p95"]}, max {report["max"]} tokens; '
             f'{report["over_max"]} over max_seq_len {report["max_seq_len"]} '
             f'-> policy {report["policy"]!r} (dropped {report["dropped"]}, '
             f'left to truncate {report["truncated_by_trainer"]})')
+    split = report.get('split')
+    if split and split.get('over_length'):
+        line += (f'; split recovered {split["recovered"]} of '
+                 f'{split["over_length"]} into {split["prefixes"]} fitting '
+                 f'prefixes, {split["unrecoverable"]} unrecoverable')
+    rates = {t: r for t, r in (report.get('drop_rate_by_task') or {}).items() if r}
+    if rates:
+        worst = sorted(rates.items(), key=lambda kv: -kv[1])
+        line += ('; drop rate by task: '
+                 + ', '.join(f'{t} {r:.0%}' for t, r in worst))
+    return line
+
+
+def check_drop_rate(report, max_rate=None, label='rows'):
+    """Fail when the length policy dropped more than `max_rate` of the rows.
+
+    GitLab #964: the rows the policy drops are the corpus's longest and
+    hardest, so a high drop rate means the student is trained on the easy half
+    of the language while the complex examples — multi-file applications, long
+    repair traces — never reach it. The split recovery salvages what it can;
+    what is still dropped is a row no prefix of which fits the window. Raise
+    loudly instead of writing a biased corpus in silence. Returns the rate.
+    """
+    limit = MAX_DROP_RATE if max_rate is None else max_rate
+    rows = report.get('rows') or 0
+    dropped = report.get('dropped') or 0
+    rate = (dropped / rows) if rows else 0.0
+    if rate > limit:
+        rates = {t: r for t, r in (report.get('drop_rate_by_task') or {}).items() if r}
+        worst = sorted(rates.items(), key=lambda kv: -kv[1])[:5]
+        detail = ('; worst by task: '
+                  + ', '.join(f'{t} {r:.0%}' for t, r in worst)) if worst else ''
+        raise ValueError(
+            f'{dropped} of {rows} {label} ({rate:.1%}) were dropped by the '
+            f'length policy — over max_seq_len {report.get("max_seq_len")} and '
+            f'not recoverable by splitting (limit {limit:.0%}){detail}. The '
+            f'dropped rows are the corpus\'s longest and hardest; a corpus this '
+            f'skewed under-trains the student on complex ARO. Raise max_seq_len, '
+            f'shrink the served prompt (#937), or split the longest sources at '
+            f'the generation stage.')
+    return rate
 
 
 _COUNTER = None
@@ -176,10 +301,21 @@ def apply_policy(rows, hp, count=None, label='rows', log=print):
     """Apply a stage's HPARAMS length policy to `rows`; (kept, report).
 
     `hp` is the stage's HPARAMS row (max_seq_len, length_policy).
+
+    Under `drop`, over-length rows are first offered to `split_over_length`
+    (GitLab #964): a conversation too long for the window is recovered as the
+    assistant-turn prefixes that fit, so the longest — hardest — rows are not
+    lost whole. Whatever no prefix of fits is then dropped and counted, and
+    `check_drop_rate` lets a stage fail loudly when too much went.
     """
     count = count or default_counter()
-    kept, report = length_report(rows, count, hp['max_seq_len'],
-                                 hp.get('length_policy', 'drop'))
+    policy = hp.get('length_policy', 'drop')
+    split_stats = None
+    if policy == 'drop':
+        rows, split_stats = split_over_length(rows, count, hp['max_seq_len'])
+    kept, report = length_report(rows, count, hp['max_seq_len'], policy)
+    if split_stats is not None:
+        report['split'] = split_stats
     if log:
         log(describe(report, label))
     return kept, report
