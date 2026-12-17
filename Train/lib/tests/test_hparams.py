@@ -237,6 +237,41 @@ class TestCapacity(unittest.TestCase):
         self.assertGreater(new / old, 17)
 
 
+class TestValidationSignal(unittest.TestCase):
+    """GitLab #965: the student's train-time validation is configured like the
+    teacher's, so its run records a best_val_iter for NB27's selector instead
+    of recording none and training on overfitting unseen."""
+
+    def test_the_students_row_declares_val_batches(self):
+        student = config.HPARAMS['student']
+        self.assertIn('val_batches', student)
+        self.assertEqual(student['val_batches'],
+                         config.HPARAMS['sft']['val_batches'])
+
+    def test_lora_command_reads_val_batches_from_the_row(self):
+        import student_training as st
+        hp = config.HPARAMS['student']
+        cmd = st.lora_command(model='m', data='d', adapter_path='a', hp=hp,
+                              iters=5, config_path='c.yaml')
+        self.assertEqual(cmd[cmd.index('--val-batches') + 1],
+                         str(hp['val_batches']))
+
+    def test_an_explicit_argument_overrides_the_row(self):
+        import student_training as st
+        hp = config.HPARAMS['student']
+        cmd = st.lora_command(model='m', data='d', adapter_path='a', hp=hp,
+                              iters=5, config_path='c.yaml', val_batches=5)
+        self.assertEqual(cmd[cmd.index('--val-batches') + 1], '5')
+
+    def test_a_row_without_val_batches_passes_no_flag(self):
+        import student_training as st
+        bare = {'lora_layers': 16, 'batch_size': 1,
+                'learning_rate': 1e-5, 'max_seq_len': 8192}
+        cmd = st.lora_command(model='m', data='d', adapter_path='a', hp=bare,
+                              iters=5, config_path='c.yaml')
+        self.assertNotIn('--val-batches', cmd)
+
+
 class TestRealNotebooks(unittest.TestCase):
     def test_the_shipped_notebooks_are_clean(self):
         """This is the CI gate, asserted here too so it fails locally first."""
