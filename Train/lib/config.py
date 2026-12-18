@@ -719,7 +719,8 @@ BOOSTER_STAGES = ('23', '24', '25')
 # fraction of the FINAL mixture; `max_repeat` bounds how often a small slice
 # may be repeated to reach it, because repeating 24 conversations forty times
 # teaches those 24 conversations. None of these shares is measured yet — the
-# A/B in GitLab #923 is what will measure them; the reasons are the priors.
+# A/B in `scripts/mixture_sweep.py` (GitLab #966) is what will measure them;
+# the reasons are the priors.
 STUDENT_MIXTURE_VERSION = 'v1-2026-10-30'
 STUDENT_MIXTURE = {
     # Hand-curated, check-validated: the highest-trust pairs we have (§3.2 of
