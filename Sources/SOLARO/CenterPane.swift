@@ -159,7 +159,6 @@ struct CenterPaneView: View {
             streamingProgress = nil
             return
         }
-        fileTextURL = url
         let size = StreamReader.byteSize(of: url) ?? 0
 
         // A cancelled streaming load re-keys this task; keep what
@@ -176,7 +175,19 @@ struct CenterPaneView: View {
                 StreamReader(url: url).readAll()
             }.value
             guard !Task.isCancelled, controller.currentFile == url else { return }
+            // Publish the URL and its text TOGETHER — the URL never
+            // goes live before the text it names. `cachedText(for:)`
+            // keys off `fileTextURL`: pointing it at `url` while
+            // `fileText` still held the *previous* file's buffer (or
+            // "") handed the editor text that was not this file's, and
+            // the editor mirrors its STTextView through the change
+            // delegate — so that text went straight back to disk and
+            // truncated the project's source files the moment a
+            // project was opened or a tab was switched. Until the pair
+            // lands below, `cachedText` falls through to a disk read,
+            // which is the correct content for this file.
             fileText = text
+            fileTextURL = url
             streamingProgress = nil
             // Mirror into the controller so the AI co-pilot's context
             // reads the live buffer for this file (see
@@ -189,6 +200,22 @@ struct CenterPaneView: View {
         // is a second full copy of the buffer, and for a file this
         // size that doubles peak memory for a co-pilot context we
         // would refuse to send anyway.
+        // The streaming path may only publish the URL up front when
+        // this file's binding is write-blocked (`!allowsWriteBack` —
+        // at or above `guardThreshold`): a partial buffer then can
+        // never reach disk, and the batches below need `fileTextURL`
+        // to attribute the text they append. Files between
+        // `parseThreshold` and `guardThreshold` still carry a
+        // writable binding, so publishing the URL while `fileText`
+        // holds a partial buffer would let the editor's change
+        // delegate autosave it over the file — the very truncation
+        // the small-file path avoids by pairing the two. Those files
+        // publish once, after the full text is in hand below;
+        // `cachedText` falls through to a disk read until then,
+        // which is the correct content.
+        if !LargeFilePolicy.allowsWriteBack(url) {
+            fileTextURL = url
+        }
         controller.liveEditorText.removeValue(forKey: url.standardizedFileURL)
         fileText = ""
         streamingProgress = .init(loadedBytes: 0, totalBytes: size)
@@ -202,6 +229,7 @@ struct CenterPaneView: View {
                                       totalBytes: size)
         }
         guard !Task.isCancelled, controller.currentFile == url else { return }
+        fileTextURL = url
         streamingProgress = nil
     }
 
