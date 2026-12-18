@@ -12,10 +12,12 @@ any of them writes becomes data without passing the judge itself:
      and the judge's reason. It runs through the generation cache
      (`gen_cache.load` / `gen_cache.generate`), so a rerun of the round pays
      for nothing it already asked. Opt-in (`--teacher`): it needs the GPU.
-  3. **the human queue** — `output/forge/human_queue.jsonl`. A class that has
-     been below target for `ledger.HUMAN_STREAK` (3) consecutive rounds is
-     not going to be fixed by more of the same data; its unrepaired failures
-     go to a person, and what they write goes to `data/corpus/material`.
+  3. **the human queue** — `output/forge/human_queue.jsonl`, published as the
+     SOLARO view `output/forge/human_queue.store` (`queue.py`, #946 M4). A
+     class that has been below target for `ledger.HUMAN_STREAK` (3)
+     consecutive rounds is not going to be fixed by more of the same data;
+     its unrepaired failures go to a person, and what they write goes to
+     `data/corpus/material`.
 
 Output: `<round>/repairs.jsonl`, one row per task repaired —
 {task_id, cls, kind: self|teacher, chosen, rejected, verdict, rejected_verdict}.
@@ -222,6 +224,12 @@ def repair(rid, tasks, verdicts, samples, *, teacher=None, timeout=None, log=Non
     # includes this round's measurement.
     queued = human_queue(rid, tasks_by_id, verdicts, samples, repaired, L.load())
     summary['human_queued'] = len(queued)
+    # Keep the SOLARO view of the queue fresh; best effort, like record().
+    try:
+        from forge import queue
+        queue.publish()
+    except Exception:  # noqa: BLE001 — the view is a convenience, not the round
+        pass
     state.write_jsonl(state.round_dir(rid) / 'repairs.jsonl', rows)
     state.record('repairer', rid, config={'teacher': bool(teacher)},
                  metrics=summary, rows_out=len(rows),

@@ -63,7 +63,8 @@ Train/
     ├── models/              # finetune/, iterative/, distill/student/, boosters
     ├── release/             # aro-coder-6bit/, aro_system_prompt.txt, manifest
     └── forge/               # one directory per round, ledger.json/.md,
-                             # human_queue.jsonl, rounds.jsonl, release_baseline.json
+                             # human_queue.jsonl + human_queue.store (the
+                             # SOLARO view), rounds.jsonl, release_baseline.json
 ```
 
 Where a file goes is decided by one rule each:
@@ -809,7 +810,7 @@ contract under `output/forge/<round>/`:
 | probe | `prober.py` | `tasks.jsonl` | tasks from five sources: check-passing semantic mutations of verified programs (`fix`, #927), the check-failing mutations of `35_preference_pairs` (`fix`), the cookbook taxonomy (`taxonomy.py`: qualifiers, conditionals, match, iteration, arithmetic, catalog/git/meta questions, tools tasks), Examples' `plan.md` (`write`), and — opt-in, `--feedback` — `aro ask --export-training` seeds (#800, #930). Every reference passes the judge before its task is kept; the failure-class ledger weights the draw (a class below target ×3). **Never reads the benchmark**: every input goes through `leakage.assert_mineable` |
 | act | `actor.py` | `samples.jsonl` | the real `aro ask --json --batch` — one model load per round, `--yes --no-mcp`, a sandboxed project per attempt, k samples, `--max-tokens`/`--max-rounds` as the bound; every attempt cached under the model, binary, prompt, project and sample index, so a rerun replays it |
 | judge | `judge.py` | `verdicts.jsonl` | a verdict per rung — lint, catalog, `aro check`, `aro run` (`ARO_NO_DEFER=1`) against the reference, `aro test`, rubric, trajectory (no invented tool, no GroundingCheck correction; for `tools` tasks a check after the last edit and a read before each edit). First answers before self-repair are judged separately. No model judges correctness |
-| repair | `repairer.py` | `repairs.jsonl` | self-repair (`aro ask`'s own), then a stronger generator through the generation cache (`--teacher`, inference only), then `output/forge/human_queue.jsonl` for classes failing three rounds running; every repair re-judged |
+| repair | `repairer.py` | `repairs.jsonl` | self-repair (`aro ask`'s own), then a stronger generator through the generation cache (`--teacher`, inference only), then `output/forge/human_queue.jsonl` for classes failing three rounds running — published as the SOLARO view `human_queue.store`; every repair re-judged |
 | curate | `curator.py` | `data/{sft,rft,preference,anchors,train,valid}.jsonl`, `curation.json` | SFT rows in the served format, preference pairs in `35_preference_pairs`' schema (what `student_training.load_preference_pairs` reads), best-of-k RFT rows; near-duplicates of the benchmark dropped from every kind, of the corpus from SFT/RFT, per-class caps, a fixed anchor share of curated + Examples rows, a ceiling on model-written rows, length-matched pairs |
 | train | `trainer.py` | `trainer.json` | the proxy every round (`proxy_ablation.py`, #945); with `--train-student` the 8B student through `training.sh --exact 22`, handed `ARO_TRAIN_FORGE_SFT` (NB22 appends the rows) and `ARO_TRAIN_STUDENT_PREFERENCES` |
 | gate | `gate.py` | `gate.json`, `../rounds.jsonl` | the candidate through the served path on the release suite, `release_gate` per job (McNemar) and latency; `promoted` only with `--approve` (then `training.sh --exact 27`), `held` without, `refused` on a breach, `skipped` for a proxy-only round |
@@ -829,6 +830,19 @@ RoundFinished`, each handler runs `python -m forge <step> --round <id>` through
 runs its tests. Each step can also be run by hand — `python -m forge <step>
 --help` — and `python -m forge round` is the same round without the
 application.
+
+**The human queue is a SOLARO view.** A class that fails `ledger.HUMAN_STREAK`
+rounds in a row is not going to be fixed by more of the same data, so its
+unrepaired failures go to `output/forge/human_queue.jsonl`. The forge's
+`lib/forge/queue.py` renders that as `output/forge/human_queue.store`, the
+`.store` file SOLARO opens as an editable table (ARO-0073). Open it with
+`aro ui Train/output/forge`; the repair step republishes it every round,
+keeping any decision already made. A reviewer sets a row's `status` to
+`fixed` — writing an `answer`, or leaving it blank to endorse the task's
+`reference` — or to `skip`, then runs `python -m forge queue ingest`, which
+takes the `fixed` rows into `data/corpus/material/curated.jsonl` and marks
+the row `ingested`. The JSONL stays the append-only history; the material a
+reviewer writes is trusted, and the `train:corpus` validator is the safety net.
 
 ### Dry runs and smoke tests
 
