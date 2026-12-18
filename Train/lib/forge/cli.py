@@ -14,6 +14,7 @@ and to `<round>/forge.log`.
     python -m forge train  --round r0001
     python -m forge gate   --round r0001 [--approve]
     python -m forge ledger --round r0001
+    python -m forge queue  publish|ingest                         the human queue's SOLARO view
     python -m forge round  --rounds 3 --tasks 200 [...]           the Python fallback:
                                                                    every step, every round
     python -m forge status
@@ -367,6 +368,8 @@ def main(argv=None):
     g.add_argument('--approve', action='store_true', default=None)
     r = add_config_arguments(sub.add_parser('round', help='run whole rounds in Python'))
     r.add_argument('--rounds', type=int, default=1)
+    q = sub.add_parser('queue', help="the human queue's SOLARO view")
+    q.add_argument('action', choices=('publish', 'ingest'))
     sub.add_parser('status')
     args = ap.parse_args(argv)
 
@@ -382,6 +385,9 @@ def dispatch(args):
         return run_round(args)
     if args.cmd == 'status':
         return status()
+    if args.cmd == 'queue':
+        from forge import queue
+        return queue.publish() if args.action == 'publish' else queue.ingest()
     rid = args.round
     _env_for(state.config_of(rid))
     if args.cmd == 'judge':
