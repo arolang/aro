@@ -5,6 +5,40 @@ project (`git.ausdertechnik.de/arolang/aro`); an entry names the issue so
 the full discussion is one click away. The specification is in
 `Proposals/`, and it wins where this file and a proposal disagree.
 
+## 0.14.1 — 2026-12-18
+
+### Language and runtime
+
+- The parser accepts `=`, `in`, `not in`, `starts with` and `ends with`
+  after a qualified reference, so a condition over a referenced object's
+  field parses (!713).
+- `take` and `clip` with a negative count fail the statement instead of
+  returning a misleading slice (!714).
+- A for-each loop's variable is the item's value in a rendered template
+  (!712).
+- `aro check` no longer reports a lifecycle verb on a service object as a
+  rebinding (!715).
+
+### Standalone binaries
+
+- `.store` seed files are embedded into the compiled binary, so a static
+  build carries its seed data and resolves it without the files beside it
+  (!716).
+- `--dynamic` on macOS leaves the OS's `@rpath` Swift shims alone instead
+  of re-bundling them (!711).
+
+### SOLARO
+
+- Opening a project can no longer truncate its source files. The editor
+  published a file's URL before its text had loaded, and the change
+  delegate echoed that stale buffer straight back over the file on disk.
+
+The training pipeline (`Train/`) recovers over-length rows by splitting
+them (!718), the student SFT validates like the teacher (!719), the forge's
+human queue is a view rather than just a file (!720), prose knowledge
+summaries are mined from the books (!717), and the mixture shares and the
+execution weight are measured (!721).
+
 ## 0.14.0 — 2026-12-15
 
 ### Standalone binaries (ARO-0093)
