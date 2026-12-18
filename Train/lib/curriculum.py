@@ -35,6 +35,7 @@ weight, so weighting is materialised as repetition, which is the only lever the
 trainer actually has.
 """
 
+import os
 import random
 import re
 
@@ -117,7 +118,10 @@ EXECUTION_VERIFIED_TASKS = frozenset({
 })
 
 # How much more an execution-verified pair is worth than an unverified one.
-EXECUTION_WEIGHT = 2
+# Materialised as repetition at assembly time (17_dataset_assembly), so the
+# committed base already carries it; the env var lets the #966 sweep re-run
+# assembly at a different weight to measure this prior instead of assuming it.
+EXECUTION_WEIGHT = int(os.environ.get('ARO_TRAIN_EXECUTION_WEIGHT', '2'))
 
 
 def is_execution_verified(sample):
