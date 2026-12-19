@@ -1,315 +1,129 @@
 import Foundation
-import Combine
+import Observation
 
-/// Reads, parses and watches the on-disk stage logs (`Train/logs/stages/*.log`).
-///
-/// This is the single source of truth for the log and metrics views: it works
-/// whether the run was started from the app or from a terminal, and it keeps
-/// refreshing while a stage is still writing. A 2 s timer re-reads only the
-/// files whose size or modification time changed, then bumps `revision` so
-/// observers re-render.
-class StageLogStore: ObservableObject {
-    /// Bumped whenever the underlying files change, so views re-render.
-    @Published private(set) var revision: Int = 0
+/// One stage log, read from disk and parsed off the main thread.
+struct ParsedLog: Sendable {
+    var lines: [LogLine] = []
+    var samples: [MetricKind: [MetricSample]] = [:]
+    var size: Int64 = 0
+    var modified: Date?
 
-    private let trainDir: URL
-    private var logsDir: URL { trainDir.appendingPathComponent("logs/stages") }
-    private var stateDir: URL { trainDir.appendingPathComponent("output/work/.stage_state") }
+    static func parse(_ url: URL) -> ParsedLog {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return ParsedLog() }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        var out = ParsedLog()
+        out.size = (attrs?[.size] as? NSNumber)?.int64Value ?? Int64(data.count)
+        out.modified = attrs?[.modificationDate] as? Date
+        let text = String(decoding: data, as: UTF8.self)
 
-    private var lineCache: [String: [LogLine]] = [:]
-    private var rawCache: [String: String] = [:]
-    private var stamps: [String: FileStamp] = [:]
-    private var timer: Timer?
-
-    private struct FileStamp: Equatable {
-        let size: Int
-        let modified: Date
-    }
-
-    init(trainDir: URL) {
-        self.trainDir = trainDir
-        refreshIfChanged()
-        start()
-    }
-
-    deinit {
-        timer?.invalidate()
-    }
-
-    // MARK: - Watching
-
-    private func start() {
-        let t = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?.refreshIfChanged()
+        var samples: [MetricKind: [MetricSample]] = [:]
+        func add(_ kind: MetricKind, _ v: Double?) {
+            guard let v, v.isFinite else { return }
+            var arr = samples[kind, default: []]
+            arr.append(MetricSample(index: arr.count, value: v))
+            samples[kind] = arr
         }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
-    }
-
-    /// Re-read any log files that changed since the last pass.
-    /// Returns true if anything changed, so observers know to re-render.
-    @discardableResult
-    func refreshIfChanged() -> Bool {
-        let fileManager = FileManager.default
-        guard let urls = try? fileManager.contentsOfDirectory(
-            at: logsDir,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return false
-        }
-
-        var changed = false
-        var nowStamps: [String: FileStamp] = [:]
-
-        for url in urls where url.pathExtension == "log" {
-            let stage = url.deletingPathExtension().lastPathComponent
-            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-            let stamp = FileStamp(size: values?.fileSize ?? 0, modified: values?.contentModificationDate ?? .distantPast)
-            nowStamps[stage] = stamp
-
-            if stamps[stage] != stamp {
-                changed = true
-                load(stage, from: url, modified: stamp.modified)
-            }
-        }
-
-        // Files that disappeared (e.g. after a reset) drop out of the cache.
-        if Set(stamps.keys) != Set(nowStamps.keys) {
-            changed = true
-        }
-
-        stamps = nowStamps
-        if changed {
-            revision += 1
-        }
-        return changed
-    }
-
-    /// Force a full re-read of every log file (the Reload button).
-    func reloadNow() {
-        lineCache = [:]
-        rawCache = [:]
-        stamps = [:]
-        _ = refreshIfChanged()
-        revision += 1
-    }
-
-    // MARK: - Discovery
-
-    /// Stage names that have a log file on disk, in pipeline order.
-    var stageNames: [String] {
-        let fileManager = FileManager.default
-        guard let urls = try? fileManager.contentsOfDirectory(at: logsDir, includingPropertiesForKeys: nil) else {
-            return []
-        }
-        return urls
-            .filter { $0.pathExtension == "log" }
-            .map { $0.deletingPathExtension().lastPathComponent }
-            .sorted()
-    }
-
-    /// The stage whose log was written most recently — the running (or last
-    /// attempted) stage. Used as the default selection.
-    var mostRecentStage: String? {
-        stamps.max(by: { $0.value.modified < $1.value.modified })?.key
-    }
-
-    // MARK: - Reading
-
-    func lines(for stage: String) -> [LogLine] {
-        lineCache[stage] ?? []
-    }
-
-    private func load(_ stage: String, from url: URL, modified: Date) {
-        guard let content = try? String(contentsOf: url, encoding: .utf8) else {
-            lineCache[stage] = []
-            rawCache[stage] = ""
-            return
-        }
-        rawCache[stage] = content
-
         var lines: [LogLine] = []
-        lines.reserveCapacity(content.split(whereSeparator: hasNewline).count)
-
-        // A tqdm line carries many \r-updated snapshots; show the final state
-        // of each logical line, like a terminal would.
-        for logical in content.split(whereSeparator: hasNewline) {
-            let segment = logical.split(
-                omittingEmptySubsequences: true,
-                whereSeparator: hasCarriageReturn
-            ).last.map(String.init) ?? ""
-
-            guard !segment.isEmpty else { continue }
-
-            lines.append(LogLine(
-                timestamp: modified,
-                stage: stage,
-                text: segment,
-                level: inferLevel(from: segment)
-            ))
+        lines.reserveCapacity(4096)
+        for logical in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            let segments = logical.split(separator: "\r", omittingEmptySubsequences: true)
+            // Every \r-redrawn tqdm frame is a sample; the last one is the line.
+            for seg in segments {
+                let s = String(seg)
+                add(.progress, progressValue(s))
+                add(.speed, number(beforeAny: ["s/pair", "s/it", "it/s"], in: s))
+                if let v = number(before: " tokens", in: s), s.contains("calls") { add(.tokens, v) }
+            }
+            guard let last = segments.last else { continue }
+            let line = String(last)
+            // mlx-lm: "Iter 10: Train loss 2.345, …" / "Iter 10: Val loss 2.301, …"
+            if line.contains("Val loss") { add(.valLoss, number(after: "Val loss", in: line)) }
+            else if line.contains("Train loss") { add(.loss, number(after: "Train loss", in: line)) }
+            else if let r = line.range(of: "loss", options: .caseInsensitive), !line.contains("val_loss") {
+                add(.loss, number(after: String(line[r]), in: line))
+            }
+            lines.append(LogLine(id: lines.count, text: line, level: .infer(line)))
         }
-
-        lineCache[stage] = lines
+        out.lines = lines
+        out.samples = samples
+        return out
     }
 
-    // MARK: - Status
-
-    /// Completed when the pipeline recorded a success state for the stage;
-    /// running while its log is still being written; otherwise failed.
-    func status(for stage: String) -> StageStatus {
-        let stateFile = stateDir.appendingPathComponent("\(stage).json")
-        if FileManager.default.fileExists(atPath: stateFile.path) {
-            return .completed
-        }
-        if let stamp = stamps[stage], Date().timeIntervalSince(stamp.modified) < 10 {
-            return .running
-        }
-        return .failed
+    private static func progressValue(_ s: String) -> Double? {
+        // tqdm: "…| 147/350 [00:12<…" → 147/350
+        guard let bracket = s.firstIndex(of: "["), s.contains("|") else { return nil }
+        let token = s[..<bracket].split(separator: " ").last ?? ""
+        let parts = token.split(separator: "/")
+        guard parts.count == 2, let a = Double(parts[0]), let b = Double(parts[1]), b > 0 else { return nil }
+        return a / b * 100
     }
 
-    // MARK: - Metrics
-
-    /// All samples for a stage and metric kind, in file order.
-    func samples(for stage: String, kind: MetricKind) -> [MetricSample] {
-        guard let raw = rawCache[stage] else { return [] }
-
-        var samples: [MetricSample] = []
-
-        // Every \r-terminated tqdm update and every report line is a sample.
-        for logical in raw.split(whereSeparator: hasNewline) {
-            for segment in logical.split(omittingEmptySubsequences: true, whereSeparator: hasCarriageReturn) {
-                let line = String(segment)
-                if let value = extract(value: kind, from: line) {
-                    samples.append(MetricSample(index: samples.count, value: value))
-                }
-            }
-        }
-        return samples
+    private static func number(before keyword: String, in line: String) -> Double? {
+        guard let r = line.range(of: keyword) else { return nil }
+        let token = line[..<r.lowerBound].split(separator: " ").last.map(String.init) ?? ""
+        return Double(token.trimmingCharacters(in: CharacterSet(charactersIn: ",")))
     }
 
-    /// Aggregate counts for the summary line.
-    func summary(for stage: String) -> StageSummary {
-        guard let raw = rawCache[stage] else { return .empty }
-
-        var pairs = 0
-        var tokens = 0
-        var calls = 0
-        var reports = 0
-        var lineCount = 0
-
-        for logical in raw.split(whereSeparator: hasNewline) {
-            lineCount += 1
-            let line = logical.split(omittingEmptySubsequences: true, whereSeparator: hasCarriageReturn).last.map(String.init) ?? ""
-
-            if line.contains("generating") {
-                reports += 1
-            }
-
-            // "[llm] generating — 19 calls, 3673 tokens since last report"
-            if let space = line.range(of: "tokens")?.lowerBound {
-                let before = line[line.startIndex..<space]
-                if let number = before.split(separator: " ").last.map(String.init),
-                   let value = Int(number) {
-                    tokens += value
-                }
-            }
-
-            if let space = line.range(of: "calls")?.lowerBound {
-                let before = line[line.startIndex..<space]
-                if let number = before.split(separator: " ").last.map(String.init),
-                   let value = Int(number) {
-                    calls += value
-                }
-            }
-
-            // "Total action training pairs: 423"
-            if line.contains("pairs:") {
-                if let number = line.split(separator: " ").last.map(String.init),
-                   let value = Int(number), value > pairs {
-                    pairs = value
-                }
-            }
-        }
-
-        return StageSummary(pairs: pairs, tokens: tokens, calls: calls, reports: reports, lines: lineCount)
+    private static func number(beforeAny keywords: [String], in line: String) -> Double? {
+        for k in keywords { if let v = number(before: k, in: line) { return v } }
+        return nil
     }
 
-    // MARK: - Parsing helpers
-
-    private func extract(value kind: MetricKind, from line: String) -> Double? {
-        switch kind {
-        case .pairs:
-            // tqdm progress: "…| 147/350 [00:12<1:10:08, 12.06s/pair, …]"
-            // The cumulative count is the token immediately before the first
-            // " [" (the elapsed-time bracket).
-            guard let bracket = line.firstIndex(of: "[") else { return nil }
-            let prefix = line[line.startIndex..<bracket]
-            let lastToken = prefix.split(separator: " ").last.map(String.init) ?? ""
-            let fraction = lastToken.split(separator: "/")
-            guard fraction.count == 2, let completed = Int(fraction[0]) else { return nil }
-            return Double(completed)
-
-        case .tokens:
-            return number(before: "tokens", in: line)
-
-        case .calls:
-            return number(before: "calls", in: line)
-
-        case .speed:
-            // "… 12.06s/pair …" or "… 8.54it/s …" — the rate is glued to its
-            // unit, so scan for a known unit and take the number before it.
-            for unit in ["s/pair", "it/s", "step/s"] {
-                if let value = number(before: unit, in: line) {
-                    return value
-                }
-            }
-            return nil
-
-        case .loss:
-            // mlx-lm style: "loss: 2.3456" or "loss=2.3456"
-            guard let lossRange = line.range(of: "loss", options: [.caseInsensitive]) else { return nil }
-            var rest = String(line[lossRange.upperBound...])
-            while let first = rest.first, first == ":" || first == "=" || first == " " {
-                rest = String(rest.dropFirst())
-            }
-            return Double(rest.split(separator: " ").first.map(String.init) ?? "")
-        }
-    }
-
-    /// Returns the numeric token immediately preceding the given keyword in
-    /// the line, e.g. the "3673" in "… 3673 tokens …" or the "12.06" in
-    /// "… 12.06s/pair …".
-    private func number(before keyword: String, in line: String) -> Double? {
-        guard let range = line.range(of: keyword)?.lowerBound else {
-            return nil
-        }
-        let before = line[line.startIndex..<range]
-        let token = before.split(separator: " ").last.map(String.init) ?? ""
+    private static func number(after keyword: String, in line: String) -> Double? {
+        guard let r = line.range(of: keyword) else { return nil }
+        let rest = line[r.upperBound...].drop { $0 == " " || $0 == ":" || $0 == "=" }
+        let token = rest.prefix { $0.isNumber || $0 == "." || $0 == "-" || $0 == "e" }
         return Double(token)
     }
+}
 
-    private func inferLevel(from line: String) -> LogLine.LogLevel {
-        let lower = line.lowercased()
-        if lower.contains("error") || lower.contains("failed") || lower.contains("exception") {
-            return .error
+/// Watches stage logs: which ones exist and when each was last written
+/// (cheap, every poll), and the parsed contents of the ones being viewed.
+@MainActor
+@Observable
+final class StageLogStore {
+    private(set) var stamps: [String: Date] = [:]
+    private(set) var parsed: [String: ParsedLog] = [:]
+    @ObservationIgnored private var loading: Set<String> = []
+
+    var stageNames: [String] { stamps.keys.sorted() }
+    var mostRecent: String? { stamps.max { $0.value < $1.value }?.key }
+
+    func scan(_ dir: URL) {
+        let fm = FileManager.default
+        let urls = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        var next: [String: Date] = [:]
+        for url in urls where url.pathExtension == "log" {
+            next[url.deletingPathExtension().lastPathComponent] =
+                (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
         }
-        if lower.contains("warning") || lower.contains("deprecat") {
-            return .warning
+        if next != stamps { stamps = next }
+        // Drop parsed logs that went away; refresh the ones that changed.
+        for (stage, log) in parsed {
+            if let m = next[stage] {
+                if m != log.modified { load(stage, dir: dir) }
+            } else {
+                parsed[stage] = nil
+            }
         }
-        if lower.contains("done") || lower.contains("success") || lower.contains("completed") || lower.contains("✓") {
-            return .success
-        }
-        return .info
     }
-}
 
-// MARK: - Character predicates
+    /// Parse a stage's log (once, then again whenever it changes).
+    func load(_ stage: String, dir: URL) {
+        guard !loading.contains(stage) else { return }
+        loading.insert(stage)
+        let url = dir.appending(path: "\(stage).log")
+        Task {
+            let log = await Task.detached(priority: .utility) { ParsedLog.parse(url) }.value
+            self.parsed[stage] = log
+            self.loading.remove(stage)
+        }
+    }
 
-private func hasNewline(_ character: Character) -> Bool {
-    character == "\n" || character == "\r"
-}
+    func log(_ stage: String, dir: URL) -> ParsedLog? {
+        if parsed[stage] == nil, stamps[stage] != nil { load(stage, dir: dir) }
+        return parsed[stage]
+    }
 
-private func hasCarriageReturn(_ character: Character) -> Bool {
-    character == "\r"
+    func reset() { stamps = [:]; parsed = [:] }
 }

@@ -1,13 +1,14 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
     name: "AROTrainer",
-    platforms: [.macOS(.v13)],
+    platforms: [.macOS(.v26)],
     targets: [
         .executableTarget(
             name: "AROTrainer",
-            path: "Sources/AROTrainer"
+            path: "Sources/AROTrainer",
+            linkerSettings: [.linkedLibrary("sqlite3")]
         )
     ]
 )
